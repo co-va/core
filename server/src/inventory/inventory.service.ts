@@ -2187,6 +2187,65 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
+  // Remove catalog visibility at exactly one warehouse. Never archive a
+  // product or fabricate an inventory movement to make a balance disappear.
+  async unassignStorageItems(tenantId: string, locationId: string, body: unknown) {
+    const source = objectValue(body);
+    const ids = Array.isArray(source.itemIds) ? source.itemIds.map(text) : [];
+    if (!locationId || !ids.length || ids.length > 500 || ids.some(id => !id)
+      || new Set(ids).size !== ids.length)
+      throw new BadRequestException('Выберите от 1 до 500 позиций.');
+    const removedItemIds: string[] = [];
+    const retainedItemIds: string[] = [];
+    await this.prisma.$transaction(async (tx: Tx) => {
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-storage'))) AS guard`;
+      await this.assertStorageLocations(tx, tenantId, [locationId]);
+      const location = locationId === PRIMARY_STORAGE ? null : await tx.inventoryStorageLocation.findFirst({
+        where: { tenantId, locationId, archivedAt: null },
+      });
+      const items = await tx.inventoryItem.findMany({
+        where: { tenantId, itemId: { in: ids }, archivedAt: null },
+        orderBy: { id: 'asc' },
+      });
+      // Same row-lock order as transfer. Re-read after locking to preserve
+      // any concurrent assignments added by another operation.
+      for (const item of items) await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${item.id} FOR UPDATE`;
+      const locked = await tx.inventoryItem.findMany({
+        where: { tenantId, itemId: { in: ids }, archivedAt: null },
+      });
+      const byId = new Map(locked.map(item => [item.itemId, item]));
+      for (const itemId of ids) {
+        const item = byId.get(itemId);
+        if (!item) { retainedItemIds.push(itemId); continue; }
+        const balance = await this.storageBalanceInTx(tx, tenantId, item.id, locationId);
+        const physical = await tx.inventoryMovementLine.findMany({
+          where: { tenantId, inventoryItemId: item.id, storageLocationId: locationId },
+          select: { containerDelta: true },
+        });
+        const containers = physical.reduce((sum, row) => sum + Number(row.containerDelta || 0), 0);
+        const progress = await tx.inventoryResourceProgress.findFirst({
+          where: { tenantId, inventoryItemId: item.id, storageLocationId: locationId, progress: { gt: 0 } },
+        });
+        if (Math.abs(balance) > EPSILON || containers !== 0 || progress) {
+          retainedItemIds.push(itemId); continue;
+        }
+        const existing = Array.isArray(item.storageLocationIds)
+          ? item.storageLocationIds.filter((id): id is string => typeof id === 'string') : [];
+        const legacy = location && item.location.trim().toLocaleLowerCase('ru-RU')
+          === location.name.trim().toLocaleLowerCase('ru-RU');
+        if (existing.includes(locationId) || legacy) {
+          await tx.inventoryItem.update({
+            where: { id: item.id },
+            data: { storageLocationIds: existing.filter(id => id !== locationId),
+              ...(legacy ? { location: '' } : {}) },
+          });
+        }
+        removedItemIds.push(itemId);
+      }
+    }, { timeout: 60000 });
+    return { ...await this.snapshot(tenantId), storageUnassignment: { removedItemIds, retainedItemIds } };
+  }
+
   // One atomic move; paired storage lines cancel globally and do not touch FIFO lots.
   async transferStock(tenantId: string, body: unknown) {
     const source = objectValue(body);
