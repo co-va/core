@@ -2265,6 +2265,8 @@ export class InventoryService {
       throw new BadRequestException('Выберите другое место хранения.');
     const movementId = text(source.transferId) || randomUUID();
     await this.prisma.$transaction(async (tx: Tx) => {
+      // Serialize warehouse assignments with unassignment and warehouse archival.
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-storage'))) AS guard`;
       const existing = await tx.inventoryMovement.findFirst({ where: { tenantId, movementId } });
       if (existing) {
         if (existing.kind === 'TRANSFER') return;
