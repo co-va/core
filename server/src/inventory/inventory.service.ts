@@ -2213,7 +2213,7 @@ export class InventoryService {
       const locked = await tx.inventoryItem.findMany({
         where: { tenantId, itemId: { in: ids }, archivedAt: null },
       });
-      const byId = new Map(locked.map(item => [item.itemId, item]));
+      const byId = new Map<string, AnyRecord>((locked as AnyRecord[]).map(item => [item.itemId, item]));
       for (const itemId of ids) {
         const item = byId.get(itemId);
         if (!item) { retainedItemIds.push(itemId); continue; }
@@ -2222,15 +2222,15 @@ export class InventoryService {
           where: { tenantId, inventoryItemId: item.id, storageLocationId: locationId },
           select: { containerDelta: true },
         });
-        const containers = physical.reduce((sum, row) => sum + Number(row.containerDelta || 0), 0);
+        const containers = (physical as AnyRecord[]).reduce((sum: number, row: AnyRecord) => sum + Number(row.containerDelta || 0), 0);
         const progress = await tx.inventoryResourceProgress.findFirst({
           where: { tenantId, inventoryItemId: item.id, storageLocationId: locationId, progress: { gt: 0 } },
         });
         if (Math.abs(balance) > EPSILON || containers !== 0 || progress) {
           retainedItemIds.push(itemId); continue;
         }
-        const existing = Array.isArray(item.storageLocationIds)
-          ? item.storageLocationIds.filter((id): id is string => typeof id === 'string') : [];
+        const existing: string[] = Array.isArray(item.storageLocationIds)
+          ? item.storageLocationIds.filter((id: unknown): id is string => typeof id === 'string') : [];
         const legacy = location && item.location.trim().toLocaleLowerCase('ru-RU')
           === location.name.trim().toLocaleLowerCase('ru-RU');
         if (existing.includes(locationId) || legacy) {
