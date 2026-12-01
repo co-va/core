@@ -446,6 +446,35 @@ export class InventoryService {
       orderBy: { position: 'asc' },
     }) : [];
 
+    // Receipt supplier is a historical fact on the originating lot, not the
+    // item's current supplier. Read exact inbound allocations, including fully
+    // consumed lots, for the visible receipt documents only.
+    const receiptIds = new Set(movements.filter(movement => movement.kind === 'RECEIPT').map(movement => movement.id));
+    const receiptLines = lines.filter(line => receiptIds.has(line.inventoryMovementId) && line.direction === 'IN' && decimalNumber(line.quantity) > 0);
+    const receiptAllocations = receiptLines.length
+      ? await this.prisma.inventoryMovementAllocation.findMany({
+        where: { tenantId, inventoryMovementLineId: { in: receiptLines.map(line => line.id) }, lot: { tenantId } },
+        select: { inventoryMovementLineId: true, lot: { select: { supplier: true, inventoryItemId: true } } },
+      }) : [];
+    const allocationsByLine = new Map<string, AnyRecord[]>();
+    for (const allocation of receiptAllocations) {
+      const group = allocationsByLine.get(allocation.inventoryMovementLineId) || [];
+      group.push(allocation.lot);
+      allocationsByLine.set(allocation.inventoryMovementLineId, group);
+    }
+    const suppliersByMovement = new Map<string, Set<string>>();
+    const incompleteReceipts = new Set<string>();
+    for (const line of receiptLines) {
+      const linked = allocationsByLine.get(line.id) || [];
+      if (!linked.length || linked.some(lot => lot.inventoryItemId !== line.inventoryItemId || !text(lot.supplier))) {
+        incompleteReceipts.add(line.inventoryMovementId);
+        continue;
+      }
+      const names = suppliersByMovement.get(line.inventoryMovementId) || new Set<string>();
+      for (const lot of linked) names.add(text(lot.supplier));
+      suppliersByMovement.set(line.inventoryMovementId, names);
+    }
+
     const balances = new Map<string, number>();
     const byStorage = new Map<string, Map<string, number>>();
     const byStorageContainers = new Map<string, Map<string, number>>();
@@ -736,6 +765,7 @@ export class InventoryService {
         recordId: movement.recordId,
         procedureKey: movement.procedureKey,
         workplaceKey: movement.workplaceKey,
+        supplier: incompleteReceipts.has(movement.id) ? '' : [...(suppliersByMovement.get(movement.id) || [])].sort().join(', '),
         note: movement.note,
         occurredAt: movement.occurredAt,
         recordedAt: movement.createdAt,
