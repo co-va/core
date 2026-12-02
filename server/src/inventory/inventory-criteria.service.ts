@@ -29,7 +29,7 @@ function validName(value: unknown) {
 }
 const hexColor = (value: unknown) => /^#[0-9A-F]{6}$/.test(text(value).toUpperCase()) ? text(value).toUpperCase() : '';
 function validColor(value: unknown) {
-  const color = hexColor(value);
+  const color = value === 'none' ? 'none' : hexColor(value);
   if (!color) throw new BadRequestException('Неверный цвет группы.');
   return color;
 }
@@ -39,7 +39,7 @@ function normalize(value: unknown): Group[] {
     .map(row => ({
       id: text(row.id), name: text(row.name), legacyField: text(row.legacyField),
       position: Number.isSafeInteger(row.position) ? row.position : 0,
-      color: hexColor(row.color) || undefined,
+      color: row.color === 'none' ? 'none' : hexColor(row.color) || undefined,
       archived: row.archived === true,
       values: (Array.isArray(row.values) ? row.values : [])
         .filter((v: Row) => v && text(v.id))
