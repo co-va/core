@@ -49,19 +49,26 @@ assert.deepEqual(initial[1].values.map(v=>v.name),['Краситель','Ухо�
 assert.deepEqual(initial[2].values.map(v=>v.name),['Гель','Крем']);
 assert.deepEqual(items,original,'Initial catalog must not rewrite existing inventory');
 
-const extra=await criteria.create(tenantId,{name:'Серия'});
+const extra=await criteria.create(tenantId,{name:'Серия',color:'#dce5ec'});
 const series=extra.find(group=>group.name==='Серия');
 assert.ok(series.id);
+assert.equal(series.color,'#DCE5EC');
+await criteria.update(tenantId,series.id,{color:'#CDBABA'});
+await assert.rejects(criteria.update(tenantId,series.id,{color:'red'}),/Неверный цвет/);
+assert.equal((await criteria.list(tenantId)).find(g=>g.id===series.id).color,'#CDBABA');
 let next=await criteria.createValue(tenantId,series.id,{name:'Ionic'});
 const ionic=next.find(group=>group.id===series.id).values[0];
 assert.ok(ionic.id);
+assert.equal(next.find(g=>g.id===series.id).color,'#CDBABA');
+assert.equal(ionic.color,undefined);
 const map=await criteria.validateSelections(tx,tenantId,{[series.id]:ionic.id});
 assert.equal(map[series.id],ionic.id);
 const preserved=await criteria.validateSelections(tx,tenantId,{[series.id]:''},{[series.id]:ionic.id,archived:'previous'});
 assert.equal(preserved[series.id],undefined);
 assert.equal(preserved.archived,'previous');
 
-next=await criteria.update(tenantId,'manufacturer',{name:'Бренд'});
+next=await criteria.update(tenantId,'manufacturer',{name:'Бренд',color:'#FFFFFF'});
+assert.equal(next[0].color,'#FFFFFF');
 assert.equal(next[0].name,'Бренд');
 assert.deepEqual(items,original,'Group display-name edit must not rewrite legacy values');
 
@@ -77,6 +84,7 @@ const manufacturer=next.find(group=>group.id==='manufacturer');
 const reversed=manufacturer.values.map(v=>v.id).reverse();
 next=await criteria.reorderValues(tenantId,'manufacturer',{valueIds:reversed});
 assert.deepEqual(next.find(group=>group.id==='manufacturer').values.map(v=>v.id),reversed);
+assert.equal(next.find(group=>group.id==='manufacturer').color,'#FFFFFF');
 
 await criteria.update(tenantId,'manufacturer',{archived:true});
 assert.equal((await criteria.list(tenantId)).some(g=>g.id==='manufacturer'),false);

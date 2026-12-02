@@ -8,7 +8,7 @@ type Row = Record<string, any>;
 type Value = { id: string; name: string; archived?: boolean };
 type Group = {
   id: string; name: string; legacyField: string;
-  position: number; archived?: boolean; values: Value[];
+  position: number; color?: string; archived?: boolean; values: Value[];
 };
 
 const SEEDS = [
@@ -27,12 +27,19 @@ function validName(value: unknown) {
   if (!name || name.length > 120) throw new BadRequestException('Название должно содержать 1–120 символов.');
   return name;
 }
+const hexColor = (value: unknown) => /^#[0-9A-F]{6}$/.test(text(value).toUpperCase()) ? text(value).toUpperCase() : '';
+function validColor(value: unknown) {
+  const color = hexColor(value);
+  if (!color) throw new BadRequestException('Неверный цвет группы.');
+  return color;
+}
 function normalize(value: unknown): Group[] {
   const entries = asObject(value).groups;
   return (Array.isArray(entries) ? entries : []).filter(row => row && text(row.id))
     .map(row => ({
       id: text(row.id), name: text(row.name), legacyField: text(row.legacyField),
       position: Number.isSafeInteger(row.position) ? row.position : 0,
+      color: hexColor(row.color) || undefined,
       archived: row.archived === true,
       values: (Array.isArray(row.values) ? row.values : [])
         .filter((v: Row) => v && text(v.id))
@@ -95,7 +102,7 @@ export class InventoryCriteriaService {
       .sort((a, b) => a.position - b.position || a.name.localeCompare(b.name, 'ru'))
       .map(group => ({
         id: group.id, name: group.name, legacyField: group.legacyField,
-        position: group.position,
+        position: group.position, color: group.color || null,
         values: group.values.filter(value => !value.archived)
           .map(value => ({ id: value.id, name: value.name })),
       }));
@@ -117,12 +124,14 @@ export class InventoryCriteriaService {
   }
 
   async create(tenantId: string, body: unknown) {
-    const name = validName(asObject(body).name);
+    const source = asObject(body);
+    const name = validName(source.name);
+    const color = 'color' in source ? validColor(source.color) : undefined;
     return this.prisma.$transaction(async tx => {
       const groups = await this.state(tx, tenantId);
       if (groups.some(g => !g.archived && equal(g.name, name)))
         throw new BadRequestException('Группа с таким названием уже существует.');
-      groups.push({ id: randomUUID(), name, legacyField: '', archived: false,
+      groups.push({ id: randomUUID(), name, color, legacyField: '', archived: false,
         position: groups.reduce((n, g) => Math.max(n, g.position), -1) + 1, values: [] });
       return this.save(tx, tenantId, groups);
     });
@@ -139,6 +148,7 @@ export class InventoryCriteriaService {
           throw new BadRequestException('Группа с таким названием уже существует.');
         group.name = name;
       }
+      if ('color' in source) group.color = validColor(source.color);
       if ('position' in source) {
         const position = Number(source.position);
         if (!Number.isSafeInteger(position) || position < 0)
