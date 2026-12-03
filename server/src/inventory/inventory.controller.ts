@@ -196,6 +196,11 @@ export class InventoryController {
     return this.inventory.updatePurchaseOrder(request.auth!.tenantId, orderId, body);
   }
 
+  @Post('orders/:orderId/counterparty')
+  assignOrderCounterparty(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.assignPurchaseOrderCounterparty(request.auth!.tenantId, orderId, body);
+  }
+
   @Delete('orders/:orderId')
   deleteOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string) {
     return this.inventory.deletePurchaseOrder(request.auth!.tenantId, orderId);

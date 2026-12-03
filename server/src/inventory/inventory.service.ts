@@ -852,6 +852,30 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
+  // A supplier assignment is metadata, not an edit of historical order lines.
+  async assignPurchaseOrderCounterparty(tenantId: string, orderId: string, body: unknown) {
+    const id = text(objectValue(body).counterpartyId);
+    if (!id) throw new BadRequestException('Выберите контрагента');
+    await this.prisma.$transaction(async (tx: Tx) => {
+      const company = await tx.inventoryCounterparty.findFirst({
+        where: { tenantId, id, archivedAt: null },
+      });
+      if (!company) throw new BadRequestException('Контрагент не найден');
+      const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLocaleLowerCase('ru-RU');
+      const companies = await tx.inventoryCounterparty.findMany({
+        where: { tenantId, archivedAt: null }, select: { id: true, name: true },
+      });
+      if (companies.filter(row => normalize(row.name) === normalize(company.name)).length !== 1)
+        throw new BadRequestException('У контрагентов одинаковые названия. Уточните название.');
+      const changed = await tx.inventoryPurchaseOrder.updateMany({
+        where: { tenantId, orderId, status: 'formed' },
+        data: { supplier: company.name },
+      });
+      if (changed.count !== 1) throw new BadRequestException('Контрагента можно изменить только до оплаты заказа');
+    });
+    return this.snapshot(tenantId);
+  }
+
   async deletePurchaseOrder(tenantId: string, orderId: string) {
     const deleted = await this.prisma.inventoryPurchaseOrder.deleteMany({
       where: { tenantId, orderId, status: 'formed' },
