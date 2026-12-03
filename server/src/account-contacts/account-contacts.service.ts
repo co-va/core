@@ -258,20 +258,22 @@ function publicDepositCardValues(deposit: Record<string, any>, program: Record<s
     const direction = text(entry?.direction).toUpperCase();
     return direction === 'OUT' ? sum + amount : direction === 'IN' ? sum - amount : sum;
   }, 0)) : null;
-  const benefit = terms.benefit || 'Депозит';
+  const benefit = terms.benefit || program.benefit || 'Без дополнительной выгоды';
   const nominalText = hasNominal ? cardMoney(nominal) : '';
   const status = deposit.status === 'active' && fixed
     ? (Math.max(0, Math.round((nominal - funded) * 100) / 100) <= .009 ? 'Оплачено' : 'К оплате ' + cardMoney(Math.max(0, Math.round((nominal - funded) * 100) / 100)))
     : depositCardStatus(deposit.status);
   return {
     title: deposit.programName || program.name || 'Депозит',
-    subtitle: terms.termRule || 'Бессрочно',
+    subtitle: terms.termRule || program.termRule || 'Бессрочно',
     status, benefit, nominal: nominalText,
     funded: cardMoney(funded), spent: spent == null ? '' : cardMoney(spent),
     balance: deposit.balance == null ? '' : cardMoney(deposit.balance),
     toFund: due == null ? '' : cardMoney(due),
-    // Legacy positions retain the semantics of the Professional migration.
-    metaLeft: benefit, metaRight: nominalText,
+    // Existing saved layouts retain their original Core contract: benefit
+    // and the amount actually funded by this person, never catalog nominal.
+    // New layouts can explicitly select nominal, funded and other fields.
+    metaLeft: benefit, metaRight: cardMoney(funded),
   };
 }
 
