@@ -238,25 +238,40 @@ if (!ui.includes("section.querySelectorAll('[data-tool-expand]').forEach((button
     !ui.includes("const expand = event.currentTarget.getAttribute('aria-expanded') !== 'true'") ||
     !ui.includes('syncToolHierarchy(section);') ||
     !ui.includes("expandButtons.every((button) => button.getAttribute('aria-expanded') === 'true')")) {
-  throw new Error('Per-section expand/collapse must synchronize nested toggles and the sticky header');
+  throw new Error('Per-section expand/collapse must synchronize nested toggles and the shared table header');
 }
-for (const constraint of [
-  'admin-tool-register-sticky',
-  'admin-tool-register-head-scroll',
-  'admin-tool-register-head-table',
-  'admin-tool-register-body-table',
-  'const columns =',
-  'headScroll.scrollLeft = bodyScroll.scrollLeft',
+// PROJECT_STATE (24.11, #942): one table with shared colgroup and native
+// thead/tbody, inside one horizontal scroller; no detached sticky header.
+const registerStart = ui.indexOf('function renderToolRegister(');
+const registerEnd = ui.indexOf('function syncToolHierarchy(', registerStart);
+assert.ok(registerStart >= 0 && registerEnd > registerStart, 'Tool register renderer must exist');
+const register = ui.slice(registerStart, registerEnd);
+assert.equal((register.match(/<table\b/g) || []).length, 1, 'Exactly one table per tool register');
+assert.equal((register.match(/<colgroup>/g) || []).length, 1, 'Exactly one shared colgroup');
+assert.equal((register.match(/<thead>/g) || []).length, 1, 'Exactly one native header');
+assert.equal((register.match(/<tbody>/g) || []).length, 1, 'Exactly one native body');
+const orderedMarkup = [
+  'admin-tool-register-scroll', '<table class="admin-table admin-tool-register-table"',
+  '+ columns +', '<thead>', '</thead>', '<tbody>', '</tbody></table>',
+];
+let previousMarkup = -1;
+for (const marker of orderedMarkup) {
+  const offset = register.indexOf(marker, previousMarkup + 1);
+  assert.ok(offset > previousMarkup, 'Unified tool table markup is missing or out of order: ' + marker);
+  previousMarkup = offset;
+}
+for (const obsolete of [
+  'admin-tool-register-sticky', 'admin-tool-register-head-scroll',
+  'admin-tool-register-head-table', 'admin-tool-register-body-table',
 ]) {
-  if (!ui.includes(constraint)) throw new Error('Sticky header missing or not horizontally synchronized: ' + constraint);
+  assert.ok(!ui.includes(obsolete) && !css.includes(obsolete), 'Detached header must not return: ' + obsolete);
 }
 for (const rule of [
-  '.admin-tool-register-sticky{',
-  'position:sticky;top:0;z-index:3;',
-  '.admin-tool-register-head-scroll{',
-  'box-sizing:border-box;width:100%;overflow:hidden;',
+  '.admin-tool-register-scroll{width:100%;overflow-x:auto;',
+  '.admin-tool-register-table{width:100%;',
+  'table-layout:fixed;border-collapse:collapse;',
 ]) {
-  if (!css.includes(rule)) throw new Error('Per-section header cannot remain visible on vertical scroll: ' + rule);
+  assert.ok(css.includes(rule), 'Unified table width/scroll contract missing: ' + rule);
 }
 if (css.includes('.admin-users-section .admin-table th:first-child') ||
     css.includes('.admin-mobile-app .admin-users-section .admin-table')) {
