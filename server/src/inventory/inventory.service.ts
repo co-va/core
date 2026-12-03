@@ -515,9 +515,10 @@ export class InventoryService {
     const supplierCatalogRows = supplierCatalogIds.length
       ? await this.prisma.inventoryCounterpartyCatalogItem.findMany({
         where: { tenantId, id: { in: supplierCatalogIds } },
-        select: { id: true, name: true },
+        select: { id: true, name: true, retailPrice: true },
       }) : [];
     const supplierCatalogNames = new Map(supplierCatalogRows.map(row => [row.id, row.name]));
+    const supplierCatalogRetail = new Map(supplierCatalogRows.map(row => [row.id, row.retailPrice]));
 
     const itemByInternal = new Map(items.map((item: AnyRecord) => [item.id, item]));
     const offersByItem = new Map<string, AnyRecord[]>();
@@ -529,6 +530,7 @@ export class InventoryService {
         counterpartyId: offer.counterpartyId || null,
         catalogItemId: offer.catalogItemId || null,
         catalogName: offer.catalogItemId ? supplierCatalogNames.get(offer.catalogItemId) || '' : '',
+        catalogRetailPrice: offer.catalogItemId && supplierCatalogRetail.get(offer.catalogItemId) != null ? decimalNumber(supplierCatalogRetail.get(offer.catalogItemId)) : null,
         listPrice: offer.listPrice == null ? null : decimalNumber(offer.listPrice),
         discountPercent: offer.discountPercent == null ? null : decimalNumber(offer.discountPercent),
         actualPrice: offer.actualPrice == null ? null : decimalNumber(offer.actualPrice),
