@@ -865,7 +865,7 @@ export class InventoryService {
       const companies = await tx.inventoryCounterparty.findMany({
         where: { tenantId, archivedAt: null }, select: { id: true, name: true },
       });
-      if (companies.filter(row => normalize(row.name) === normalize(company.name)).length !== 1)
+      if (companies.filter((row: { name: string }) => normalize(row.name) === normalize(company.name)).length !== 1)
         throw new BadRequestException('У контрагентов одинаковые названия. Уточните название.');
       const changed = await tx.inventoryPurchaseOrder.updateMany({
         where: { tenantId, orderId, status: 'formed' },
