@@ -118,6 +118,14 @@ export class InventoryCounterpartyController {
     return this.companies.linkCompany(request.auth!.tenantId, id, body.itemId);
   }
 
+  @Post(':id/manual-offer')
+  manualOffer(@Req() request: Authorized, @Param('id') id: string,
+    @Body() body: Record<string, unknown>) {
+    if (typeof body?.itemId !== 'string' || !body.itemId)
+      throw new BadRequestException('Выберите складскую единицу');
+    return this.companies.createManualOffer(request.auth!.tenantId, id, body.itemId, body);
+  }
+
   @Post(':id/catalog/:rowId/link')
   link(@Req() request: Authorized, @Param('id') id: string, @Param('rowId') rowId: string,
     @Body() body: { itemId?: string; unitsPerOffer?: number }) {
