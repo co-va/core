@@ -1274,6 +1274,9 @@ model InventorySupplierOffer {
   agreementPriced   Boolean  @default(false)
   unitsPerOffer     Decimal? @db.Decimal(14, 3)
   supplierSku       String   @default("")
+  // Manual counterparty-specific overrides, independent of the stock item.
+  supplierBarcode   String?
+  retailPrice       Decimal? @db.Decimal(14, 4)
   note              String   @default("")
   isActive          Boolean  @default(true)
   createdAt         DateTime @default(now())

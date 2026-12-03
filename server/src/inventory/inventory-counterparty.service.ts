@@ -866,7 +866,9 @@ export class InventoryCounterpartyService {
     const offerId = randomUUID();
     await this.prisma.inventorySupplierOffer.create({
       data: { tenantId, inventoryItemId: item.id, offerId, supplier: company.name,
-        counterpartyId: id, unitsPerOffer: null, isActive: true },
+        counterpartyId: id, supplierSku: item.sku, supplierBarcode: item.barcode,
+        retailPrice: item.salePrice, unitsPerOffer: item.packageQuantity,
+        listPrice: item.referencePrice, isActive: true },
     });
     return { offerId, itemId };
   }

@@ -556,6 +556,8 @@ export class InventoryService {
         effectivePrice: effectiveSupplierOfferPrice(offer),
         unitPrice: supplierOfferUnitPrice(offer),
         supplierSku: offer.supplierSku,
+        supplierBarcode: offer.supplierBarcode ?? null,
+        retailPrice: offer.retailPrice == null ? null : decimalNumber(offer.retailPrice),
         note: offer.note,
       });
       offersByItem.set(offer.inventoryItemId, rows);
@@ -1805,6 +1807,12 @@ export class InventoryService {
     if ('unitsPerOffer' in source) data.unitsPerOffer = source.unitsPerOffer == null || source.unitsPerOffer === ''
       ? null : offerPackSize(source.unitsPerOffer);
     if ('supplierSku' in source) data.supplierSku = optionalText(source.supplierSku);
+    if ('supplierBarcode' in source || 'retailPrice' in source) {
+      if (!offer.counterpartyId || offer.catalogItemId)
+        throw new BadRequestException('Изменение доступно только для ручного предложения контрагента');
+      if ('supplierBarcode' in source) data.supplierBarcode = source.supplierBarcode == null ? null : optionalText(source.supplierBarcode);
+      if ('retailPrice' in source) data.retailPrice = optionalOfferAmount(source.retailPrice, 'Цена продажи');
+    }
     if ('note' in source) data.note = optionalText(source.note);
     await this.prisma.$transaction(async (tx: Tx) => {
       await tx.inventorySupplierOffer.update({ where: { id: offer.id }, data });
