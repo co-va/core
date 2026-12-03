@@ -27,7 +27,7 @@ const end = service.indexOf('  private inventoryPosition(', start);
 assert.ok(start > 0 && end > start);
 const body = service.slice(start, end)
   .replace(/\bprivate async /g, 'async ')
-  .replace(/: Tx\b|: string\b|: unknown\b|: AnyRecord\b/g, '')
+  .replace(/: \{ name: string \}|: Tx\b|: string\b|: unknown\b|: AnyRecord\b/g, '')
   .replace(/\s+as Prisma\.TransactionClient\b|\s+as AnyRecord\[\]|\s+as AnyRecord\b/g, '');
 const text = value => String(value ?? '').trim();
 let sequence = 0;

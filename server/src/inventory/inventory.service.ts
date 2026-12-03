@@ -80,6 +80,15 @@ function optionalOfferAmount(value: unknown, label: string, maximum = Infinity):
   return parsed;
 }
 
+// A markup is a signed commercial adjustment; the final sale price remains nonnegative.
+function optionalSaleMarkup(value: unknown): number | null {
+  if (value == null || String(value).trim() === '') return null;
+  const parsed = Number(String(value).replace(',', '.'));
+  if (!Number.isFinite(parsed) || Math.abs(parsed) > 9999999999.9999)
+    throw new BadRequestException('Наценка: неверное значение');
+  return parsed;
+}
+
 // Do not infer the number of tubes from grams. Count is an exact integer or unknown.
 function optionalContainerInteger(value: unknown, label: string, nonnegative = true): number | null {
   if (value == null || value === '') return null;
@@ -535,9 +544,10 @@ export class InventoryService {
     const supplierCatalogRows = supplierCatalogIds.length
       ? await this.prisma.inventoryCounterpartyCatalogItem.findMany({
         where: { tenantId, id: { in: supplierCatalogIds } },
-        select: { id: true, name: true },
+        select: { id: true, name: true, retailPrice: true },
       }) : [];
     const supplierCatalogNames = new Map(supplierCatalogRows.map(row => [row.id, row.name]));
+    const supplierCatalogRetail = new Map(supplierCatalogRows.map(row => [row.id, row.retailPrice]));
 
     const itemByInternal = new Map(items.map((item: AnyRecord) => [item.id, item]));
     const offersByItem = new Map<string, AnyRecord[]>();
@@ -549,6 +559,7 @@ export class InventoryService {
         counterpartyId: offer.counterpartyId || null,
         catalogItemId: offer.catalogItemId || null,
         catalogName: offer.catalogItemId ? supplierCatalogNames.get(offer.catalogItemId) || '' : '',
+        catalogRetailPrice: offer.catalogItemId && supplierCatalogRetail.get(offer.catalogItemId) != null ? decimalNumber(supplierCatalogRetail.get(offer.catalogItemId)) : null,
         listPrice: offer.listPrice == null ? null : decimalNumber(offer.listPrice),
         discountPercent: offer.discountPercent == null ? null : decimalNumber(offer.discountPercent),
         actualPrice: offer.actualPrice == null ? null : decimalNumber(offer.actualPrice),
@@ -867,6 +878,30 @@ export class InventoryService {
       await tx.inventoryPurchaseOrderLine.createMany({
         data: lines.map(line => ({ ...line, purchaseOrderId: order.id })),
       });
+    });
+    return this.snapshot(tenantId);
+  }
+
+  // A supplier assignment is metadata, not an edit of historical order lines.
+  async assignPurchaseOrderCounterparty(tenantId: string, orderId: string, body: unknown) {
+    const id = text(objectValue(body).counterpartyId);
+    if (!id) throw new BadRequestException('Выберите контрагента');
+    await this.prisma.$transaction(async (tx: Tx) => {
+      const company = await tx.inventoryCounterparty.findFirst({
+        where: { tenantId, id, archivedAt: null },
+      });
+      if (!company) throw new BadRequestException('Контрагент не найден');
+      const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLocaleLowerCase('ru-RU');
+      const companies = await tx.inventoryCounterparty.findMany({
+        where: { tenantId, archivedAt: null }, select: { id: true, name: true },
+      });
+      if (companies.filter((row: { name: string }) => normalize(row.name) === normalize(company.name)).length !== 1)
+        throw new BadRequestException('У контрагентов одинаковые названия. Уточните название.');
+      const changed = await tx.inventoryPurchaseOrder.updateMany({
+        where: { tenantId, orderId, status: 'formed' },
+        data: { supplier: company.name },
+      });
+      if (changed.count !== 1) throw new BadRequestException('Контрагента можно изменить только до оплаты заказа');
     });
     return this.snapshot(tenantId);
   }
@@ -1460,7 +1495,7 @@ export class InventoryService {
           saleUnit: optionalUsageUnit(source.saleUnit),
           saleQuantity: optionalUsageQuantity(source.saleQuantity),
           saleMarkupMode: source.saleMarkupMode === 'amount' ? 'amount' : 'percent',
-          saleMarkupValue: optionalOfferAmount(source.saleMarkupValue, 'Наценка'),
+          saleMarkupValue: optionalSaleMarkup(source.saleMarkupValue),
           salePrice: optionalOfferAmount(source.salePrice, 'Цена продажи'),
           position: assignedPosition,
         },
@@ -1721,7 +1756,7 @@ export class InventoryService {
       if (!['percent', 'amount'].includes(String(source.saleMarkupMode))) throw new BadRequestException('Наценка: выберите % или ₽');
       data.saleMarkupMode = source.saleMarkupMode;
     }
-    if ('saleMarkupValue' in source) data.saleMarkupValue = optionalOfferAmount(source.saleMarkupValue, 'Наценка');
+    if ('saleMarkupValue' in source) data.saleMarkupValue = optionalSaleMarkup(source.saleMarkupValue);
     if ('salePrice' in source) data.salePrice = optionalOfferAmount(source.salePrice, 'Цена продажи');
     const manufacturer = 'manufacturer' in data ? data.manufacturer : current.manufacturer;
     const changedManufacturer = manufacturer !== current.manufacturer;

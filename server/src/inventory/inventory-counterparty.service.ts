@@ -857,19 +857,55 @@ export class InventoryCounterpartyService {
   async linkCompany(tenantId: string, id: string, itemId: string) {
     await this.requireAccess(tenantId);
     const company = await this.company(tenantId, id);
-    const item = await this.prisma.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
-    if (!item) throw new NotFoundException('Рабочая карточка не найдена');
-    const existing = await this.prisma.inventorySupplierOffer.findFirst({
-      where: { tenantId, inventoryItemId: item.id, counterpartyId: id, catalogItemId: null, isActive: true },
+    return this.prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
+      const item = await tx.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
+      if (!item) throw new NotFoundException('Складская единица не найдена.');
+      const existing = await tx.inventorySupplierOffer.findFirst({
+        where: { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true },
+      });
+      if (existing) return { offerId: existing.offerId, itemId };
+      const offerId = randomUUID();
+      await tx.inventorySupplierOffer.create({
+        data: { tenantId, inventoryItemId: item.id, offerId, supplier: company.name,
+          counterpartyId: id, unitsPerOffer: null, isActive: true },
+      });
+      return { offerId, itemId };
     });
-    if (existing) return { offerId: existing.offerId, itemId };
-    const offerId = randomUUID();
-    await this.prisma.inventorySupplierOffer.create({
-      data: { tenantId, inventoryItemId: item.id, offerId, supplier: company.name,
-        counterpartyId: id, unitsPerOffer: null, isActive: true },
-    });
-    return { offerId, itemId };
   }
+  // Confirm a manual source and its individual conditions in one transaction.
+  // The selected stock identity and physical characteristics never change.
+  async createManualOffer(tenantId: string, id: string, itemId: string, input: Record<string, unknown>) {
+    await this.requireAccess(tenantId);
+    const company = await this.company(tenantId, id);
+    return this.prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
+      const item = await tx.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
+      if (!item) throw new NotFoundException('Складская единица не найдена.');
+      const supplierSku = Object.prototype.hasOwnProperty.call(input, 'supplierSku')
+        ? plain(input.supplierSku).slice(0, 160) : item.sku;
+      const listPrice = this.nonnegativePrice(input.listPrice);
+      const discountPercent = this.discount(input.discountPercent);
+      const existing = await tx.inventorySupplierOffer.findFirst({
+        where: { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true },
+      });
+      if (existing) {
+        const numeric = (value: unknown) => value == null ? null : Number(value);
+        if (!existing.catalogItemId && existing.supplierSku === supplierSku &&
+            numeric(existing.listPrice) === listPrice && numeric(existing.discountPercent) === discountPercent &&
+            existing.actualPrice == null) return { itemId, offerId: existing.offerId };
+        throw new BadRequestException('Контрагент уже связан с позицией. Откройте его мини-карту.');
+      }
+      const offerId = randomUUID();
+      await tx.inventorySupplierOffer.create({
+        data: { tenantId, inventoryItemId: item.id, offerId, supplier: company.name,
+          counterpartyId: id, supplierSku, listPrice, discountPercent, actualPrice: null,
+          unitsPerOffer: item.packageQuantity, isActive: true },
+      });
+      return { itemId, offerId };
+    });
+  }
+
   async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number) {
     await this.requireAccess(tenantId);
     const company = await this.company(tenantId, id);
@@ -896,9 +932,10 @@ export class InventoryCounterpartyService {
         throw new BadRequestException('Эта позиция уже связана с другой карточкой склада.');
 
       const existing = linkedRow || await tx.inventorySupplierOffer.findFirst({
-        where: { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true,
-          ...(row.supplierSku ? { supplierSku: row.supplierSku } : { catalogItemId: row.id }) },
+        where: { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true },
       });
+      if (existing?.catalogItemId && existing.catalogItemId !== row.id)
+        throw new BadRequestException('У позиции уже есть другая связь с каталогом этого контрагента.');
       const unit = (value: unknown) => plain(value).toLocaleLowerCase('ru-RU').replace(/\.$/, '');
       const supplierUnit = unit(row.unit), itemUnit = unit(item.unit);
       const explicit = requestedUnits == null ? null : Number(requestedUnits);

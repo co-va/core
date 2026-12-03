@@ -8,7 +8,7 @@ type Row = Record<string, any>;
 type Value = { id: string; name: string; archived?: boolean };
 type Group = {
   id: string; name: string; legacyField: string;
-  position: number; archived?: boolean; values: Value[];
+  position: number; archived?: boolean; color: string | null; values: Value[];
 };
 
 const SEEDS = [
@@ -27,6 +27,20 @@ function validName(value: unknown) {
   if (!name || name.length > 120) throw new BadRequestException('Название должно содержать 1–120 символов.');
   return name;
 }
+// The criterion owns its optional presentation color. Older catalogs have no
+// color and retain the existing Professional default palette. "none" is an
+// explicit selection, not a missing value; no inventory assignment is changed.
+function storedColor(value: unknown): string | null {
+  if (value === 'none') return 'none';
+  if (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) return null;
+  return value.toUpperCase();
+}
+function validColor(value: unknown): string | null {
+  if (value === null) return null;
+  const color = storedColor(value);
+  if (color === null) throw new BadRequestException('Неверный цвет группы.');
+  return color;
+}
 function normalize(value: unknown): Group[] {
   const entries = asObject(value).groups;
   return (Array.isArray(entries) ? entries : []).filter(row => row && text(row.id))
@@ -34,6 +48,7 @@ function normalize(value: unknown): Group[] {
       id: text(row.id), name: text(row.name), legacyField: text(row.legacyField),
       position: Number.isSafeInteger(row.position) ? row.position : 0,
       archived: row.archived === true,
+      color: storedColor(row.color),
       values: (Array.isArray(row.values) ? row.values : [])
         .filter((v: Row) => v && text(v.id))
         .map((v: Row) => ({ id: text(v.id), name: text(v.name), archived: v.archived === true })),
@@ -56,7 +71,7 @@ export class InventoryCriteriaService {
     let changed = !stored;
     for (const [index, seed] of SEEDS.entries()) {
       if (groups.some(group => group.id === seed.id)) continue;
-      groups.push({ ...seed, position: index, archived: false, values: [] });
+      groups.push({ ...seed, position: index, archived: false, color: null, values: [] });
       changed = true;
     }
     // Import existing product fields ONCE when the catalog is first created.
@@ -95,7 +110,7 @@ export class InventoryCriteriaService {
       .sort((a, b) => a.position - b.position || a.name.localeCompare(b.name, 'ru'))
       .map(group => ({
         id: group.id, name: group.name, legacyField: group.legacyField,
-        position: group.position,
+        position: group.position, color: group.color,
         values: group.values.filter(value => !value.archived)
           .map(value => ({ id: value.id, name: value.name })),
       }));
@@ -117,12 +132,14 @@ export class InventoryCriteriaService {
   }
 
   async create(tenantId: string, body: unknown) {
-    const name = validName(asObject(body).name);
+    const source = asObject(body);
+    const name = validName(source.name);
+    const color = 'color' in source ? validColor(source.color) : null;
     return this.prisma.$transaction(async tx => {
       const groups = await this.state(tx, tenantId);
       if (groups.some(g => !g.archived && equal(g.name, name)))
         throw new BadRequestException('Группа с таким названием уже существует.');
-      groups.push({ id: randomUUID(), name, legacyField: '', archived: false,
+      groups.push({ id: randomUUID(), name, legacyField: '', archived: false, color,
         position: groups.reduce((n, g) => Math.max(n, g.position), -1) + 1, values: [] });
       return this.save(tx, tenantId, groups);
     });
@@ -145,6 +162,7 @@ export class InventoryCriteriaService {
           throw new BadRequestException('Неверный порядок группы.');
         group.position = position;
       }
+      if ('color' in source) group.color = validColor(source.color);
       if (source.archived === true) group.archived = true;
       return this.save(tx, tenantId, groups);
     });
