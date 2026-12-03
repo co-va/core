@@ -1812,6 +1812,9 @@ export class InventoryService {
         throw new BadRequestException('Изменение доступно только для ручного предложения контрагента');
       if ('supplierBarcode' in source) data.supplierBarcode = source.supplierBarcode == null ? null : optionalText(source.supplierBarcode);
       if ('retailPrice' in source) data.retailPrice = optionalOfferAmount(source.retailPrice, 'Цена продажи');
+      // Manual counterparty pricing is calculated, never a separate entered purchase quote.
+      data.actualPrice = null;
+      data.unitsPerOffer = item.packageQuantity;
     }
     if ('note' in source) data.note = optionalText(source.note);
     await this.prisma.$transaction(async (tx: Tx) => {

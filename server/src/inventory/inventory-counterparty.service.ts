@@ -866,12 +866,40 @@ export class InventoryCounterpartyService {
     const offerId = randomUUID();
     await this.prisma.inventorySupplierOffer.create({
       data: { tenantId, inventoryItemId: item.id, offerId, supplier: company.name,
-        counterpartyId: id, supplierSku: item.sku, supplierBarcode: item.barcode,
-        retailPrice: item.salePrice, unitsPerOffer: item.packageQuantity,
-        listPrice: item.referencePrice, isActive: true },
+        counterpartyId: id, unitsPerOffer: null, isActive: true },
     });
     return { offerId, itemId };
   }
+  // A manual offer is confirmed atomically after the editor has been submitted.
+  // Never create another inventory item or copy a supplier's discount.
+  async createManualOffer(tenantId: string, id: string, itemId: string, input: Record<string, unknown>) {
+    await this.requireAccess(tenantId);
+    const company = await this.company(tenantId, id);
+    return this.prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
+      const item = await tx.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
+      if (!item) throw new NotFoundException('Рабочая карточка не найдена');
+      const existing = await tx.inventorySupplierOffer.findFirst({
+        where: { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true },
+      });
+      if (existing) throw new BadRequestException('Контрагент уже связан с товаром. Откройте его карточку.');
+      const has = (key: string) => Object.prototype.hasOwnProperty.call(input, key);
+      const str = (key: string, fallback: string) => has(key) ? String(input[key] ?? '').trim().slice(0, 160) : fallback;
+      const offerId = randomUUID();
+      await tx.inventorySupplierOffer.create({
+        data: { tenantId, inventoryItemId: item.id, offerId, supplier: company.name,
+          counterpartyId: id, supplierSku: str('supplierSku', item.sku),
+          supplierBarcode: str('supplierBarcode', item.barcode),
+          listPrice: has('listPrice') ? this.nonnegativePrice(input.listPrice) : item.referencePrice,
+          retailPrice: has('retailPrice') ? this.nonnegativePrice(input.retailPrice) : item.salePrice,
+          discountPercent: this.discount(input.discountPercent), actualPrice: null,
+          unitsPerOffer: item.packageQuantity, note: String(input.note ?? '').trim().slice(0, 2000),
+          isActive: true },
+      });
+      return { itemId, offerId };
+    });
+  }
+
   async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number) {
     await this.requireAccess(tenantId);
     const company = await this.company(tenantId, id);
