@@ -56,6 +56,8 @@ jobs:
             node scripts/build-admin-preview.mjs
             git diff --exit-code -- admin/index.html
           fi
+      - name: Verify independent purchase-order counterparty assignment
+        run: node tests/inventory-order-counterparty-assignment.test.mjs
       - name: Syntax and architecture checks
         run: npm run check
       - name: Domain regression tests
