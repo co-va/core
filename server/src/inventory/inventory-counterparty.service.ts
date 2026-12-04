@@ -996,6 +996,10 @@ export class InventoryCounterpartyService {
         if(!row || !item) throw new BadRequestException('Строка или код больше не доступны: '+entry.code);
         // A manually changed code explicitly corrects the catalog association.
         // Archive the former offer, preserving the old order/movement references.
+        await tx.inventorySupplierOffer.updateMany({
+          where:{tenantId,counterpartyId:id,catalogItemId:row.id,isActive:true,item:{archivedAt:{not:null}}},
+          data:{isActive:false},
+        });
         const previous=await tx.inventorySupplierOffer.findFirst({
           where:{tenantId,counterpartyId:id,catalogItemId:row.id,isActive:true},
         });
@@ -1032,6 +1036,12 @@ export class InventoryCounterpartyService {
 
   private async linkCatalogRowInTx(tx: any,tenantId: string,id: string,company: any,row: any,item: any,
     requestedUnits?: number,barcodeChecked = false,preservePrimary = false) {
+      // Legacy archived stock may still have active offers. Retire only those
+      // offers, never a link to a different live stock item.
+      await tx.inventorySupplierOffer.updateMany({
+        where:{tenantId,counterpartyId:id,catalogItemId:row.id,isActive:true,item:{archivedAt:{not:null}}},
+        data:{isActive:false},
+      });
       const linkedRow = await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, counterpartyId: id, catalogItemId: row.id, isActive: true },
       });
