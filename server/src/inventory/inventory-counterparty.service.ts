@@ -4,6 +4,7 @@ import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
 import { effectiveSupplierOfferPrice } from './inventory-pricing';
+import { stockIdentifierPairs, linkStockIdentifiers } from './inventory-identity';
 
 export type SupplierFile = { originalname: string; buffer: Buffer; size: number };
 type Row = {
@@ -797,7 +798,7 @@ export class InventoryCounterpartyService {
         select: { id: true, supplierSku: true, barcode: true },
       }),
       this.prisma.inventoryItem.findMany({
-        where: { tenantId, archivedAt: null }, select: { id: true, itemId: true, sku: true, barcode: true },
+        where: { tenantId, archivedAt: null }, select: { id: true, itemId: true, code: true, name: true, sku: true, barcode: true, identifierPairs: true },
       }),
       this.prisma.inventorySupplierOffer.findMany({
         where: { tenantId, counterpartyId: id, isActive: true, catalogItemId: { not: null } },
@@ -818,27 +819,32 @@ export class InventoryCounterpartyService {
     };
     const rowBySku = index(rows, row => norm(row.supplierSku));
     const rowByBarcode = index(rows, row => norm(row.barcode));
-    const itemBySku = index(items, row => norm(row.sku));
-    const itemByBarcode = index(items, row => norm(row.barcode));
+    const identityRows = items.flatMap(item => stockIdentifierPairs(item).map(pair => ({...item,...pair})));
+    const itemBySku = index(identityRows, row => norm(row.sku));
+    const itemByBarcode = index(identityRows, row => norm(row.barcode));
     const itemByDbId = new Map(items.map(row => [row.id, row]));
     const offerByRow = index(offers, row => row.catalogItemId || '');
+    const itemByItemId = new Map(items.map(item => [item.itemId,item]));
+    const linkedStatus = (catalogItemId: string,itemId: string,status: 'linked' | 'matched') => {
+      const item = itemByItemId.get(itemId);
+      return {catalogItemId,status,itemId,code:item?.code || '',shortName:item?.name || ''};
+    };
     const statuses = rows.map(row => {
       const confirmed = [...new Set((offerByRow.get(row.id) || [])
         .map(offer => itemByDbId.get(offer.inventoryItemId)?.itemId).filter(Boolean))];
-      if (confirmed.length === 1) return { catalogItemId: row.id,
-        status: 'linked', itemId: confirmed[0] };
+      if (confirmed.length === 1) return linkedStatus(row.id,confirmed[0]!, 'linked');
       if (confirmed.length > 1) return { catalogItemId: row.id,
         status: 'conflict', itemId: null };
       const candidates = new Set<string>();
       const sku = norm(row.supplierSku), barcode = norm(row.barcode);
-      if (sku && rowBySku.get(sku)?.length === 1 && itemBySku.get(sku)?.length === 1)
-        candidates.add(itemBySku.get(sku)![0].itemId);
-      if (barcode && rowByBarcode.get(barcode)?.length === 1
-        && itemByBarcode.get(barcode)?.length === 1)
-        candidates.add(itemByBarcode.get(barcode)![0].itemId);
+      const skuIds = [...new Set((itemBySku.get(sku) || []).map(item=>item.itemId))];
+      const barcodeIds = [...new Set((itemByBarcode.get(barcode) || []).map(item=>item.itemId))];
+      if (sku && rowBySku.get(sku)?.length === 1 && skuIds.length === 1) candidates.add(skuIds[0]);
+      if (barcode && rowByBarcode.get(barcode)?.length === 1 && barcodeIds.length === 1) candidates.add(barcodeIds[0]);
+      if ((sku && skuIds.length > 1) || (barcode && barcodeIds.length > 1))
+        return {catalogItemId:row.id,status:'conflict',itemId:null};
       if (candidates.size > 1) return { catalogItemId: row.id, status: 'conflict', itemId: null };
-      if (candidates.size === 1) return { catalogItemId: row.id,
-        status: 'matched', itemId: [...candidates][0] };
+      if (candidates.size === 1) return linkedStatus(row.id,[...candidates][0],'matched');
       return { catalogItemId: row.id, status: 'unlinked', itemId: null };
     });
     return { count: statuses.length, statuses };
@@ -906,11 +912,12 @@ export class InventoryCounterpartyService {
     });
   }
 
-  async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number) {
+  async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number, code?: string) {
     await this.requireAccess(tenantId);
     const company = await this.company(tenantId, id);
     return this.prisma.$transaction(async tx => {
-      // Serialise supplier-specific links to avoid duplicate offers from concurrent taps.
+      const identityLock = `inventory-order:${tenantId}`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
       const latest = await tx.inventoryCounterpartyPriceList.findFirst({
         where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
@@ -921,10 +928,11 @@ export class InventoryCounterpartyService {
         tx.inventoryCounterpartyCatalogItem.findFirst({
           where: { id: rowId, tenantId, priceListId: latest.id, excludedAt: null },
         }),
-        tx.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } }),
+        tx.inventoryItem.findFirst({ where: { tenantId, ...(code ? { code } : { itemId }), archivedAt: null } }),
       ]);
       if (!row) throw new NotFoundException('Позиция не найдена в действующем ассортименте');
       if (!item) throw new NotFoundException('Карточка склада не найдена');
+      if (itemId && item.itemId !== itemId) throw new BadRequestException('Код не соответствует карточке склада.');
       const linkedRow = await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, counterpartyId: id, catalogItemId: row.id, isActive: true },
       });
@@ -997,7 +1005,11 @@ export class InventoryCounterpartyService {
           },
         });
       }
-      return { offerId, itemId };
+      await tx.inventoryItem.update({
+        where: {id:item.id},
+        data:linkStockIdentifiers(item,row.supplierSku,row.barcode),
+      });
+      return {offerId,itemId:item.itemId,code:item.code};
     });
   }
 }

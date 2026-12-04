@@ -1028,6 +1028,8 @@ model InventoryItem {
   id                String   @id @default(cuid())
   tenantId          String
   itemId            String
+  code              String   @default(dbgenerated("(nextval('inventory_item_code_seq'::regclass))::text"))
+  identifierPairs   Json     @default("[]")
   name              String
   catalogName       String   @default("")
   nominalQuantity   Decimal? @db.Decimal(14, 3)
@@ -1090,6 +1092,7 @@ model InventoryItem {
   locationTargets InventoryLocationTarget[]
 
   @@unique([tenantId, itemId])
+  @@unique([tenantId, code])
   @@index([tenantId, archivedAt, position])
   @@index([tenantId, classificationGroupId])
   @@index([tenantId, manufacturer, name])

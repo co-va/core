@@ -8,6 +8,7 @@ import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
 import { effectiveSupplierOfferPrice, resolveInventoryBasePricing, supplierOfferUnitPrice } from './inventory-pricing';
 import { canonicalInventoryUnit, stockQuantityForUnit } from './inventory-usage';
+import { selectStockIdentifiers, stockIdentifierPairs } from './inventory-identity';
 
 type AnyRecord = Record<string, any>;
 type Tx = AnyRecord;
@@ -640,6 +641,8 @@ export class InventoryService {
         const basePricing = resolveInventoryBasePricing(item, itemOffers);
         return {
           itemId: item.itemId,
+          code: item.code,
+          identifierPairs: stockIdentifierPairs(item),
           position: item.position,
           classificationGroupId: item.classificationGroupId || null,
           criteriaValues: item.criteriaValues || {},
@@ -1476,6 +1479,7 @@ export class InventoryService {
           category: optionalText(source.category),
           sku: optionalText(source.sku),
           barcode: optionalText(source.barcode),
+          identifierPairs: stockIdentifierPairs({sku:source.sku,barcode:source.barcode}),
           location: optionalText(source.location),
           supplier: optionalText(source.supplier),
           minStock: nullableNonNegative(source.minStock),
@@ -1654,7 +1658,7 @@ export class InventoryService {
     if (!db && 'position' in source && !('expectedPosition' in source))
       throw new BadRequestException('Обновите склад перед изменением номера.');
     // A number edit or company transfer is atomic with its order adjustment.
-    if (!db && ('name' in source || 'position' in source || 'manufacturer' in source || 'category' in source
+    if (!db && ('sku' in source || 'barcode' in source || 'name' in source || 'position' in source || 'manufacturer' in source || 'category' in source
         || 'productType' in source || 'classificationGroupId' in source
         || 'criteriaValues' in source
         || 'targetStock' in source || source.archived === true)) {
@@ -1664,7 +1668,7 @@ export class InventoryService {
       return this.snapshot(tenantId);
     }
     const owner = db || this.prisma;
-    if (db && ('name' in source || 'position' in source || 'manufacturer' in source || source.archived === true))
+    if (db && ('sku' in source || 'barcode' in source || 'name' in source || 'position' in source || 'manufacturer' in source || source.archived === true))
       await this.lockInventoryOrder(owner, tenantId);
     const current = await owner.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
     if (!current) throw new NotFoundException('Позиция склада не найдена');
@@ -1700,9 +1704,11 @@ export class InventoryService {
       }
       data.unit = nextUnit;
     }
-    for (const key of ['manufacturer', 'productType', 'category', 'sku', 'barcode', 'location', 'supplier'] as const) {
+    for (const key of ['manufacturer', 'productType', 'category', 'location', 'supplier'] as const) {
       if (key in source) data[key] = optionalText(source[key]);
     }
+    if ('sku' in source || 'barcode' in source)
+      Object.assign(data, selectStockIdentifiers(current, source));
     for (const key of ['minStock', 'targetStock', 'packageQuantity', 'grossWeight', 'tareWeight', 'lastPurchasePrice'] as const) {
       if (key in source) data[key] = nullableNonNegative(source[key]);
     }

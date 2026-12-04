@@ -128,8 +128,10 @@ export class InventoryCounterpartyController {
 
   @Post(':id/catalog/:rowId/link')
   link(@Req() request: Authorized, @Param('id') id: string, @Param('rowId') rowId: string,
-    @Body() body: { itemId?: string; unitsPerOffer?: number }) {
-    if (!body?.itemId) throw new BadRequestException('Выберите рабочую карточку товара');
-    return this.companies.link(request.auth!.tenantId, id, rowId, body.itemId, body.unitsPerOffer);
+    @Body() body: { itemId?: string; unitsPerOffer?: number; code?: string }) {
+    const itemId = typeof body?.itemId === 'string' ? body.itemId.trim() : '';
+    const code = typeof body?.code === 'string' ? body.code.trim() : '';
+    if (!itemId && !code) throw new BadRequestException('Выберите рабочую карточку товара');
+    return this.companies.link(request.auth!.tenantId,id,rowId,itemId,body.unitsPerOffer,code);
   }
 }

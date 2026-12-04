@@ -69,19 +69,24 @@ console.log('PASS: independent catalog fields without creating stock cards');
 
  // Regression: two catalog rows of the same supplier can link to one stock
  // identity without changing the existing primary or duplicating the exact row.
+const identitySource = read('server/src/inventory/inventory-identity.ts');
+const identityJs = identitySource.replace(/^import[^\n]+\n/,'').replace(/^type[^\n]+\n/gm,'')
+  .replaceAll('export function ','function ').replaceAll(': unknown','').replaceAll(': string','')
+  .replaceAll(': Pair[]','').replaceAll(': Pair','').replaceAll(': Card','');
+const identity = new Function('BadRequestException',identityJs + '\nreturn {stockIdentifierPairs,linkStockIdentifiers,selectStockIdentifiers}')(Error);
 const linkMethod = service.slice(service.indexOf('  async link(tenantId: string'), service.lastIndexOf('\n}'))
-  .replace('async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number)', 'async link(tenantId, id, rowId, itemId, requestedUnits)')
+  .replace('async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number, code?: string)', 'async link(tenantId,id,rowId,itemId,requestedUnits,code)')
   .replace('(value: unknown) =>', '(value) =>');
 let offerSequence = 0;
-const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice',
-  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice);
+const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers',
+  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers);
 const linkOwner = new LinkOwner();
 linkOwner.requireAccess = async () => {};
 linkOwner.company = async () => ({name:'Ingeacom',discountPercent:null});
 linkOwner.appliedDiscount = () => null;
-const stock = [{id:'db-10G',itemId:'10G',unit:'г',primaryOfferId:null}, {id:'db-other',itemId:'other',unit:'г',primaryOfferId:null}];
-const supplierRows = [{id:'old',supplierSku:'A',name:'10G old',unit:'г',packageQuantity:60,listPrice:500,discountPercent:null,actualPrice:null},
-  {id:'new',supplierSku:'B',name:'10G new',unit:'г',packageQuantity:60,listPrice:550,discountPercent:null,actualPrice:null}];
+const stock = [{id:'db-10G',itemId:'10G',code:'100001',unit:'г',primaryOfferId:null}, {id:'db-other',itemId:'other',code:'100002',unit:'г',primaryOfferId:null}];
+const supplierRows = [{id:'old',supplierSku:'A',barcode:'01',name:'10G old',unit:'г',packageQuantity:60,listPrice:500,discountPercent:null,actualPrice:null},
+  {id:'new',supplierSku:'B',barcode:'02',name:'10G new',unit:'г',packageQuantity:60,listPrice:550,discountPercent:null,actualPrice:null}];
 const offers = [];
 const matchesWhere = (row, where) => Object.entries(where).every(([key,value]) => key === 'OR' ? value.some(part => matchesWhere(row,part)) : row[key] === value);
 const linkTx = {
@@ -89,7 +94,7 @@ const linkTx = {
   inventoryCounterpartyPriceList: {findFirst:async () => ({id:'list'})},
   inventoryCounterpartyCatalogItem: {findFirst:async ({where}) => supplierRows.find(row => row.id === where.id)},
   inventoryItem: {
-    findFirst:async ({where}) => stock.find(row => row.itemId === where.itemId),
+    findFirst:async ({where}) => stock.find(row => where.code ? row.code === where.code : row.itemId === where.itemId),
     update:async ({where,data}) => Object.assign(stock.find(row => row.id === where.id),data),
   },
   inventorySupplierOffer: {
@@ -101,7 +106,7 @@ const linkTx = {
 };
 linkOwner.prisma = {$transaction:async fn => fn(linkTx)};
 const firstLink = await linkOwner.link('tenant','supplier','old','10G');
-const alternateLink = await linkOwner.link('tenant','supplier','new','10G');
+const alternateLink = await linkOwner.link('tenant','supplier','new','',undefined,'100001');
 const repeatedLink = await linkOwner.link('tenant','supplier','new','10G');
 assert.equal(offers.length,2);
 assert.notEqual(firstLink.offerId,alternateLink.offerId);
@@ -111,3 +116,10 @@ assert.equal(stock[0].referencePrice,500);
 assert.equal(offers[1].listPrice,550);
 await assert.rejects(() => linkOwner.link('tenant','supplier','new','other'), /другой карточкой/);
 console.log('PASS: independent catalog offers, stable primary, idempotent link, cross-item conflict');
+
+assert.equal(stock[0].identifierPairs.length,2);
+assert.equal(identity.selectStockIdentifiers(stock[0],{barcode:'02'}).sku,'B');
+assert.equal(identity.selectStockIdentifiers(stock[0],{sku:'B'}).barcode,'02');
+assert.throws(()=>identity.selectStockIdentifiers(stock[0],{sku:'A',barcode:'02'}));
+assert.equal(alternateLink.code,'100001');
+console.log('PASS: code linkage and synchronized identifier pairs');
