@@ -101,7 +101,7 @@ const linkTx = {
     findMany:async ({where})=>supplierRows.filter(row=>!where.id?.in || where.id.in.includes(row.id))},
   inventoryItem: {
     findFirst:async ({where}) => stock.find(row => where.code ? row.code === where.code : where.id ? row.id === where.id : row.itemId === where.itemId),
-    findMany:async ()=>stock,
+    findMany:async ()=>stock.filter(row=>!row.archivedAt),
     update:async ({where,data}) => Object.assign(stock.find(row => row.id === where.id),data),
   },
   inventorySupplierOffer: {
@@ -109,6 +109,7 @@ const linkTx = {
     findMany:async ({where,take}) => offers.filter(row => matchesWhere(row,where)).slice(0,take??offers.length),
     create:async ({data}) => offers.push({id:data.offerId,isActive:true,...data}),
     update:async ({where,data}) => Object.assign(offers.find(row => row.id === where.id),data),
+    updateMany:async ({where,data})=>{const {item,...filter}=where;const targets=offers.filter(o=>matchesWhere(o,filter)&&(!item||stock.some(s=>s.id===o.inventoryItemId&&s.archivedAt)));targets.forEach(o=>Object.assign(o,data));return {count:targets.length};},
   },
 };
 linkOwner.prisma = {$transaction:async fn => fn(linkTx)};
@@ -149,6 +150,25 @@ assert.equal(stock[0].identifierPairs.some(p=>p.barcode==='01'),true);
 assert.equal(stock[1].barcode,'02');
 assert.equal((await linkOwner.linkCatalogCodes('tenant','supplier',{links:[{rowId:'new',code:'5 Volt'}]})).links[0].offerId,corrected.links[0].offerId);
 console.log('PASS: corrected code retains old offer history, other pairs and idempotence');
+const oldOffer=offers.find(o=>o.offerId===corrected.links[0].offerId);
+stock[1].archivedAt=new Date(); // Existing production data before this fix.
+const replacement={id:'replacement-db',itemId:'replacement',code:'NEW',unit:'г',primaryOfferId:null};
+stock.push(replacement);
+const restored=await linkOwner.link('tenant','supplier','new','replacement');
+assert.equal(restored.itemId,'replacement');
+assert.equal(oldOffer.isActive,false);
+assert.equal(oldOffer.inventoryItemId,'db-other');
+assert.equal(replacement.barcode,'02');
+assert.notEqual(restored.offerId,oldOffer.offerId);
+assert.equal((await linkOwner.link('tenant','supplier','new','replacement')).offerId,restored.offerId);
+replacement.archivedAt=new Date();
+const restoredByCode={id:'replacement-db-2',itemId:'replacement-2',code:'NEW2',unit:'г',primaryOfferId:null};
+stock.push(restoredByCode);
+const again=await linkOwner.linkCatalogCodes('tenant','supplier',{links:[{rowId:'new',code:'NEW2'}]});
+assert.equal(again.links[0].itemId,'replacement-2');
+assert.equal(offers.find(o=>o.offerId===restored.offerId).isActive,false);
+assert.equal(offers.filter(o=>o.catalogItemId==='new'&&o.isActive).length,1);
+console.log('PASS: repeated archive and catalog add retires stale offers without changing history');
 
 const manualSource=inventory.slice(inventory.indexOf('  private async manualInventoryCode('),inventory.indexOf('  private inventoryPosition('))
   .replace('private async','async').replace(/:\s*(Tx|string|unknown)\b/g,'');
