@@ -31,4 +31,17 @@ assert.equal(lines.length,7);
 assert.equal(items.length,1);
 assert.equal(items[0].archivedAt,null);
 assert.equal(typeof svc.unassignStorageItems,'undefined');
-console.log('PASS physical transfers: strictly positive quantity, precision, insufficient stock, source and destination, idempotency, conserved total and independent catalog');
+// New weighted-transfer regression: nominal count or observed count + gross.
+Object.assign(items[0],{consumeUnit:'г',receiptUnit:'шт.',grossWeight:100,tareWeight:15,packageQuantity:85,nominalQuantity:85,nominalUnit:'г'});
+// Restore initial fixture with positive measured stock and physical tubes.
+lines.length=0; moves.length=0;
+lines.push({tenantId:'tenant',inventoryItemId:'db-a',storageLocationId:'A',direction:'IN',quantity:425,containerDelta:5});
+const measured=(id,quantity,count,grossWeight)=>svc.transferStock('tenant',{transferId:id,fromLocationId:'A',toLocationId:'B',lines:[{itemId:'a',quantity,unit:'г',measurement:{count,...(grossWeight===undefined?{}:{grossWeight})}}]});
+assert.deepEqual((await measured('sealed',85,1)).balances,{A:340,B:85});
+assert.deepEqual((await measured('open',24,1,39)).balances,{A:316,B:109});
+assert.deepEqual((await measured('mixed',137,2,167)).balances,{A:179,B:246});
+assert.equal(lines.filter(x=>x.storageLocationId==='B').reduce((n,x)=>n+Number(x.containerDelta||0),0),4);
+for(const [quantity,count,gross] of [[85,0,100],[24,1,38],[1,1,15],[100,1,115],[24,1.5,39],[24,2,54]])await assert.rejects(()=>measured('invalid-'+quantity+'-'+count,quantity,count,gross));
+assert.equal(stock('A')+stock('B'),425);
+assert.equal(moves.length,3);
+console.log('PASS physical transfers: positive quantity, source and destination, nominal units, weighed partials, tare, actual container counts, rejection and conserved total');
