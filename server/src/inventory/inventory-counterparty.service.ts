@@ -661,7 +661,7 @@ export class InventoryCounterpartyService {
   private catalogRowChanges(input: Record<string, unknown>) {
     const changes: Record<string, any> = {};
     const fields: Record<string, number> = {
-      name: 300, manufacturer: 160, brand: 160, category: 200,
+      name: 300, shortName: 300, manufacturer: 160, brand: 160, category: 200,
       supplierNote: 2000, supplierSku: 160, barcode: 160, unit: 24,
     };
     for (const [field, limit] of Object.entries(fields)) {
@@ -716,7 +716,7 @@ export class InventoryCounterpartyService {
         || new Set(rowIds).size !== rowIds.length)
       throw new BadRequestException('Выберите от 1 до 100 разных позиций прайса.');
     const field = plain(body?.field);
-    const allowed = new Set(['name','manufacturer','brand','category','supplierNote',
+    const allowed = new Set(['name','shortName','manufacturer','brand','category','supplierNote',
       'supplierSku','barcode','unit','listPrice','retailPrice','discountPercent','packageQuantity']);
     if (!allowed.has(field)) throw new BadRequestException('Выберите характеристику прайса.');
     const changes = this.catalogRowChanges({ [field]: body?.value });

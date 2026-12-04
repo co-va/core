@@ -49,3 +49,20 @@ assert.match(service, /const size = explicit \?\?/);
 assert.doesNotMatch(service, /Укажите unitsPerOffer для безопасной привязки/);
 assert.match(service, /catalogItemId: row\.id/);
 console.log('PASS: independent supplier catalog, permissions, PDF/Excel/template, import and links');
+
+const shortNameMigration = read('server/prisma/migrations/20261204120000_inventory_catalog_short_name/migration.sql');
+assert.match(schema, /model InventoryCounterpartyCatalogItem \{[\s\S]*?shortName String @default\(""\)/);
+assert.match(shortNameMigration, /ADD COLUMN "shortName" TEXT NOT NULL DEFAULT ''/);
+assert.doesNotMatch(shortNameMigration, /DROP|DELETE|TRUNCATE/i);
+assert.match(service, /name: 300, shortName: 300/);
+assert.match(service, /new Set\(\['name','shortName','manufacturer'/);
+// Execute the actual validation method without a database; independent patches
+// must not require or generate other fields.
+const patchSource = service.slice(service.indexOf('  private catalogRowChanges('), service.indexOf('  async editCatalogRow(')).replace('private catalogRowChanges(input: Record<string, unknown>)', 'catalogRowChanges(input)').replaceAll('Record<string, any>', 'Object').replaceAll(': Object', '').replace('fields: Record<string, number>', 'fields');
+const Validator = new Function('plain','BadRequestException','return class {' + patchSource + '}')(value => String(value ?? '').trim(), Error);
+const validator = new Validator();
+assert.deepEqual(validator.catalogRowChanges({shortName:'Кр-1N'}), {shortName:'Кр-1N'});
+assert.deepEqual(validator.catalogRowChanges({unit:'шт.'}), {unit:'шт.'});
+assert.deepEqual(validator.catalogRowChanges({packageQuantity:2}), {packageQuantity:2});
+assert.deepEqual(validator.catalogRowChanges({shortName:''}), {shortName:''});
+console.log('PASS: independent catalog fields without creating stock cards');

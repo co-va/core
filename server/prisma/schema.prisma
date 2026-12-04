@@ -1238,6 +1238,7 @@ model InventoryCounterpartyCatalogItem {
   position Int
   supplierSku String @default("")
   name String
+  shortName String @default("")
   manufacturer String @default("")
   brand String @default("")
   category String @default("")
