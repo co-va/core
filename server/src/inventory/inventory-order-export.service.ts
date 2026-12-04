@@ -35,7 +35,7 @@ export class InventoryOrderExportService {
       orderId: order.orderId,
       createdAt: order.createdAt,
       lines: order.lines.map(line => ({
-        article: articles.get(line.itemId) || '',
+        article: line.sku ?? (articles.get(line.itemId) || ''),
         name: String(line.name || ''),
         packages: Number(line.packages),
       })),

@@ -975,6 +975,7 @@ model InventorySupplierClaim {
   claimId       String
   orderId       String
   itemId        String
+  orderLineId   String?
   sourceKind    String
   packages      Int
   packPrice     Decimal  @db.Decimal(14,4)
@@ -1017,6 +1018,8 @@ model InventoryPurchaseOrderLine {
   packages         Int
   packPrice        Decimal  @db.Decimal(14, 4)
   offerId          String   @default("")
+  sku              String?
+  barcode          String?
   position         Int      @default(0)
 
   order InventoryPurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
@@ -1028,6 +1031,8 @@ model InventoryItem {
   id                String   @id @default(cuid())
   tenantId          String
   itemId            String
+  code              String   @default(dbgenerated("(nextval('inventory_item_code_seq'::regclass))::text"))
+  identifierPairs   Json     @default("[]")
   name              String
   catalogName       String   @default("")
   nominalQuantity   Decimal? @db.Decimal(14, 3)
@@ -1090,6 +1095,7 @@ model InventoryItem {
   locationTargets InventoryLocationTarget[]
 
   @@unique([tenantId, itemId])
+  @@unique([tenantId, code])
   @@index([tenantId, archivedAt, position])
   @@index([tenantId, classificationGroupId])
   @@index([tenantId, manufacturer, name])
