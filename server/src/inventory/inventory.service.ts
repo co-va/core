@@ -1854,7 +1854,7 @@ export class InventoryService {
         where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
       });
       if(!order || !order.financeOperationId) throw new BadRequestException('Оплаченный заказ не найден.');
-      if(await this.finance.inventoryPurchaseCorrectionAppliedInTx(tx,tenantId,order.financeOperationId,orderId,correctionId,signature)) return;
+      if(await this.finance.inventoryPurchaseCorrectionAppliedInTx(tx as Prisma.TransactionClient,tenantId,order.financeOperationId,orderId,correctionId,signature)) return;
       if(order.status!=='paid' || order.receiptMovementId || new Date(order.updatedAt).getTime()!==expected.getTime())
         throw new BadRequestException('Заказ изменился или уже получен. Обновите его.');
       let supplier=text(order.supplier);
@@ -1871,7 +1871,7 @@ export class InventoryService {
       if(!supplier) throw new BadRequestException('Выберите контрагента.');
       const lines=await this.preparePurchaseOrderLines(tx,tenantId,raw.lines,supplier);
       const note=raw.note==null?order.note:optionalText(raw.note);
-      await this.finance.correctInventoryPurchaseExpenseInTx(tx,tenantId,order.financeOperationId,orderId,
+      await this.finance.correctInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,order.financeOperationId,orderId,
         lines.map(line=>({name:line.name,packages:line.packages,packPrice:line.packPrice})),
         {id:correctionId,signature,actualPaidTotal:raw.actualPaidTotal,reason:text(raw.reason),
           beforeOrder:{supplier:order.supplier,note:order.note,lines:order.lines.map((line:AnyRecord)=>({
