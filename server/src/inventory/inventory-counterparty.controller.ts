@@ -126,10 +126,17 @@ export class InventoryCounterpartyController {
     return this.companies.createManualOffer(request.auth!.tenantId, id, body.itemId, body);
   }
 
+  @Post(':id/catalog/link-codes')
+  linkCatalogCodes(@Req() request: Authorized,@Param('id') id: string,@Body() body: Record<string,unknown>) {
+    return this.companies.linkCatalogCodes(request.auth!.tenantId,id,body);
+  }
+
   @Post(':id/catalog/:rowId/link')
   link(@Req() request: Authorized, @Param('id') id: string, @Param('rowId') rowId: string,
-    @Body() body: { itemId?: string; unitsPerOffer?: number }) {
-    if (!body?.itemId) throw new BadRequestException('Выберите рабочую карточку товара');
-    return this.companies.link(request.auth!.tenantId, id, rowId, body.itemId, body.unitsPerOffer);
+    @Body() body: { itemId?: string; unitsPerOffer?: number; code?: string }) {
+    const itemId = typeof body?.itemId === 'string' ? body.itemId.trim() : '';
+    const code = typeof body?.code === 'string' ? body.code.trim() : '';
+    if (!itemId && !code) throw new BadRequestException('Выберите рабочую карточку товара');
+    return this.companies.link(request.auth!.tenantId,id,rowId,itemId,body.unitsPerOffer,code);
   }
 }
