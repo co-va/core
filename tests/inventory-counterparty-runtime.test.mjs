@@ -127,7 +127,8 @@ const db = {
         const selected = offers.filter(offer => offer.counterpartyId === where.counterpartyId
           && (!where.catalogItemId || where.catalogItemId === offer.catalogItemId
             || where.catalogItemId.in?.includes(offer.catalogItemId))
-          && offer.isActive !== false);
+          && offer.isActive !== false
+          && (!where.item || (offer.inventoryItemId===stock.id&&Boolean(stock.archivedAt))));
         selected.forEach(offer => Object.assign(offer, data));
         return { count: selected.length };
       },
@@ -408,7 +409,7 @@ const priorOffer=offers.find(offer=>offer.catalogItemId===autoRow.id&&offer.isAc
 const oldTransaction=db.$transaction;
 db.$transaction=async callback=>oldTransaction(async tx=>{
   tx.inventoryItem.findFirst=async ({where})=>[stock,otherStock].find(x=>where.id?x.id===where.id:where.code?x.code===where.code:x.itemId===where.itemId)||null;
-  tx.inventoryItem.findMany=async ({where})=>[stock,otherStock].filter(x=>(!where.id?.not||x.id!==where.id.not)&&(!where.code?.in||where.code.in.includes(x.code)));
+  tx.inventoryItem.findMany=async ({where})=>[stock,otherStock].filter(x=>!x.archivedAt&&(!where.id?.not||x.id!==where.id.not)&&(!where.code?.in||where.code.in.includes(x.code)));
   tx.inventoryItem.update=async ({where,data})=>Object.assign([stock,otherStock].find(x=>x.id===where.id),data);
   return callback(tx);
 });
@@ -424,3 +425,24 @@ assert.equal(stock.barcode,'');
 assert.equal(stock.name,'Working Dye');
 assert.equal(otherStock.name,'Correct stock');
 console.log('PASS: explicit code correction archives former offer without changing stock names');
+
+// Legacy archived stock offer must never prevent an explicit new link.
+otherStock.archivedAt=new Date();
+const archivedOffer=offers.find(o=>o.offerId===corrected.links?.[0]?.offerId)||offers.find(o=>o.catalogItemId===autoRow.id&&o.inventoryItemId===otherStock.id&&o.isActive!==false);
+assert.ok(archivedOffer);
+const freshStock={id:'stock-db-3',itemId:'stock-3',tenantId:'tenant',name:'Re-added stock',code:null,sku:'',barcode:'',identifierPairs:[],unit:'г'};
+const previousTx=db.$transaction;
+db.$transaction=async callback=>previousTx(async tx=>{
+  const active=[stock,freshStock];
+  tx.inventoryItem.findFirst=async ({where})=>active.find(x=>where.id?x.id===where.id:where.code?x.code===where.code:x.itemId===where.itemId)||null;
+  tx.inventoryItem.findMany=async ({where})=>active.filter(x=>!where.id?.not||x.id!==where.id.not);
+  tx.inventoryItem.update=async ({where,data})=>Object.assign(active.find(x=>x.id===where.id),data);
+  tx.inventorySupplierOffer.updateMany=async ({where,data})=>{const selected=offers.filter(o=>o.isActive!==false&&o.counterpartyId===where.counterpartyId&&o.catalogItemId===where.catalogItemId&&o.inventoryItemId===otherStock.id&&otherStock.archivedAt);selected.forEach(o=>Object.assign(o,data));return {count:selected.length};};
+  return callback(tx);
+});
+const restored=await service.link('tenant',company.id,autoRow.id,freshStock.itemId);
+assert.equal(restored.itemId,freshStock.itemId);
+assert.equal(archivedOffer.isActive,false);
+assert.equal(archivedOffer.inventoryItemId,otherStock.id);
+assert.equal(freshStock.barcode,autoRow.barcode);
+console.log('PASS: archived offer cannot block new catalog linkage');
