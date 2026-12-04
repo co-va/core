@@ -2405,7 +2405,9 @@ export class InventoryService {
         const itemId = text(row.itemId);
         const item = byId.get(itemId) as AnyRecord;
         const full = row.fullBalance === true;
-        const quantity = full ? 0 : Number(String(row.quantity ?? '').replace(',', '.'));
+        if (full && row.measurement != null) throw new BadRequestException('Укажите один способ перемещения.');
+        // A measured request deliberately has no ordinary quantity, so an older API rejects it rather than silently losing its physical count.
+        const quantity = full ? 0 : Number(String((row.measurement == null ? row.quantity : row.expectedStockQuantity) ?? '').replace(',', '.'));
         if (!full && (!Number.isFinite(quantity) || quantity <= 0))
           throw new BadRequestException('Количество переноса должно быть положительным.');
         let stock: number;
