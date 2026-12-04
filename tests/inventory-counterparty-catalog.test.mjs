@@ -86,7 +86,7 @@ linkOwner.latestCatalogInTx=async()=>({id:'list'});
 linkOwner.requireAccess = async () => {};
 linkOwner.company = async () => ({name:'Ingeacom',discountPercent:null});
 linkOwner.appliedDiscount = () => null;
-const stock = [{id:'db-10G',itemId:'10G',code:'100001',unit:'г',primaryOfferId:null}, {id:'db-other',itemId:'other',code:'100002',unit:'г',primaryOfferId:null}];
+const stock = [{id:'db-10G',itemId:'10G',code:'CHI-10G',unit:'г',primaryOfferId:null}, {id:'db-other',itemId:'other',code:'5 Volt',unit:'г',primaryOfferId:null}];
 const supplierRows = [{id:'old',supplierSku:'A',barcode:'01',name:'10G old',unit:'г',packageQuantity:60,listPrice:500,discountPercent:null,actualPrice:null},
   {id:'new',supplierSku:'B',barcode:'02',name:'10G new',unit:'г',packageQuantity:60,listPrice:550,discountPercent:null,actualPrice:null}];
 const offers = [];
@@ -110,7 +110,7 @@ const linkTx = {
 };
 linkOwner.prisma = {$transaction:async fn => fn(linkTx)};
 const firstLink = await linkOwner.link('tenant','supplier','old','10G');
-const alternateLink = await linkOwner.link('tenant','supplier','new','',undefined,'100001');
+const alternateLink = await linkOwner.link('tenant','supplier','new','',undefined,'CHI-10G');
 const repeatedLink = await linkOwner.link('tenant','supplier','new','10G');
 assert.equal(offers.length,2);
 assert.notEqual(firstLink.offerId,alternateLink.offerId);
@@ -125,7 +125,7 @@ assert.equal(stock[0].identifierPairs.length,2);
 assert.equal(identity.selectStockIdentifiers(stock[0],{barcode:'02'}).sku,'B');
 assert.equal(identity.selectStockIdentifiers(stock[0],{sku:'B'}).barcode,'02');
 assert.throws(()=>identity.selectStockIdentifiers(stock[0],{sku:'A',barcode:'02'}));
-assert.equal(alternateLink.code,'100001');
+assert.equal(alternateLink.code,'CHI-10G');
 console.log('PASS: code linkage and synchronized identifier pairs');
 
 assert.equal(identity.sameSupplierArticle({supplierSku:'A',barcode:'01'},{supplierSku:'A',barcode:'02'}),false);
@@ -134,7 +134,25 @@ assert.equal(identity.sameSupplierArticle({supplierSku:'A'},{supplierSku:'A',bar
 await assert.rejects(()=>identity.assertStockBarcodeAvailable(linkTx,'tenant','02','db-other'), /другой складской/);
 console.log('PASS: cross-card historical barcode conflict and compatible catalog pair');
 
-const batch=await linkOwner.linkCatalogCodes('tenant','supplier',{links:[{rowId:'old',code:'100001'},{rowId:'new',code:'100001'}]});
+const batch=await linkOwner.linkCatalogCodes('tenant','supplier',{links:[{rowId:'old',code:'CHI-10G'},{rowId:'new',code:'CHI-10G'}]});
 assert.equal(batch.links.length,2);
 assert.equal(offers.length,2);
 console.log('PASS: batch code links reuse existing supplier offers');
+
+const manualSource=inventory.slice(inventory.indexOf('  private async manualInventoryCode('),inventory.indexOf('  private inventoryPosition('))
+  .replace('private async','async').replace(/:\s*(Tx|string|unknown)\b/g,'');
+const ManualCode=new Function('BadRequestException','return class {'+manualSource+'}')(Error);
+const manual=new ManualCode();
+const codes=[{id:'one',tenantId:'tenant',code:'CHI-10G'},{id:'two',tenantId:'other',code:'005'}];
+const codeDb={inventoryItem:{findFirst:async({where})=>codes.find(row=>row.tenantId===where.tenantId&&row.code===where.code&&row.id!==where.id?.not)}};
+assert.equal(await manual.manualInventoryCode(codeDb,'tenant',undefined),null);
+assert.equal(await manual.manualInventoryCode(codeDb,'tenant','  '),null);
+assert.equal(await manual.manualInventoryCode(codeDb,'tenant',' 005 '),'005');
+assert.equal(await manual.manualInventoryCode(codeDb,'tenant','Краска 10G'),'Краска 10G');
+assert.equal(await manual.manualInventoryCode(codeDb,'tenant','CHI-10G','one'),'CHI-10G');
+await assert.rejects(()=>manual.manualInventoryCode(codeDb,'tenant','CHI-10G','other'),/уже присвоен/);
+assert.match(schema,/code\s+String\?/);
+assert.doesNotMatch(schema,/code\s+String\s+@default\(dbgenerated/);
+assert.match(inventory,/code=await this\.manualInventoryCode\(tx,tenantId,source\.code\)/);
+assert.match(inventory,/data\.code=await this\.manualInventoryCode\(owner,tenantId,source\.code,current\.id\)/);
+console.log('PASS: optional personal codes, exact leading zeros and text, tenant uniqueness');

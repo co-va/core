@@ -1274,6 +1274,20 @@ export class InventoryService {
       throw new BadRequestException('Такое короткое название уже есть на складе. Укажите другое.');
   }
 
+  private async manualInventoryCode(tx: Tx, tenantId: string, value: unknown, exceptId = '') {
+    if (value == null || value === '') return null;
+    if (typeof value !== 'string') throw new BadRequestException('Код должен быть текстом.');
+    const code = value.trim();
+    if (!code) return null;
+    if (code.length > 128) throw new BadRequestException('Код не должен превышать 128 символов.');
+    const existing = await tx.inventoryItem.findFirst({
+      where: {tenantId,code,...(exceptId ? {id:{not:exceptId}} : {})},
+      select:{id:true},
+    });
+    if (existing) throw new BadRequestException('Этот код уже присвоен другой складской карточке. Свяжите товар с ней.');
+    return code;
+  }
+
   private inventoryPosition(value: unknown): number {
     if (value == null) return 0;
     if (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > 2147483647)
@@ -1492,6 +1506,7 @@ export class InventoryService {
       await this.lockInventoryOrder(tx, tenantId);
       await this.assertInventoryNameAvailable(tx, tenantId, name);
       await assertStockBarcodeAvailable(tx,tenantId,source.barcode);
+      const code=await this.manualInventoryCode(tx,tenantId,source.code);
       const manufacturer = optionalText(source.manufacturer);
       // Normalize older gaps/blank ranks before determining an insertion slot.
       const existing = await this.compactInventoryPositions(tx, tenantId, manufacturer);
@@ -1509,6 +1524,7 @@ export class InventoryService {
         data: {
           tenantId,
           itemId,
+          code,
           name,
           classificationGroupId,
           ...(criteriaValues === undefined ? {} : { criteriaValues }),
@@ -1616,7 +1632,7 @@ export class InventoryService {
     if (!raw.length || raw.length > 100)
       throw new BadRequestException('Выберите от 1 до 100 позиций для изменения.');
     const allowed = new Set([
-      'category', 'productType', 'name', 'manufacturer', 'sku', 'barcode',
+      'category', 'productType', 'name', 'manufacturer', 'code', 'sku', 'barcode',
       'supplier', 'referencePrice', 'unit', 'packageQuantity',
       'grossWeight', 'tareWeight', 'minStock', 'targetStock',
       'canConsume', 'canSell',
@@ -1698,7 +1714,7 @@ export class InventoryService {
     if (!db && 'position' in source && !('expectedPosition' in source))
       throw new BadRequestException('Обновите склад перед изменением номера.');
     // A number edit or company transfer is atomic with its order adjustment.
-    if (!db && ('sku' in source || 'barcode' in source || 'name' in source || 'position' in source || 'manufacturer' in source || 'category' in source
+    if (!db && ('code' in source || 'sku' in source || 'barcode' in source || 'name' in source || 'position' in source || 'manufacturer' in source || 'category' in source
         || 'productType' in source || 'classificationGroupId' in source
         || 'criteriaValues' in source
         || 'targetStock' in source || source.archived === true)) {
@@ -1708,7 +1724,7 @@ export class InventoryService {
       return this.snapshot(tenantId);
     }
     const owner = db || this.prisma;
-    if (db && ('sku' in source || 'barcode' in source || 'name' in source || 'position' in source || 'manufacturer' in source || source.archived === true))
+    if (db && ('code' in source || 'sku' in source || 'barcode' in source || 'name' in source || 'position' in source || 'manufacturer' in source || source.archived === true))
       await this.lockInventoryOrder(owner, tenantId);
     const current = await owner.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
     if (!current) throw new NotFoundException('Позиция склада не найдена');
@@ -1747,6 +1763,7 @@ export class InventoryService {
     for (const key of ['manufacturer', 'productType', 'category', 'location', 'supplier'] as const) {
       if (key in source) data[key] = optionalText(source[key]);
     }
+    if ('code' in source) data.code=await this.manualInventoryCode(owner,tenantId,source.code,current.id);
     if ('sku' in source || 'barcode' in source) {
       const identifiers = selectStockIdentifiers(current,source);
       if (identifiers.barcode !== current.barcode)

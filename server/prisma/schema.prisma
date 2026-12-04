@@ -1031,7 +1031,7 @@ model InventoryItem {
   id                String   @id @default(cuid())
   tenantId          String
   itemId            String
-  code              String   @default(dbgenerated("(nextval('inventory_item_code_seq'::regclass))::text"))
+  code              String?
   identifierPairs   Json     @default("[]")
   name              String
   catalogName       String   @default("")
