@@ -992,7 +992,7 @@ export class InventoryCounterpartyService {
       const rowById=new Map(rows.map(row=>[row.id,row])),itemByCode=new Map(items.map(item=>[item.code,item]));
       const result=[];
       for(const entry of links) {
-        const row=rowById.get(entry.rowId),item=itemByCode.get(entry.code);
+        const row=rowById.get(entry.rowId),item=itemByCode.has(entry.code)?await tx.inventoryItem.findFirst({where:{tenantId,code:entry.code,archivedAt:null}}):null;
         if(!row || !item) throw new BadRequestException('Строка или код больше не доступны: '+entry.code);
         // A manually changed code explicitly corrects the catalog association.
         // Archive the former offer, preserving the old order/movement references.
@@ -1009,7 +1009,7 @@ export class InventoryCounterpartyService {
           const pairs=stockIdentifierPairs(old);
           if(barcode && pairs.some(pair=>same(pair.barcode,barcode))){
             const otherOffers=await tx.inventorySupplierOffer.findMany({where:{tenantId,inventoryItemId:old.id,isActive:true,id:{not:previous.id},catalogItemId:{not:null}}});
-            const otherRows=otherOffers.length?await tx.inventoryCounterpartyCatalogItem.findMany({where:{tenantId,id:{in:otherOffers.map(offer=>offer.catalogItemId!).filter(Boolean)}}}):[];
+            const otherRows=otherOffers.length?await tx.inventoryCounterpartyCatalogItem.findMany({where:{tenantId,id:{in:otherOffers.flatMap(offer=>offer.catalogItemId?[offer.catalogItemId]:[])}}}):[];
             if(otherRows.some(other=>same(other.barcode,barcode))||pairs.some(pair=>same(pair.barcode,barcode)&&!same(pair.sku,row.supplierSku)))
               throw new BadRequestException('Штрихкод используется другой связью предыдущей позиции.');
             const remaining=pairs.filter(pair=>!(same(pair.barcode,barcode)&&same(pair.sku,row.supplierSku)));
