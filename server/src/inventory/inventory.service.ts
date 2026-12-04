@@ -2,7 +2,7 @@ import { Prisma } from '@prisma/client';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { InventoryCriteriaService } from './inventory-criteria.service';
 import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
@@ -1815,6 +1815,51 @@ export class InventoryService {
     if (changedManufacturer || source.archived === true)
       await this.compactInventoryPositions(owner, tenantId, String(current.manufacturer || ''));
     return db ? { itemId } : this.snapshot(tenantId);
+  }
+
+  async correctPurchaseOrder(tenantId: string,orderId: string,body: unknown) {
+    const raw=objectValue(body);
+    const correctionId=text(raw.correctionId), expected=new Date(text(raw.expectedUpdatedAt));
+    if(!correctionId || correctionId.length>128 || !Number.isFinite(expected.getTime()))
+      throw new BadRequestException('Обновите заказ перед исправлением.');
+    const signature=createHash('sha256').update(JSON.stringify([raw.counterpartyId||'',raw.note??null,raw.lines,
+      raw.actualPaidTotal??null,raw.expectedUpdatedAt,raw.reason||''])).digest('hex');
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+      const order=await tx.inventoryPurchaseOrder.findUnique({
+        where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
+      });
+      if(!order || !order.financeOperationId) throw new BadRequestException('Оплаченный заказ не найден.');
+      if(await this.finance.inventoryPurchaseCorrectionAppliedInTx(tx,tenantId,order.financeOperationId,orderId,correctionId,signature)) return;
+      if(order.status!=='paid' || order.receiptMovementId || new Date(order.updatedAt).getTime()!==expected.getTime())
+        throw new BadRequestException('Заказ изменился или уже получен. Обновите его.');
+      let supplier=text(order.supplier);
+      const counterpartyId=text(raw.counterpartyId);
+      if(counterpartyId) {
+        const company=await tx.inventoryCounterparty.findFirst({where:{tenantId,id:counterpartyId,archivedAt:null}});
+        if(!company) throw new BadRequestException('Контрагент не найден.');
+        const companies=await tx.inventoryCounterparty.findMany({where:{tenantId,archivedAt:null},select:{name:true}});
+        const key=(value:unknown)=>text(value).replace(/\s+/g,' ').toLocaleLowerCase('ru-RU');
+        if(companies.filter((value:AnyRecord)=>key(value.name)===key(company.name)).length!==1)
+          throw new BadRequestException('Уточните наименование контрагента.');
+        supplier=company.name;
+      }
+      if(!supplier) throw new BadRequestException('Выберите контрагента.');
+      const lines=await this.preparePurchaseOrderLines(tx,tenantId,raw.lines,supplier);
+      const note=raw.note==null?order.note:optionalText(raw.note);
+      await this.finance.correctInventoryPurchaseExpenseInTx(tx,tenantId,order.financeOperationId,orderId,
+        lines.map(line=>({name:line.name,packages:line.packages,packPrice:line.packPrice})),
+        {id:correctionId,signature,actualPaidTotal:raw.actualPaidTotal,reason:text(raw.reason),
+          beforeOrder:{supplier:order.supplier,note:order.note,lines:order.lines.map((line:AnyRecord)=>({
+            itemId:line.itemId,name:line.name,offerId:line.offerId,sku:line.sku,barcode:line.barcode,
+            packages:line.packages,packPrice:decimalNumber(line.packPrice),packageSize:decimalNumber(line.packageSize),
+          }))}},
+      );
+      await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
+      await tx.inventoryPurchaseOrderLine.createMany({data:lines.map(line=>({...line,purchaseOrderId:order.id}))});
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{supplier,note}});
+    },{timeout:60000,maxWait:10000});
+    return this.snapshot(tenantId);
   }
 
   private async findCatalogItem(owner: Tx | PrismaService, tenantId: string, itemId: string) {
