@@ -1683,7 +1683,11 @@ export class InventoryService {
       if (items.length !== ids.length)
         throw new BadRequestException('Одна из позиций не найдена. Обновите остатки.');
       const active = items.filter((item: AnyRecord) => !item.archivedAt);
-      if (!active.length) return; // An acknowledged retry is idempotent.
+      if (!active.length) {
+        // Repair legacy archived rows on an idempotent retry, without deleting history.
+        await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},data:{isActive:false}});
+        return;
+      }
       // Lock the selected items with one query, rather than one per product.
       await tx.$queryRaw`SELECT id FROM "InventoryItem"
         WHERE id IN (${Prisma.join(active.map((item: AnyRecord) => item.id))})
@@ -1695,6 +1699,7 @@ export class InventoryService {
       });
       if (updated.count !== active.length)
         throw new BadRequestException('Состав товаров изменился. Повторите операцию.');
+      await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},data:{isActive:false}});
       // Removing a numbered product must never leave a gap in its company.
       // The archive flag and rank compaction commit in the SAME transaction.
       for (const manufacturer of [...new Set<string>(active.map((item: AnyRecord) =>
@@ -1848,6 +1853,7 @@ export class InventoryService {
       if (!db) throw new BadRequestException('Для удаления требуется транзакция.');
       await this.assertItemsCanBeArchived(db, tenantId, [current]);
       data.archivedAt = new Date();
+      await db.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:current.id,isActive:true},data:{isActive:false}});
     }
 
     await owner.inventoryItem.update({ where: { id: current.id }, data });
