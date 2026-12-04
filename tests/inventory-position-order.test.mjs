@@ -394,7 +394,17 @@ const inventoryArchiveRows=[
   {id:'archive-w',itemId:'WELLA',tenantId:'tenant',manufacturer:'Wella',
     name:'Other',position:1,archivedAt:null,balance:99},
 ];
+const archiveOffers=[
+  {id:'old-offer',tenantId:'tenant',inventoryItemId:'archive-1',catalogItemId:'supplier-row',isActive:true},
+  {id:'manual-offer',tenantId:'tenant',inventoryItemId:'archive-1',catalogItemId:null,isActive:true},
+  {id:'unrelated',tenantId:'tenant',inventoryItemId:'archive-w',isActive:true},
+  {id:'other-tenant',tenantId:'other',inventoryItemId:'archive-1',isActive:true},
+];
 const archiveDb={
+  inventorySupplierOffer:{updateMany:async ({where,data})=>{
+    const targets=archiveOffers.filter(row=>row.tenantId===where.tenantId&&where.inventoryItemId.in.includes(row.inventoryItemId)&&row.isActive===where.isActive);
+    targets.forEach(row=>Object.assign(row,data));return {count:targets.length};
+  }},
   lockCount:0,
   $queryRaw:async()=>[],
   inventoryItem:{
@@ -430,8 +440,12 @@ assert.deepEqual(inventoryArchiveRows.slice(0,5).map(row=>row.position),
 assert.ok(inventoryArchiveRows[1].archivedAt instanceof Date);
 assert.equal(inventoryArchiveRows[5].position,1,'Archiving CHI does not modify Wella');
 assert.equal(inventoryArchiveRows[0].balance,5,'Archive only modifies ranks and archivedAt');
+assert.deepEqual(archiveOffers.map(row=>row.isActive),[false,false,true,true],'Only archived stock links cease to be active');
+assert.equal(archiveOffers[0].catalogItemId,'supplier-row','Historical reference remains');
+archiveOffers[0].isActive=true; // Legacy archive with a surviving offer.
 const retry=await archiveEngine.archiveSelectedItems('tenant',{itemIds:['SKU-1']});
 assert.deepEqual(retry.positions,[],'Retry after successful archive is idempotent');
+assert.equal(archiveOffers[0].isActive,false,'Retry repairs legacy links');
 assert.match(source,/if \(changedManufacturer \|\| source\.archived === true\)/,
   'Single-item archive and company transfer close the old rank gap');
 
