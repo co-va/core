@@ -2405,7 +2405,9 @@ export class InventoryService {
         const itemId = text(row.itemId);
         const item = byId.get(itemId) as AnyRecord;
         const full = row.fullBalance === true;
-        const quantity = full ? 0 : Number(String(row.quantity ?? '').replace(',', '.'));
+        if (full && row.measurement != null) throw new BadRequestException('Укажите один способ перемещения.');
+        // A measured request deliberately has no ordinary quantity, so an older API rejects it rather than silently losing its physical count.
+        const quantity = full ? 0 : Number(String((row.measurement == null ? row.quantity : row.expectedStockQuantity) ?? '').replace(',', '.'));
         if (!full && (!Number.isFinite(quantity) || quantity <= 0))
           throw new BadRequestException('Количество переноса должно быть положительным.');
         let stock: number;
@@ -2422,6 +2424,47 @@ export class InventoryService {
             total + (line.containerDelta == null ? 0 : Number(line.containerDelta)), 0);
           if (count < 0) throw new BadRequestException('Исправьте учёт упаковок перед переносом: ' + item.name);
           if (count > 0) physicalQuantities.set(itemId, count);
+        } else if (row.measurement != null) {
+          // A weighed subset uses its actual container count and gross weight.
+          // Count without weight means sealed units of the configured nominal.
+          const measurement = objectValue(row.measurement);
+          const count = Number(measurement.count);
+          const tare = item.tareWeight == null ? NaN : Number(item.tareWeight);
+          const grossNominal = item.grossWeight == null ? NaN : Number(item.grossWeight);
+          const stored = canonicalInventoryUnit(item.unit);
+          const expense = canonicalInventoryUnit(item.consumeUnit) || (stored === 'г' ? stored : null);
+          if (expense !== 'г' || !Number.isSafeInteger(count) || count <= 0 ||
+              canonicalInventoryUnit(row.unit) !== stored)
+            throw new BadRequestException('Укажите количество тюбиков и единицу учёта.');
+          const nominal = Number(item.nominalQuantity);
+          const net = Number.isFinite(tare) && tare >= 0 && grossNominal > tare
+            ? grossNominal - tare : canonicalInventoryUnit(item.nominalUnit) === 'г' && nominal > 0
+              ? nominal : Number(item.packageQuantity);
+          const rules = Array.isArray(item.conversionRules) ? item.conversionRules : [];
+          const gramRule = rules.find((r: AnyRecord) => canonicalInventoryUnit(r.unit) === 'г');
+          const pieceRule = rules.find((r: AnyRecord) => canonicalInventoryUnit(r.unit) === 'шт.');
+          const gramFactor = stored === 'г' ? 1 : gramRule ? Number(gramRule.stockPerUnit)
+            : stored === 'шт.' && net > 0 ? 1 / net : null;
+          if (!(gramFactor != null && Number.isFinite(gramFactor) && gramFactor > 0))
+            throw new BadRequestException('Не указан перевод граммов в складскую единицу.');
+          if (measurement.grossWeight != null) {
+            const gross = Number(measurement.grossWeight);
+            if (!Number.isFinite(gross) || gross <= 0 || !Number.isFinite(tare) || tare < 0)
+              throw new BadRequestException('Укажите общий вес и массу тары.');
+            const content = Math.round((gross - count * tare) * 1000) / 1000;
+            if (!(content > 0) || (net > 0 && content > count * net + 0.001))
+              throw new BadRequestException('Проверьте общий вес и количество тюбиков.');
+            stock = content * gramFactor;
+          } else {
+            const pieceFactor = stored === 'шт.' ? 1 : pieceRule ? Number(pieceRule.stockPerUnit)
+              : net > 0 ? net * gramFactor : null;
+            if (!(pieceFactor != null && Number.isFinite(pieceFactor) && pieceFactor > 0))
+              throw new BadRequestException('Укажите содержимое одной штуки.');
+            stock = count * pieceFactor;
+          }
+          if (Math.abs(Math.round(stock * 1000) / 1000 - quantity) > EPSILON)
+            throw new BadRequestException('Пересчёт количества изменился. Откройте позицию повторно.');
+          physicalQuantities.set(itemId, count);
         } else {
           try {
             stock = stockQuantityForUnit({ unit: item.unit, packageQuantity: item.packageQuantity,
@@ -2438,7 +2481,7 @@ export class InventoryService {
         quantities.set(itemId, (quantities.get(itemId) || 0) + stock);
         // A weighed tube transferred by 'шт.' has two independent dimensions:
         // its usable grams/ml and the exact number of physical containers.
-        if (!full && ['г','мл'].includes(canonicalInventoryUnit(item.unit) || '') &&
+        if (!full && row.measurement == null && ['г','мл'].includes(canonicalInventoryUnit(item.unit) || '') &&
             canonicalInventoryUnit(row.unit || item.unit) === 'шт.') {
           if (!Number.isSafeInteger(quantity))
             throw new BadRequestException('Тюбики переносятся целыми штуками.');
@@ -2459,7 +2502,7 @@ export class InventoryService {
         const available = (prior as AnyRecord[]).reduce((sum: number, line: AnyRecord) =>
           sum + (line.containerDelta == null ? 0 : Number(line.containerDelta)), 0);
         if (containers > available)
-          throw new BadRequestException('Недостаточно целых тюбиков на исходном складе.');
+          throw new BadRequestException('Недостаточно учтённых единиц тары. Проверьте фактическое количество на исходном складе.');
       }
       const movement = await tx.inventoryMovement.create({ data: {
         tenantId, movementId, kind: 'TRANSFER', status: 'completed',
