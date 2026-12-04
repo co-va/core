@@ -931,11 +931,15 @@ export class InventoryCounterpartyService {
       if (linkedRow && linkedRow.inventoryItemId !== item.id)
         throw new BadRequestException('Эта позиция уже связана с другой карточкой склада.');
 
-      const existing = linkedRow || await tx.inventorySupplierOffer.findFirst({
-        where: { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true },
+      // Reuse an exact catalog row or one unambiguous compatible manual
+      // placeholder; never overwrite a different linked article.
+      const manualCandidates = linkedRow ? [] : await tx.inventorySupplierOffer.findMany({
+        where: { tenantId, inventoryItemId: item.id, counterpartyId: id,
+          isActive: true, catalogItemId: null,
+          OR: [{ supplierSku: row.supplierSku }, { supplierSku: '' }] },
+        take: 2,
       });
-      if (existing?.catalogItemId && existing.catalogItemId !== row.id)
-        throw new BadRequestException('У позиции уже есть другая связь с каталогом этого контрагента.');
+      const existing = linkedRow || (manualCandidates.length === 1 ? manualCandidates[0] : null);
       const unit = (value: unknown) => plain(value).toLocaleLowerCase('ru-RU').replace(/\.$/, '');
       const supplierUnit = unit(row.unit), itemUnit = unit(item.unit);
       const explicit = requestedUnits == null ? null : Number(requestedUnits);
@@ -976,15 +980,23 @@ export class InventoryCounterpartyService {
         actualPrice: row.actualPrice == null ? null : Number(row.actualPrice),
         discountPercent: fields.discountPercent,
       });
-      await tx.inventoryItem.update({
-        where: { id: item.id },
-        data: {
-          primaryOfferId: offerId,
-          supplier: company.name,
-          catalogName: row.name,
-          ...(currentPrice == null ? {} : { referencePrice: currentPrice }),
-        },
-      });
+      const primary = item.primaryOfferId ? await tx.inventorySupplierOffer.findFirst({
+        where: { tenantId, inventoryItemId: item.id, counterpartyId: id,
+          offerId: item.primaryOfferId, isActive: true },
+      }) : null;
+      // Keep the explicitly selected primary when linking another article
+      // from its supplier; the alternate retains its own price.
+      if (!primary || primary.offerId === offerId) {
+        await tx.inventoryItem.update({
+          where: { id: item.id },
+          data: {
+            primaryOfferId: offerId,
+            supplier: company.name,
+            catalogName: row.name,
+            ...(currentPrice == null ? {} : { referencePrice: currentPrice }),
+          },
+        });
+      }
       return { offerId, itemId };
     });
   }
