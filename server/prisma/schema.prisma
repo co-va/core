@@ -1046,7 +1046,7 @@ model InventoryItem {
   productType       String   @default("")
   classificationGroupId String?
   criteriaValues      Json?
-  unit              String   @default("")
+  unit              String   @default("шт.")
   category          String   @default("")
   sku               String   @default("")
   barcode           String   @default("")

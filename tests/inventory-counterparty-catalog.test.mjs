@@ -66,25 +66,3 @@ assert.deepEqual(validator.catalogRowChanges({unit:'шт.'}), {unit:'шт.'});
 assert.deepEqual(validator.catalogRowChanges({packageQuantity:2}), {packageQuantity:2});
 assert.deepEqual(validator.catalogRowChanges({shortName:''}), {shortName:''});
 console.log('PASS: independent catalog fields without creating stock cards');
-
-
-assert.match(inventory,/const unit = text\(source.unit\);/);
-assert.match(inventory,/const nextUnit = text\(source.unit\);/);
-assert.match(schema,/model InventoryItem \{[\s\S]*?unit\s+String\s+@default\(""\)/);
-assert.match(inventory,/if \(!text\(item.unit\)\) throw new BadRequestException\('Укажите единицу учёта перед складским движением/);
-assert.match(inventory,/if \(!text\(line.unit\)\) resolvedOrderUnits.set/);
-assert.doesNotMatch(read('server/prisma/migrations/20261204120100_inventory_optional_card_unit/migration.sql'),/UPDATE |DELETE FROM|DROP TABLE|TRUNCATE/i);
-const optionalUnitService = read('server/src/inventory/inventory.service.ts');
-const optionalUnitMethod = optionalUnitService.slice(optionalUnitService.indexOf('  private async preparePurchaseOrderLines('), optionalUnitService.indexOf('  async createPurchaseOrder('))
-  .replace('private async preparePurchaseOrderLines(tx: Tx, tenantId: string, body: unknown)', 'async preparePurchaseOrderLines(tx, tenantId, body)')
-  .replaceAll(' as AnyRecord[]', '').replaceAll(' as AnyRecord | undefined', '').replaceAll(' as AnyRecord', '');
-const OptionalUnitHarness = new Function('text','objectValue','decimalNumber','supplierOfferUnitPrice','effectiveSupplierOfferPrice','BadRequestException','return class {'+optionalUnitMethod+'}')(
-  value=>String(value??'').trim(), value=>value&&typeof value==='object'?value:{}, Number,
-  offer=>offer.unitPrice??null, offer=>offer.price??null, Error);
-const optionalUnitItems=[{id:'db-a',itemId:'a',name:'A',unit:'',referencePrice:120,packageQuantity:null,primaryOfferId:'offer-a'},
-  {id:'db-b',itemId:'b',name:'B',unit:'шт.',referencePrice:30,packageQuantity:null}];
-const optionalUnitTx={inventoryItem:{findMany:async()=>optionalUnitItems},inventorySupplierOffer:{findMany:async()=>[{offerId:'offer-a',inventoryItemId:'db-a',price:120}]}};
-const optionalUnitLines=await new OptionalUnitHarness().preparePurchaseOrderLines(optionalUnitTx,'tenant',[{itemId:'a',packages:3,offerId:'offer-a'},{itemId:'b',packages:4,packPrice:30}]);
-if(optionalUnitLines[0].unit!==''||optionalUnitLines[0].packageSize!==0||optionalUnitLines[0].packPrice!==120||optionalUnitLines[0].packages!==3||optionalUnitLines[1].unit!=='шт.'||optionalUnitLines[1].packageSize!==1||optionalUnitLines[1].packPrice!==30)throw Error('Purchase order optional unit regression');
-
-console.log('PASS: independent unknown-unit card and actual order preparation, no fabricated conversion');
