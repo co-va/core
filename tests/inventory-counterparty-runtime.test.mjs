@@ -440,8 +440,8 @@ db.$transaction=async callback=>previousTx(async tx=>{
   tx.inventorySupplierOffer.updateMany=async ({where,data})=>{const selected=offers.filter(o=>o.isActive!==false&&o.counterpartyId===where.counterpartyId&&o.catalogItemId===where.catalogItemId&&o.inventoryItemId===otherStock.id&&otherStock.archivedAt);selected.forEach(o=>Object.assign(o,data));return {count:selected.length};};
   return callback(tx);
 });
-const restored=await service.link('tenant',company.id,autoRow.id,freshStock.itemId);
-assert.equal(restored.itemId,freshStock.itemId);
+const readdedLink=await service.link('tenant',company.id,autoRow.id,freshStock.itemId);
+assert.equal(readdedLink.itemId,freshStock.itemId);
 assert.equal(archivedOffer.isActive,false);
 assert.equal(archivedOffer.inventoryItemId,otherStock.id);
 assert.equal(freshStock.barcode,autoRow.barcode);
