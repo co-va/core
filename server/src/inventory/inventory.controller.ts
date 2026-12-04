@@ -100,6 +100,11 @@ export class InventoryController {
     return this.inventory.updateStorageLocation(request.auth!.tenantId, locationId, body);
   }
 
+  @Post('storage-locations/:locationId/unassign-items')
+  unassignStorageItems(@Req() request: AuthenticatedRequest, @Param('locationId') locationId: string, @Body() body: unknown) {
+    return this.inventory.unassignStorageItems(request.auth!.tenantId, locationId, body);
+  }
+
   @Post('transfers')
   transferStock(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     return this.inventory.transferStock(request.auth!.tenantId, body);

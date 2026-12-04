@@ -455,6 +455,35 @@ export class InventoryService {
       orderBy: { position: 'asc' },
     }) : [];
 
+    // Receipt supplier is a historical fact on the originating lot, not the
+    // item's current supplier. Read exact inbound allocations, including fully
+    // consumed lots, for the visible receipt documents only.
+    const receiptIds = new Set(movements.filter(movement => movement.kind === 'RECEIPT').map(movement => movement.id));
+    const receiptLines = lines.filter(line => receiptIds.has(line.inventoryMovementId) && line.direction === 'IN' && decimalNumber(line.quantity) > 0);
+    const receiptAllocations = receiptLines.length
+      ? await this.prisma.inventoryMovementAllocation.findMany({
+        where: { tenantId, inventoryMovementLineId: { in: receiptLines.map(line => line.id) }, lot: { tenantId } },
+        select: { inventoryMovementLineId: true, lot: { select: { supplier: true, inventoryItemId: true } } },
+      }) : [];
+    const allocationsByLine = new Map<string, AnyRecord[]>();
+    for (const allocation of receiptAllocations) {
+      const group = allocationsByLine.get(allocation.inventoryMovementLineId) || [];
+      group.push(allocation.lot);
+      allocationsByLine.set(allocation.inventoryMovementLineId, group);
+    }
+    const suppliersByMovement = new Map<string, Set<string>>();
+    const incompleteReceipts = new Set<string>();
+    for (const line of receiptLines) {
+      const linked = allocationsByLine.get(line.id) || [];
+      if (!linked.length || linked.some(lot => lot.inventoryItemId !== line.inventoryItemId || !text(lot.supplier))) {
+        incompleteReceipts.add(line.inventoryMovementId);
+        continue;
+      }
+      const names = suppliersByMovement.get(line.inventoryMovementId) || new Set<string>();
+      for (const lot of linked) names.add(text(lot.supplier));
+      suppliersByMovement.set(line.inventoryMovementId, names);
+    }
+
     const balances = new Map<string, number>();
     const byStorage = new Map<string, Map<string, number>>();
     const byStorageContainers = new Map<string, Map<string, number>>();
@@ -747,6 +776,7 @@ export class InventoryService {
         recordId: movement.recordId,
         procedureKey: movement.procedureKey,
         workplaceKey: movement.workplaceKey,
+        supplier: incompleteReceipts.has(movement.id) ? '' : [...(suppliersByMovement.get(movement.id) || [])].sort().join(', '),
         note: movement.note,
         occurredAt: movement.occurredAt,
         recordedAt: movement.createdAt,
@@ -2222,6 +2252,65 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
+  // Remove catalog visibility at exactly one warehouse. Never archive a
+  // product or fabricate an inventory movement to make a balance disappear.
+  async unassignStorageItems(tenantId: string, locationId: string, body: unknown) {
+    const source = objectValue(body);
+    const ids = Array.isArray(source.itemIds) ? source.itemIds.map(text) : [];
+    if (!locationId || !ids.length || ids.length > 500 || ids.some(id => !id)
+      || new Set(ids).size !== ids.length)
+      throw new BadRequestException('Выберите от 1 до 500 позиций.');
+    const removedItemIds: string[] = [];
+    const retainedItemIds: string[] = [];
+    await this.prisma.$transaction(async (tx: Tx) => {
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-storage'))) AS guard`;
+      await this.assertStorageLocations(tx, tenantId, [locationId]);
+      const location = locationId === PRIMARY_STORAGE ? null : await tx.inventoryStorageLocation.findFirst({
+        where: { tenantId, locationId, archivedAt: null },
+      });
+      const items = await tx.inventoryItem.findMany({
+        where: { tenantId, itemId: { in: ids }, archivedAt: null },
+        orderBy: { id: 'asc' },
+      });
+      // Same row-lock order as transfer. Re-read after locking to preserve
+      // any concurrent assignments added by another operation.
+      for (const item of items) await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${item.id} FOR UPDATE`;
+      const locked = await tx.inventoryItem.findMany({
+        where: { tenantId, itemId: { in: ids }, archivedAt: null },
+      });
+      const byId = new Map<string, AnyRecord>((locked as AnyRecord[]).map(item => [item.itemId, item]));
+      for (const itemId of ids) {
+        const item = byId.get(itemId);
+        if (!item) { retainedItemIds.push(itemId); continue; }
+        const balance = await this.storageBalanceInTx(tx, tenantId, item.id, locationId);
+        const physical = await tx.inventoryMovementLine.findMany({
+          where: { tenantId, inventoryItemId: item.id, storageLocationId: locationId },
+          select: { containerDelta: true },
+        });
+        const containers = (physical as AnyRecord[]).reduce((sum: number, row: AnyRecord) => sum + Number(row.containerDelta || 0), 0);
+        const progress = await tx.inventoryResourceProgress.findFirst({
+          where: { tenantId, inventoryItemId: item.id, storageLocationId: locationId, progress: { gt: 0 } },
+        });
+        if (Math.abs(balance) > EPSILON || containers !== 0 || progress) {
+          retainedItemIds.push(itemId); continue;
+        }
+        const existing: string[] = Array.isArray(item.storageLocationIds)
+          ? item.storageLocationIds.filter((id: unknown): id is string => typeof id === 'string') : [];
+        const legacy = location && item.location.trim().toLocaleLowerCase('ru-RU')
+          === location.name.trim().toLocaleLowerCase('ru-RU');
+        if (existing.includes(locationId) || legacy) {
+          await tx.inventoryItem.update({
+            where: { id: item.id },
+            data: { storageLocationIds: existing.filter(id => id !== locationId),
+              ...(legacy ? { location: '' } : {}) },
+          });
+        }
+        removedItemIds.push(itemId);
+      }
+    }, { timeout: 60000 });
+    return { ...await this.snapshot(tenantId), storageUnassignment: { removedItemIds, retainedItemIds } };
+  }
+
   // One atomic move; paired storage lines cancel globally and do not touch FIFO lots.
   async transferStock(tenantId: string, body: unknown) {
     const source = objectValue(body);
@@ -2241,6 +2330,8 @@ export class InventoryService {
       throw new BadRequestException('Выберите другое место хранения.');
     const movementId = text(source.transferId) || randomUUID();
     await this.prisma.$transaction(async (tx: Tx) => {
+      // Serialize warehouse assignments with unassignment and warehouse archival.
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-storage'))) AS guard`;
       const existing = await tx.inventoryMovement.findFirst({ where: { tenantId, movementId } });
       if (existing) {
         if (existing.kind === 'TRANSFER') return;
