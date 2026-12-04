@@ -2413,7 +2413,7 @@ export class InventoryService {
         let stock: number;
         if (full) {
           stock = await this.storageBalanceInTx(tx, tenantId, item.id, from);
-          if (!(stock > EPSILON)) throw new BadRequestException('Нет остатка для переноса: ' + item.name);
+          if (!(stock > EPSILON)) throw new BadRequestException('Нет учтённого остатка для перемещения: ' + item.name + '. Сначала проведите инвентаризацию, затем повторите перемещение.');
           // A full move includes the actual number of containers recorded at
           // this source. Do not infer tubes from grams or nominal size.
           const physical = await tx.inventoryMovementLine.findMany({
@@ -2491,7 +2491,7 @@ export class InventoryService {
       for (const [itemId, quantity] of quantities) {
         const item = byId.get(itemId) as AnyRecord;
         const available = await this.storageBalanceInTx(tx, tenantId, item.id, from);
-        if (quantity > available + EPSILON) throw new BadRequestException('Недостаточный остаток для переноса: ' + item.name);
+        if (quantity > available + EPSILON) throw new BadRequestException('Недостаточно учтённого остатка: ' + item.name + '. Сначала проведите инвентаризацию, затем повторите перемещение.');
       }
       for (const [itemId, containers] of physicalQuantities) {
         const item = byId.get(itemId) as AnyRecord;
@@ -2502,7 +2502,7 @@ export class InventoryService {
         const available = (prior as AnyRecord[]).reduce((sum: number, line: AnyRecord) =>
           sum + (line.containerDelta == null ? 0 : Number(line.containerDelta)), 0);
         if (containers > available)
-          throw new BadRequestException('Недостаточно учтённых единиц тары. Проверьте фактическое количество на исходном складе.');
+          throw new BadRequestException('Недостаточно учтённых единиц тары. Сначала проведите инвентаризацию, затем повторите перемещение.');
       }
       const movement = await tx.inventoryMovement.create({ data: {
         tenantId, movementId, kind: 'TRANSFER', status: 'completed',

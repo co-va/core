@@ -47,3 +47,11 @@ assert.equal(moves.length,3);
 await assert.rejects(()=>svc.transferStock('tenant',{fromLocationId:'A',toLocationId:'B',lines:[{itemId:'a',unit:'г',measurement:{count:1}}]}));
 assert.equal(moves.length,3);
 console.log('PASS physical transfers: positive quantity, source and destination, nominal units, weighed partials, tare, actual container counts, rejection and conserved total');
+
+// Both mass shortage and physical-container shortage must direct to recount before any movement.
+const beforeShortage=lines.length;
+await assert.rejects(()=>measured('mass-shortage',170,2), /Сначала проведите инвентаризацию/); // Only one recorded container remains at A.
+await assert.rejects(()=>measured('above-mass',425,5), /Сначала проведите инвентаризацию/);
+await assert.rejects(()=>svc.transferStock('tenant',{transferId:'empty-origin',fromLocationId:'A',toLocationId:'B',lines:[{itemId:'a',quantity:180,unit:'г'}]}), /Сначала проведите инвентаризацию/);
+assert.equal(lines.length,beforeShortage);assert.equal(moves.length,3);assert.equal(stock('A')+stock('B'),425);
+console.log('PASS insufficient source stock or tare directs to inventory without writing movements');
