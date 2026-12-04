@@ -912,10 +912,9 @@ export class FinanceService {
 
   // Reuse Finance's canonical ledger and MATERIALS article for a purchase order.
   // This runs in the very same transaction that moves the order to "paid".
-  async recordInventoryPurchaseExpenseInTx(
-    tx: Prisma.TransactionClient, tenantId: string,
-    orderId: string, walletId: string, walletName: string,
-    paidAt: Date, lines: { name: string; packages: number; packPrice: number }[],
+  private async prepareInventoryPurchaseExpense(
+    tx: Prisma.TransactionClient, tenantId: string, walletId: string, walletName: string,
+    lines: { name: string; packages: number; packPrice: number }[],
   ) {
     if (!text(walletId)) throw new BadRequestException('Выберите кошелёк для оплаты заказа');
     if (!lines.length || lines.some(line =>
@@ -933,11 +932,7 @@ export class FinanceService {
       total: money(line.packages * line.packPrice),
     }));
     const total = money(prepared.reduce((sum, line) => sum + line.total, 0));
-    return this.createOperationWithEntries(tx, tenantId, {
-      operationId: `inventory-purchase-${orderId}`,
-      kind: 'manual-expense',
-      source: { type: 'inventory-purchase-order', id: orderId },
-      occurredAt: paidAt,
+    return {
       data: { direction: 'OUT', articleId: article.articleId, walletId, walletName,
         note: 'Оплата заказа на материалы', total,
         lines: prepared.map(line => ({ lineName: line.name, quantity: line.packages,
@@ -948,7 +943,74 @@ export class FinanceService {
         articleName: article.name, lineName: line.name, quantity: line.packages,
         unitPrice: line.packPrice, note: 'Закупочный заказ',
       })),
+    };
+  }
+
+  async recordInventoryPurchaseExpenseInTx(
+    tx: Prisma.TransactionClient, tenantId: string,
+    orderId: string, walletId: string, walletName: string,
+    paidAt: Date, lines: { name: string; packages: number; packPrice: number }[],
+  ) {
+    const document = await this.prepareInventoryPurchaseExpense(tx,tenantId,walletId,walletName,lines);
+    return this.createOperationWithEntries(tx, tenantId, {
+      operationId: `inventory-purchase-${orderId}`,
+      kind: 'manual-expense',
+      source: { type: 'inventory-purchase-order', id: orderId },
+      occurredAt: paidAt,
+      ...document,
     });
+  }
+
+  async inventoryPurchaseCorrectionAppliedInTx(
+    tx: Prisma.TransactionClient,tenantId: string,operationId: string,
+    orderId: string,correctionId: string,signature: string,
+  ) {
+    const current=await tx.financeOperation.findUnique({
+      where:{tenantId_operationId:{tenantId,operationId}},
+    });
+    if (!current || current.sourceType!=='inventory-purchase-order' || current.sourceId!==orderId)
+      throw new BadRequestException('Оплата заказа не найдена.');
+    const previous=arrayValue(objectValue(current.data).purchaseCorrections).find(value=>value.id===correctionId);
+    if (!previous) return false;
+    if (previous.signature!==signature) throw new BadRequestException('Идентификатор исправления уже использован.');
+    return true;
+  }
+
+  // The order owns the correction transaction and holds the order row lock.
+  // Reuse the canonical Finance replacement, not a compensating cash flow.
+  async correctInventoryPurchaseExpenseInTx(
+    tx: Prisma.TransactionClient,tenantId: string,operationId: string,orderId: string,
+    lines: {name:string;packages:number;packPrice:number}[],
+    correction: {id:string;signature:string;actualPaidTotal:unknown;beforeOrder:JsonObject;reason:string},
+  ) {
+    const current=await tx.financeOperation.findUnique({
+      where:{tenantId_operationId:{tenantId,operationId}},include:{ledgerEntries:true},
+    });
+    if (!current || current.sourceType!=='inventory-purchase-order' || current.sourceId!==orderId
+      || current.kind!=='manual-expense' || current.status!=='completed')
+      throw new BadRequestException('Оплата заказа не подлежит исправлению.');
+    if (await tx.financeOperation.findFirst({where:{tenantId,originalOperationId:operationId}}))
+      throw new BadRequestException('У оплаты есть связанные операции.');
+    const oldData=objectValue(current.data);
+    const walletId=text(oldData.walletId), walletName=text(oldData.walletName);
+    const oldTotal=money(oldData.total);
+    const ledgerTotal=money(current.ledgerEntries.reduce((sum,row)=>sum+numberValue(row.amount),0));
+    if (!walletId || !current.ledgerEntries.length || ledgerTotal!==oldTotal ||
+        current.ledgerEntries.some(row=>row.walletId!==walletId || row.direction!=='OUT'))
+      throw new BadRequestException('Оплата не совпадает с зарегистрированными проводками.');
+    const document=await this.prepareInventoryPurchaseExpense(tx,tenantId,walletId,walletName,lines);
+    const nextTotal=document.data.total;
+    const confirmed=correction.actualPaidTotal;
+    if (nextTotal!==oldTotal &&
+      (confirmed==null || confirmed==='' || !Number.isFinite(Number(confirmed)) || Number(confirmed)!==nextTotal))
+      throw new BadRequestException('Подтвердите фактически уплаченную сумму: '+nextTotal);
+    const previous=arrayValue(oldData.purchaseCorrections);
+    await this.replaceOperationWithEntries(tx,tenantId,current,current.occurredAt,{
+      ...oldData,...document.data,
+      purchaseCorrections:[...previous,{id:correction.id,signature:correction.signature,
+        previousTotal:oldTotal,total:nextTotal,reason:correction.reason,recordedAt:new Date().toISOString()}],
+      previousPurchaseOrder:correction.beforeOrder,
+    },document.entries);
   }
 
   // Reimburse a purchase into a wallet, reversing material expense economically.
