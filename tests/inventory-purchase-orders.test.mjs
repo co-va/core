@@ -23,17 +23,18 @@ assert.match(finance, /systemKey: 'MATERIALS'/);
 assert.match(finance, /'inventory-purchase-order'\) throw new BadRequestException/);
 
 const start = service.indexOf('  private async preparePurchaseOrderLines(');
-const end = service.indexOf('  private inventoryPosition(', start);
+const end = service.indexOf('  // An accepted purchase', start);
 assert.ok(start > 0 && end > start);
 const body = service.slice(start, end)
   .replace(/\bprivate async /g, 'async ')
-  .replace(/: \{ name: string \}|: Tx\b|: string\b|: unknown\b|: AnyRecord\b/g, '')
-  .replace(/\s+as Prisma\.TransactionClient\b|\s+as AnyRecord\[\]|\s+as AnyRecord\b/g, '');
+  .replace(/:\s*\{ name: string \}|:\s*AnyRecord\[\]|:\s*(Tx|string|unknown|AnyRecord|number)\b/g, '')
+  .replace(/\s+as Prisma\.TransactionClient\b|\s+as AnyRecord\[\]|\s+as AnyRecord\b/g, '')
+  .replace(/new Map<string,\s*number>/g,'new Map');
 const text = value => String(value ?? '').trim();
 let sequence = 0;
 const Purchase = new Function(
   'objectValue', 'text', 'optionalText', 'BadRequestException',
-  'randomUUID', 'decimalNumber', 'supplierOfferUnitPrice','effectiveSupplierOfferPrice',
+  'randomUUID', 'decimalNumber', 'supplierOfferUnitPrice','effectiveSupplierOfferPrice','PRIMARY_STORAGE',
   'return class TestedPurchaseOwner {' + body + '}',
 )(
   value => value && typeof value === 'object' ? value : {},
@@ -41,7 +42,7 @@ const Purchase = new Function(
   () => 'order-' + (++sequence),
   value => Number(value) || 0,
   offer => offer.unitsPerOffer ? offer.actualPrice / offer.unitsPerOffer : null,
-  offer => offer.actualPrice ?? offer.listPrice ?? null,
+  offer => offer.actualPrice ?? offer.listPrice ?? null,'primary',
 );
 
 const catalog = [
@@ -66,7 +67,7 @@ const tx = {
   inventoryPurchaseOrder: {
     create: async ({ data }) => {
       const row = { id: data.orderId, orderId: data.orderId, status: 'formed',
-        supplier: data.supplier, note: data.note, financeOperationId: '', lines: data.lines.create };
+        supplier: data.supplier, note: data.note, financeOperationId: '', lines: data.lines.create.map((line,i)=>({...line,id:data.orderId+'-line-'+i})) };
       orders.push(row); return row;
     },
     updateMany: async ({ where, data }) => {
@@ -89,7 +90,7 @@ const tx = {
       orders.find(order => order.id === where.purchaseOrderId).lines = [];
     },
     createMany: async ({ data }) => {
-      orders.find(order => order.id === data[0].purchaseOrderId).lines = data;
+      orders.find(order => order.id === data[0].purchaseOrderId).lines = data.map((line,i)=>({...line,id:data[0].purchaseOrderId+'-line-'+i}));
     },
   },
   inventoryMovement: {
@@ -116,6 +117,7 @@ owner.createMovementInTx = async (db, tenantId, movement, options) => {
   receipts.push({ ...movement, options });
 };
 owner.snapshot = async () => ({ orders, receipts, expenses });
+owner.assertStorageLocations=async()=>{};
 
 const created = await owner.createPurchaseOrder('tenant', {
   supplier: 'Seller', lines: [{ itemId: 'a', packages: 2 }, { itemId: 'b', packages: 3 }],
@@ -191,3 +193,16 @@ const secondQuote=await owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a'
 assert.deepEqual([...firstQuote,...secondQuote].map(line=>[line.sku,line.barcode,line.packPrice]),[['A','01',500],['B','02',550]]);
 await assert.rejects(()=>owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'old',packages:1}],'Different seller'));
 console.log('PASS: article-specific order price and supplier validation');
+
+const splitOrder=await owner.createPurchaseOrder('tenant',{supplier:'Seller',lines:[
+  {itemId:'a',offerId:'old',packages:2},{itemId:'a',offerId:'new',packages:3}
+]});
+const split=splitOrder.orders.at(-1);
+assert.deepEqual(split.lines.map(line=>[line.sku,line.barcode,line.packPrice]),[['A','01',500],['B','02',550]]);
+await assert.rejects(()=>owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'old',packages:1},{itemId:'a',offerId:'old',packages:1}],'Seller'));
+await owner.payPurchaseOrder('tenant',split.orderId,{walletId:'wallet',walletName:'Cash'});
+await owner.receivePurchaseOrder('tenant',split.orderId,{receivedAt:'2026-12-04T10:00:00Z',allocations:split.lines.map(line=>({itemId:'a',lineId:line.id,storageLocationId:'primary',packages:line.packages}))});
+assert.equal(receipts.at(-1).lines.length,2);
+assert.deepEqual(receipts.at(-1).lines.map(line=>line.quantity),[120,180]);
+assert.deepEqual(receipts.at(-1).lines.map(line=>line.unitCost),[500/60,550/60]);
+console.log('PASS: split order, exact offer price and line-specific receipt allocation');

@@ -975,6 +975,7 @@ model InventorySupplierClaim {
   claimId       String
   orderId       String
   itemId        String
+  orderLineId   String?
   sourceKind    String
   packages      Int
   packPrice     Decimal  @db.Decimal(14,4)
