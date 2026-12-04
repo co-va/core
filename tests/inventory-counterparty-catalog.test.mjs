@@ -71,15 +71,15 @@ console.log('PASS: independent catalog fields without creating stock cards');
  // identity without changing the existing primary or duplicating the exact row.
 const identitySource = read('server/src/inventory/inventory-identity.ts');
 const identityJs = identitySource.replace(/^import[^\n]+\n/,'').replace(/^type[^\n]+\n/gm,'')
-  .replaceAll('export function ','function ').replaceAll(': unknown','').replaceAll(': string','')
+  .replaceAll('export function ','function ').replaceAll('export async function ','async function ').replaceAll(': unknown','').replaceAll(': string','').replaceAll(': any','').replaceAll(': {supplierSku?; barcode?}','')
   .replaceAll(': Pair[]','').replaceAll(': Pair','').replaceAll(': Card','');
-const identity = new Function('BadRequestException',identityJs + '\nreturn {stockIdentifierPairs,linkStockIdentifiers,selectStockIdentifiers}')(Error);
+const identity = new Function('BadRequestException',identityJs + '\nreturn {stockIdentifierPairs,linkStockIdentifiers,selectStockIdentifiers,assertStockBarcodeAvailable,sameSupplierArticle}')(Error);
 const linkMethod = service.slice(service.indexOf('  async link(tenantId: string'), service.lastIndexOf('\n}'))
   .replace('async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number, code?: string)', 'async link(tenantId,id,rowId,itemId,requestedUnits,code)')
   .replace('(value: unknown) =>', '(value) =>');
 let offerSequence = 0;
-const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers',
-  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers);
+const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers','assertStockBarcodeAvailable',
+  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers,identity.assertStockBarcodeAvailable);
 const linkOwner = new LinkOwner();
 linkOwner.requireAccess = async () => {};
 linkOwner.company = async () => ({name:'Ingeacom',discountPercent:null});
@@ -95,6 +95,7 @@ const linkTx = {
   inventoryCounterpartyCatalogItem: {findFirst:async ({where}) => supplierRows.find(row => row.id === where.id)},
   inventoryItem: {
     findFirst:async ({where}) => stock.find(row => where.code ? row.code === where.code : row.itemId === where.itemId),
+    findMany:async ()=>stock,
     update:async ({where,data}) => Object.assign(stock.find(row => row.id === where.id),data),
   },
   inventorySupplierOffer: {
@@ -123,3 +124,9 @@ assert.equal(identity.selectStockIdentifiers(stock[0],{sku:'B'}).barcode,'02');
 assert.throws(()=>identity.selectStockIdentifiers(stock[0],{sku:'A',barcode:'02'}));
 assert.equal(alternateLink.code,'100001');
 console.log('PASS: code linkage and synchronized identifier pairs');
+
+assert.equal(identity.sameSupplierArticle({supplierSku:'A',barcode:'01'},{supplierSku:'A',barcode:'02'}),false);
+assert.equal(identity.sameSupplierArticle({supplierSku:'A',barcode:'01'},{supplierSku:'A',barcode:'01'}),true);
+assert.equal(identity.sameSupplierArticle({supplierSku:'A'},{supplierSku:'A',barcode:'01'}),true);
+await assert.rejects(()=>identity.assertStockBarcodeAvailable(linkTx,'tenant','02','db-other'), /другой складской/);
+console.log('PASS: cross-card historical barcode conflict and compatible catalog pair');

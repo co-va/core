@@ -42,3 +42,26 @@ export function selectStockIdentifiers(item: Card,input: Card) {
   }
   return {...selected,identifierPairs:stockIdentifierPairs({...selected,identifierPairs:values})};
 }
+
+export async function assertStockBarcodeAvailable(tx: any,tenantId: string,barcode: unknown,exceptId = '') {
+  const value = clean(barcode);
+  if (!value) return;
+  const items = await tx.inventoryItem.findMany({
+    where:{tenantId,archivedAt:null,...(exceptId ? {id:{not:exceptId}} : {})},
+    select:{id:true,sku:true,barcode:true,identifierPairs:true},
+  });
+  if (items.some((item: any)=>item.id !== exceptId &&
+      stockIdentifierPairs(item).some(entry=>equal(entry.barcode,value))))
+    throw new BadRequestException('Штрихкод уже связан с другой складской позицией.');
+}
+
+// Supplier SKU has meaning only within this supplier. A known conflicting
+// barcode is never overridden simply because a supplier reused the SKU.
+export function sameSupplierArticle(previous: {supplierSku?: unknown; barcode?: unknown}, next: {supplierSku?: unknown; barcode?: unknown}) {
+  const oldSku=clean(previous.supplierSku), newSku=clean(next.supplierSku);
+  const oldBarcode=clean(previous.barcode), newBarcode=clean(next.barcode);
+  if (oldSku && newSku && !equal(oldSku,newSku)) return false;
+  if (oldBarcode && newBarcode && !equal(oldBarcode,newBarcode)) return false;
+  return !!((oldSku && newSku && equal(oldSku,newSku))
+    || (oldBarcode && newBarcode && equal(oldBarcode,newBarcode)));
+}

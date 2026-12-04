@@ -8,7 +8,7 @@ import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
 import { effectiveSupplierOfferPrice, resolveInventoryBasePricing, supplierOfferUnitPrice } from './inventory-pricing';
 import { canonicalInventoryUnit, stockQuantityForUnit } from './inventory-usage';
-import { selectStockIdentifiers, stockIdentifierPairs } from './inventory-identity';
+import { assertStockBarcodeAvailable, selectStockIdentifiers, stockIdentifierPairs } from './inventory-identity';
 
 type AnyRecord = Record<string, any>;
 type Tx = AnyRecord;
@@ -1452,6 +1452,7 @@ export class InventoryService {
     const work = async (tx: Tx) => {
       await this.lockInventoryOrder(tx, tenantId);
       await this.assertInventoryNameAvailable(tx, tenantId, name);
+      await assertStockBarcodeAvailable(tx,tenantId,source.barcode);
       const manufacturer = optionalText(source.manufacturer);
       // Normalize older gaps/blank ranks before determining an insertion slot.
       const existing = await this.compactInventoryPositions(tx, tenantId, manufacturer);
@@ -1707,8 +1708,12 @@ export class InventoryService {
     for (const key of ['manufacturer', 'productType', 'category', 'location', 'supplier'] as const) {
       if (key in source) data[key] = optionalText(source[key]);
     }
-    if ('sku' in source || 'barcode' in source)
-      Object.assign(data, selectStockIdentifiers(current, source));
+    if ('sku' in source || 'barcode' in source) {
+      const identifiers = selectStockIdentifiers(current,source);
+      if (identifiers.barcode !== current.barcode)
+        await assertStockBarcodeAvailable(owner,tenantId,identifiers.barcode,current.id);
+      Object.assign(data,identifiers);
+    }
     for (const key of ['minStock', 'targetStock', 'packageQuantity', 'grossWeight', 'tareWeight', 'lastPurchasePrice'] as const) {
       if (key in source) data[key] = nullableNonNegative(source[key]);
     }

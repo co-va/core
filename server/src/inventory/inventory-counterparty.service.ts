@@ -4,7 +4,7 @@ import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
 import { effectiveSupplierOfferPrice } from './inventory-pricing';
-import { stockIdentifierPairs, linkStockIdentifiers } from './inventory-identity';
+import { assertStockBarcodeAvailable, stockIdentifierPairs, linkStockIdentifiers, sameSupplierArticle } from './inventory-identity';
 
 export type SupplierFile = { originalname: string; buffer: Buffer; size: number };
 type Row = {
@@ -503,43 +503,48 @@ export class InventoryCounterpartyService {
             tenantId, priceListId: list.id, excludedAt: inheritedExcluded[i + offset] })),
         });
       }
-      // Refresh only explicitly connected offers with unique supplier SKU.
-      // Price-list updates must never alter historical receipts, lots or purchase documents.
+      // Only a unique, compatible supplier article can inherit an existing
+      // confirmed offer. Never overwrite an old offer on a barcode conflict.
       if (parsed.status === 'READY') {
-        const skuCounts = new Map<string, number>();
-        for (const row of parsed.rows) {
-          if (row.supplierSku) skuCounts.set(row.supplierSku, (skuCounts.get(row.supplierSku) || 0) + 1);
+        const [catalogRows, linkedOffers] = await Promise.all([
+          tx.inventoryCounterpartyCatalogItem.findMany({
+            where: {tenantId,priceListId:list.id,excludedAt:null},
+          }),
+          tx.inventorySupplierOffer.findMany({
+            where:{tenantId,counterpartyId:id,isActive:true,catalogItemId:{not:null}},
+          }),
+        ]);
+        const previousIds = [...new Set<string>(linkedOffers.map((offer:any)=>offer.catalogItemId).filter(Boolean))];
+        const previousRows = previousIds.length ? await tx.inventoryCounterpartyCatalogItem.findMany({
+          where:{tenantId,id:{in:previousIds}},
+        }) : [];
+        const byId = new Map<string,any>(previousRows.map((row:any)=>[row.id,row]));
+        const norm = (value:unknown)=>plain(value).toLocaleUpperCase('ru-RU');
+        const bySku = new Map<string,any[]>(), byBarcode = new Map<string,any[]>();
+        for (const row of catalogRows) for (const [value,index] of [[norm(row.supplierSku),bySku],[norm(row.barcode),byBarcode]] as const) {
+          if (!value) continue;
+          const values=index.get(value)||[]; values.push(row); index.set(value,values);
         }
-        const uniqueSkus = [...skuCounts].filter(([, count]) => count === 1).map(([sku]) => sku);
-        if (uniqueSkus.length) {
-          const [catalogRows, linkedOffers] = await Promise.all([
-            tx.inventoryCounterpartyCatalogItem.findMany({
-              where: { tenantId, priceListId: list.id, supplierSku: { in: uniqueSkus } },
-              select: { id: true, supplierSku: true, listPrice: true, actualPrice: true, discountPercent: true },
-            }),
-            tx.inventorySupplierOffer.findMany({
-              where: { tenantId, counterpartyId: id, isActive: true,
-                catalogItemId: { not: null }, supplierSku: { in: uniqueSkus } },
-              select: { id: true, supplierSku: true, agreementPriced: true },
-            }),
-          ]);
-          const current = new Map<string, { id: string; listPrice: unknown; discountPercent: unknown }>(
-            (catalogRows as Array<{ id: string; supplierSku: string; listPrice: unknown; discountPercent: unknown }>)
-              .map(row => [row.supplierSku, row]));
-          for (const offer of linkedOffers) {
-            const row = current.get(offer.supplierSku);
-            if (!row) continue;
-            await tx.inventorySupplierOffer.update({
-              where: { id: offer.id }, data: {
-                catalogItemId: row.id, listPrice: row.listPrice,
-                ...(offer.agreementPriced
-                  ? { discountPercent: this.appliedDiscount(row, company.discountPercent) }
-                  : {}),
-                // Keep legacy manual prices unchanged until the agreement is configured.
-                // Invoice / movement history is never re-priced.
-              },
-            });
-          }
+        const targets = new Map<string,any[]>();
+        for (const offer of linkedOffers) {
+          const previous = byId.get(offer.catalogItemId);
+          if (!previous) continue;
+          const sku = norm(previous.supplierSku), barcode = norm(previous.barcode);
+          const candidates = [...new Set<any>([...(sku ? bySku.get(sku)||[] : []),...(barcode ? byBarcode.get(barcode)||[] : [])])]
+            .filter(row=>sameSupplierArticle(previous,row));
+          if(candidates.length!==1) continue;
+          const row=candidates[0], matches=targets.get(row.id)||[];
+          matches.push({offer,row}); targets.set(row.id,matches);
+        }
+        for(const matches of targets.values()) {
+          if(matches.length!==1) continue;
+          const {offer,row}=matches[0];
+          await tx.inventorySupplierOffer.update({
+            where:{id:offer.id},data:{
+              catalogItemId:row.id,supplierSku:row.supplierSku,listPrice:row.listPrice,
+              ...(offer.agreementPriced ? {discountPercent:this.appliedDiscount(row,company.discountPercent)} : {}),
+            },
+          });
         }
       }
       return { id: list.id, revision: list.revision, parserStatus: list.parserStatus,
@@ -645,6 +650,7 @@ export class InventoryCounterpartyService {
       ...(search.trim() ? { OR: [
         { name: { contains: search.trim(), mode: 'insensitive' as const } },
         { supplierSku: { contains: search.trim(), mode: 'insensitive' as const } },
+        { barcode: { contains: search.trim(), mode: 'insensitive' as const } },
         { manufacturer: { contains: search.trim(), mode: 'insensitive' as const } },
       ] } : {}),
     };
@@ -938,6 +944,7 @@ export class InventoryCounterpartyService {
       });
       if (linkedRow && linkedRow.inventoryItemId !== item.id)
         throw new BadRequestException('Эта позиция уже связана с другой карточкой склада.');
+      await assertStockBarcodeAvailable(tx,tenantId,row.barcode,item.id);
 
       // Reuse an exact catalog row or one unambiguous compatible manual
       // placeholder; never overwrite a different linked article.

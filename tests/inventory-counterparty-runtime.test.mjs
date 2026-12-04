@@ -19,7 +19,7 @@ let counter = 0;
 const company = { id: 'company', tenantId: 'tenant', name: 'Supply Store',
   kind: 'SUPPLIER', discountPercent: null };
 const stock = { id: 'stock-db-1', itemId: 'stock-1', tenantId: 'tenant', name: 'Working Dye',
-  sku: '001', barcode: '', unit: 'г', packageQuantity: 70 };
+  sku: '001', barcode: '', code: '100001', unit: 'г', packageQuantity: 70 };
 const lists = [], rows = [], offers = [];
 const savedHistory = [{ id: 'historical-movement', price: 150 }];
 const companies = [company];
@@ -50,6 +50,14 @@ const matchingCatalogRows = (where = {}) => rows.filter(row =>
   && (!where.id?.in || where.id.in.includes(row.id))
   && (where.excludedAt === null ? !row.excludedAt
     : where.excludedAt?.not === null ? Boolean(row.excludedAt) : true));
+const offerMatches = (offer,where={}) => Object.entries(where).every(([key,value]) => {
+  if(key==='OR') return value.some(part=>offerMatches(offer,part));
+  if(value && typeof value==='object') {
+    if('in' in value) return value.in.includes(offer[key]);
+    if('not' in value) return (offer[key]??null)!==value.not;
+  }
+  return (offer[key]??null)===value;
+});
 const db = {
   inventoryCounterparty: {
     findFirst: async ({ where }) => companies.find(row => row.tenantId === where.tenantId
@@ -70,12 +78,7 @@ const db = {
   },
   inventorySupplierOffer: {
     findMany: async () => offers.filter(offer => offer.isActive !== false),
-    findFirst: async ({ where }) => offers.find(offer =>
-      offer.counterpartyId === where.counterpartyId
-      && (!where.inventoryItemId || offer.inventoryItemId === where.inventoryItemId)
-      && (!where.catalogItemId || offer.catalogItemId === where.catalogItemId)
-      && (!where.supplierSku || offer.supplierSku === where.supplierSku)
-      && offer.isActive !== false) || null,
+    findFirst: async ({where})=>offers.find(offer=>offerMatches(offer,where)) || null,
     create: async ({ data }) => { offers.push({ id: 'offer-' + ++counter, isActive: true, ...data }); },
   },
   $transaction: async callback => callback({
@@ -89,7 +92,8 @@ const db = {
       updateMany: async ({ data }) => { Object.assign(company, data); return { count: 1 }; },
     },
     inventoryItem: {
-      findFirst: async ({ where }) => where.itemId === stock.itemId ? stock : null,
+      findFirst: async ({where})=>where.code ? (where.code===stock.code ? stock : null) : where.itemId===stock.itemId ? stock : null,
+      findMany:async ()=>[stock],
       update: async ({ where, data }) => {
         assert.equal(where.id, stock.id, 'Only the matched stock card may change');
         assert.ok(!Object.hasOwn(data, 'name'), 'Supplier must not overwrite the specialist short name');
@@ -117,8 +121,7 @@ const db = {
     inventorySupplierOffer: {
       findFirst: async ({ where }) => db.inventorySupplierOffer.findFirst({ where }),
       create: async ({ data }) => db.inventorySupplierOffer.create({ data }),
-      findMany: async ({ where }) => offers.filter(offer => offer.counterpartyId === where.counterpartyId
-        && offer.isActive !== false && offer.catalogItemId && where.supplierSku.in.includes(offer.supplierSku)),
+      findMany:async ({where,take})=>offers.filter(offer=>offerMatches(offer,where)).slice(0,take??offers.length),
       update: async ({ where, data }) => Object.assign(offers.find(offer => offer.id === where.id), data),
       updateMany: async ({ where, data }) => {
         const selected = offers.filter(offer => offer.counterpartyId === where.counterpartyId
@@ -206,7 +209,7 @@ assert.equal(lists.length, 1);
 const hiddenRow = rows[1];
 assert.deepEqual((await service.linkStatuses('tenant', company.id)).statuses
   .find(result => result.catalogItemId === rows[0].id),
-  { catalogItemId: rows[0].id, status: 'matched', itemId: stock.itemId },
+  { catalogItemId: rows[0].id, status: 'matched', itemId: stock.itemId, code:stock.code, shortName:stock.name },
   'Unique matching manufacturer SKU suggests existing stock but does not link');
 await service.setExcluded('tenant', company.id, { rowIds: [hiddenRow.id], excluded: true });
 assert.ok(hiddenRow.excludedAt instanceof Date);
