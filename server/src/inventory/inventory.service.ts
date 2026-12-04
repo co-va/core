@@ -236,9 +236,10 @@ function validateInventoryCard(value: AnyRecord) {
 function applyMovementQuantityUnits(lines: PreparedLine[], items: AnyRecord[]) {
   const byId = new Map(items.map(item => [item.itemId, item]));
   for (const line of lines) {
-    if (!line.quantityUnit) continue;
     const item = byId.get(line.itemId);
     if (!item) throw new BadRequestException('Продукт не найден: ' + line.itemId);
+    if (!text(item.unit)) throw new BadRequestException('Укажите единицу учёта перед складским движением: ' + text(item.name));
+    if (!line.quantityUnit) continue;
     try {
       const unit = canonicalInventoryUnit(line.quantityUnit);
       line.quantity = stockQuantityForUnit({
@@ -812,22 +813,24 @@ export class InventoryService {
       if (!Number.isSafeInteger(packages) || packages < 1 || packages > 100000) {
         throw new BadRequestException('Количество упаковок должно быть целым положительным числом');
       }
-      const unit = text(item.unit) || 'шт.';
+      const unit = text(item.unit);
       const weighted = ['г', 'гр', 'гр.', 'грамм', 'граммы'].includes(unit.toLocaleLowerCase('ru-RU'));
       // A purchase order commits whole packages, not grams. A missing net
       // package weight must not prevent creating/editing/paying an order.
       // Use 0 to explicitly mark unresolved gram content of a weighed pack.
       const configuredSize = item.packageQuantity == null ? 0 : decimalNumber(item.packageQuantity);
-      const packageSize = configuredSize > 0 ? configuredSize : weighted ? 0 : 1;
+      const packageSize = !unit ? 0 : configuredSize > 0 ? configuredSize : weighted ? 0 : 1;
       const offerId = text(row.offerId || item.primaryOfferId);
       const offer = offersById.get(offerId) as AnyRecord | undefined;
       if (row.offerId && (!offer || offer.inventoryItemId !== item.id)) {
         throw new BadRequestException('Поставщик не соответствует позиции: ' + text(item.name));
       }
       const offeredUnitCost = offer ? supplierOfferUnitPrice(offer) : null;
-      const suggestedPrice = offeredUnitCost == null
-        ? item.referencePrice == null ? 0 : decimalNumber(item.referencePrice)
-        : offeredUnitCost * packageSize;
+      const suggestedPrice = !unit
+        ? (offer ? effectiveSupplierOfferPrice(offer) : null) ?? (item.referencePrice == null ? 0 : decimalNumber(item.referencePrice))
+        : offeredUnitCost == null
+          ? item.referencePrice == null ? 0 : decimalNumber(item.referencePrice)
+          : offeredUnitCost * packageSize;
       const price = row.packPrice == null || row.packPrice === ''
         ? suggestedPrice : Number(String(row.packPrice).replace(',', '.'));
       if (!Number.isFinite(price) || price < 0 || price > 100000000) {
@@ -981,7 +984,7 @@ export class InventoryService {
       });
       const byId = new Map((actualItems as AnyRecord[]).map(item => [item.itemId, item]));
       if (byId.size !== order.lines.length || order.lines.some((line: AnyRecord) =>
-        text(byId.get(line.itemId)?.unit) !== line.unit)) {
+        Boolean(text(line.unit)) && text(byId.get(line.itemId)?.unit) !== line.unit)) {
         throw new BadRequestException('Карточка материала изменилась или удалена. Проверьте заказ перед приходом');
       }
       // Physical allocations are decided at RECEIPT, not in the supplier order.
@@ -1027,11 +1030,14 @@ export class InventoryService {
         where: { tenantId, sourceType: 'inventory-purchase-order', sourceId: orderId },
       });
       if (previous) throw new BadRequestException('По этому заказу приход уже был создан');
+      const resolvedOrderUnits = new Map<string, {unit: string; packageSize: number}>();
       const plannedReceipts = receiptParts.map(part => {
           const line = orderByItem.get(part.itemId) as AnyRecord;
           const item = byId.get(part.itemId) as AnyRecord;
+          const receiptUnit = text(item.unit);
+          if (!receiptUnit) throw new BadRequestException('Укажите единицу учёта перед приёмкой: ' + text(line.name));
           const weighted = ['г', 'гр', 'гр.', 'грамм', 'граммы'].includes(
-            String(line.unit).toLocaleLowerCase('ru-RU'));
+            receiptUnit.toLocaleLowerCase('ru-RU'));
           const savedSize = decimalNumber(line.packageSize);
           const currentSize = decimalNumber(item.packageQuantity);
           const gross = item.grossWeight == null ? 0 : decimalNumber(item.grossWeight);
@@ -1046,10 +1052,12 @@ export class InventoryService {
           const measuredSize = gross > 0 ? gross - (tare === null ? 0 : tare) : 0;
           const size = weighted && gross > 0 ? measuredSize
             : currentSize > 0 ? currentSize
-            : savedSize > 0 ? savedSize : 0;
+            : savedSize > 0 ? savedSize
+            : !text(line.unit) && canonicalInventoryUnit(receiptUnit) === 'шт.' && canonicalInventoryUnit(item.receiptUnit) === 'шт.' ? 1 : 0;
           // A physical receipt by pieces is valid without any known mass.
           // Unmeasured grams are not invented; receipts record tube count.
           if (!weighted && size <= 0) throw new BadRequestException('Проверьте количество в упаковке: ' + text(line.name));
+          if (!text(line.unit)) resolvedOrderUnits.set(line.id, {unit: receiptUnit, packageSize: size});
           return {
             itemId: line.itemId,
             quantity: part.packages * size,
@@ -1060,6 +1068,10 @@ export class InventoryService {
             ...(weighted && size === 0 ? { note: 'Тюбики получены; вес содержимого пока не определён' } : {}),
           };
       });
+      // Resolve only the initially unknown physical conversion at the first receipt.
+      // Ordered quantity, price and all previously known historical values stay intact.
+      for (const [id, data] of resolvedOrderUnits)
+        await tx.inventoryPurchaseOrderLine.update({where: {id}, data});
       if (plannedReceipts.length) {
         await this.createMovementInTx(tx, tenantId, {
           movementId, kind: 'RECEIPT', sourceType: 'inventory-purchase-order',
@@ -1432,7 +1444,8 @@ export class InventoryService {
     const source = objectValue(body);
     const name = text(source.name);
     if (!name) throw new BadRequestException('Укажите наименование позиции');
-    const unit = text(source.unit) || 'шт.';
+    // A card is descriptive data, not a physical movement. Unknown units stay unknown.
+    const unit = text(source.unit);
     const itemId = text(source.itemId) || randomUUID();
     const position = this.inventoryPosition(source.position);
     const initialQuantity = nonNegative(source.quantity);
@@ -1488,7 +1501,7 @@ export class InventoryService {
           referencePrice: optionalOfferAmount(source.referencePrice, 'Базовая цена'),
           lastPurchasePrice: purchasePrice,
           trackLots: source.trackLots !== false,
-          canConsume: source.canConsume !== false,
+          canConsume: source.canConsume === true || (Boolean(unit) && source.canConsume !== false),
           canSell: source.canSell === true,
           consumeUnit: optionalUsageUnit(source.consumeUnit),
           consumeQuantity: optionalUsageQuantity(source.consumeQuantity),
@@ -1688,7 +1701,7 @@ export class InventoryService {
       data.name = name;
     }
     if ('unit' in source) {
-      const nextUnit = text(source.unit) || current.unit;
+      const nextUnit = text(source.unit);
       if (nextUnit !== current.unit) {
         const existingMovement = await owner.inventoryMovementLine.findFirst({
           where: { tenantId, inventoryItemId: current.id },
