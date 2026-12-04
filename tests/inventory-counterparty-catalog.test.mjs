@@ -74,13 +74,15 @@ const identityJs = identitySource.replace(/^import[^\n]+\n/,'').replace(/^type[^
   .replaceAll('export function ','function ').replaceAll('export async function ','async function ').replaceAll(': unknown','').replaceAll(': string','').replaceAll(': any','').replaceAll(': {supplierSku?; barcode?}','')
   .replaceAll(': Pair[]','').replaceAll(': Pair','').replaceAll(': Card','');
 const identity = new Function('BadRequestException',identityJs + '\nreturn {stockIdentifierPairs,linkStockIdentifiers,selectStockIdentifiers,assertStockBarcodeAvailable,sameSupplierArticle}')(Error);
-const linkMethod = service.slice(service.indexOf('  async link(tenantId: string'), service.lastIndexOf('\n}'))
-  .replace('async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number, code?: string)', 'async link(tenantId,id,rowId,itemId,requestedUnits,code)')
-  .replace('(value: unknown) =>', '(value) =>');
+const linkMethod = service.slice(service.indexOf('  async link(tenantId: string'),service.lastIndexOf('\n}'))
+  .replace(/private async /g,'async ')
+  .replace(/:\s*Record<string, unknown>|\?:\s*number|\?:\s*string|:\s*(string|unknown|any)\b/g,'')
+  .replaceAll('const result=[]','const result=[]');
 let offerSequence = 0;
 const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers','assertStockBarcodeAvailable',
   'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers,identity.assertStockBarcodeAvailable);
 const linkOwner = new LinkOwner();
+linkOwner.latestCatalogInTx=async()=>({id:'list'});
 linkOwner.requireAccess = async () => {};
 linkOwner.company = async () => ({name:'Ingeacom',discountPercent:null});
 linkOwner.appliedDiscount = () => null;
@@ -92,7 +94,8 @@ const matchesWhere = (row, where) => Object.entries(where).every(([key,value]) =
 const linkTx = {
   $queryRaw: async () => [],
   inventoryCounterpartyPriceList: {findFirst:async () => ({id:'list'})},
-  inventoryCounterpartyCatalogItem: {findFirst:async ({where}) => supplierRows.find(row => row.id === where.id)},
+  inventoryCounterpartyCatalogItem: {findFirst:async ({where}) => supplierRows.find(row => row.id === where.id),
+    findMany:async ({where})=>supplierRows.filter(row=>!where.id?.in || where.id.in.includes(row.id))},
   inventoryItem: {
     findFirst:async ({where}) => stock.find(row => where.code ? row.code === where.code : row.itemId === where.itemId),
     findMany:async ()=>stock,
@@ -130,3 +133,8 @@ assert.equal(identity.sameSupplierArticle({supplierSku:'A',barcode:'01'},{suppli
 assert.equal(identity.sameSupplierArticle({supplierSku:'A'},{supplierSku:'A',barcode:'01'}),true);
 await assert.rejects(()=>identity.assertStockBarcodeAvailable(linkTx,'tenant','02','db-other'), /другой складской/);
 console.log('PASS: cross-card historical barcode conflict and compatible catalog pair');
+
+const batch=await linkOwner.linkCatalogCodes('tenant','supplier',{links:[{rowId:'old',code:'100001'},{rowId:'new',code:'100001'}]});
+assert.equal(batch.links.length,2);
+assert.equal(offers.length,2);
+console.log('PASS: batch code links reuse existing supplier offers');

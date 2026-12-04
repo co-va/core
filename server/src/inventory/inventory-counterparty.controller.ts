@@ -126,6 +126,11 @@ export class InventoryCounterpartyController {
     return this.companies.createManualOffer(request.auth!.tenantId, id, body.itemId, body);
   }
 
+  @Post(':id/catalog/link-codes')
+  linkCatalogCodes(@Req() request: Authorized,@Param('id') id: string,@Body() body: Record<string,unknown>) {
+    return this.companies.linkCatalogCodes(request.auth!.tenantId,id,body);
+  }
+
   @Post(':id/catalog/:rowId/link')
   link(@Req() request: Authorized, @Param('id') id: string, @Param('rowId') rowId: string,
     @Body() body: { itemId?: string; unitsPerOffer?: number; code?: string }) {

@@ -380,3 +380,19 @@ assert.equal(companies.filter(x => x.name === 'Первый' || x.name === 'Вт
 const blocked = new InventoryCounterpartyService(db, { resolveCapability: async () => ({ enabled: false }) });
 await assert.rejects(() => blocked.list('tenant'), /недоступны/);
 console.log('PASS: actual XLSX/PDF ingestion, template, revisions, price refresh, idempotency and isolation');
+
+// A confirmed barcode from another supplier is sufficient for a new exact offer,
+// but a conflicting SKU is never silently reassigned.
+stock.barcode='633911000111';
+stock.identifierPairs=[{sku:'001',barcode:'633911000111'}];
+const confirmedImport=await service.import('tenant',company.id,{originalname:'supplier-form.xlsx',buffer:faroukData,size:faroukData.length});
+assert.equal(confirmedImport.parserStatus,'READY');
+const currentRows=(await service.catalog('tenant',company.id)).items;
+const autoRow=currentRows.find(row=>row.barcode==='633911000111');
+assert.ok(autoRow);
+const autoStatus=(await service.linkStatuses('tenant',company.id)).statuses.find(row=>row.catalogItemId===autoRow.id);
+assert.equal(autoStatus.status,'linked');
+assert.equal(autoStatus.code,stock.code);
+const same=await service.linkCatalogCodes('tenant',company.id,{links:[{rowId:autoRow.id,code:stock.code}]});
+assert.equal(same.links[0].itemId,stock.itemId);
+console.log('PASS: known barcode automatic supplier offer and batch code link');

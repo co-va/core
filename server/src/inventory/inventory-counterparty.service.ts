@@ -470,10 +470,12 @@ export class InventoryCounterpartyService {
   }
 
   private async saveParsedInTx(tx: any, tenantId: string, id: string,
-    file: SupplierFile, parsed: Parsed, company: { discountPercent?: unknown }) {
+    file: SupplierFile, parsed: Parsed, company: { name: string; discountPercent?: unknown }) {
     const hash = createHash('sha256').update(file.buffer).digest('hex');
 
-      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard) AS guard`;
+      const identityLock=`inventory-order:${tenantId}`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
       const duplicate = await tx.inventoryCounterpartyPriceList.findFirst({
         where: { tenantId, counterpartyId: id, sha256: hash },
         select: { id: true, revision: true, parserStatus: true },
@@ -536,6 +538,7 @@ export class InventoryCounterpartyService {
           const row=candidates[0], matches=targets.get(row.id)||[];
           matches.push({offer,row}); targets.set(row.id,matches);
         }
+        const refreshedRows=new Set<string>();
         for(const matches of targets.values()) {
           if(matches.length!==1) continue;
           const {offer,row}=matches[0];
@@ -545,6 +548,26 @@ export class InventoryCounterpartyService {
               ...(offer.agreementPriced ? {discountPercent:this.appliedDiscount(row,company.discountPercent)} : {}),
             },
           });
+          refreshedRows.add(row.id);
+        }
+        // Only a unique already-known physical barcode may create an automatic
+        // new supplier offer. Name/SKU-only matches remain suggestions.
+        const items=await tx.inventoryItem.findMany({where:{tenantId,archivedAt:null}});
+        const stockBarcode=new Map<string,Set<any>>(),stockSku=new Map<string,Set<any>>();
+        for(const item of items) for(const pair of stockIdentifierPairs(item)) {
+          for(const [value,index] of [[norm(pair.barcode),stockBarcode],[norm(pair.sku),stockSku]] as const) {
+            if(!value) continue;
+            const set=index.get(value)||new Set();set.add(item);index.set(value,set);
+          }
+        }
+        for(const row of catalogRows) {
+          const barcode=norm(row.barcode),sku=norm(row.supplierSku);
+          if(!barcode || refreshedRows.has(row.id) || targets.has(row.id) || byBarcode.get(barcode)?.length!==1) continue;
+          const matching=stockBarcode.get(barcode);
+          if(matching?.size!==1) continue;
+          const item=[...matching][0],skuMatches=stockSku.get(sku);
+          if(skuMatches && [...skuMatches].some(candidate=>candidate.id!==item.id)) continue;
+          await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,undefined,true,true);
         }
       }
       return { id: list.id, revision: list.revision, parserStatus: list.parserStatus,
@@ -939,12 +962,46 @@ export class InventoryCounterpartyService {
       if (!row) throw new NotFoundException('Позиция не найдена в действующем ассортименте');
       if (!item) throw new NotFoundException('Карточка склада не найдена');
       if (itemId && item.itemId !== itemId) throw new BadRequestException('Код не соответствует карточке склада.');
+      return this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,requestedUnits);
+    });
+  }
+
+  async linkCatalogCodes(tenantId: string,id: string,body: Record<string, unknown>) {
+    await this.requireAccess(tenantId);
+    const company=await this.company(tenantId,id);
+    const raw=Array.isArray(body?.links) ? body.links : [];
+    const links=raw.map(value=>({rowId:plain(value?.rowId),code:plain(value?.code)}));
+    if(!links.length || links.length>100 || links.some(value=>!value.rowId || !value.code)
+      || new Set(links.map(value=>value.rowId)).size!==links.length)
+      throw new BadRequestException('Выберите от 1 до 100 разных строк и коды позиций.');
+    return this.prisma.$transaction(async tx=>{
+      const identityLock=`inventory-order:${tenantId}`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}),hashtext(${id}))) AS guard`;
+      const latest=await this.latestCatalogInTx(tx,tenantId,id);
+      const [rows,items]=await Promise.all([
+        tx.inventoryCounterpartyCatalogItem.findMany({where:{tenantId,priceListId:latest.id,excludedAt:null,id:{in:links.map(value=>value.rowId)}}}),
+        tx.inventoryItem.findMany({where:{tenantId,archivedAt:null,code:{in:[...new Set(links.map(value=>value.code))]}}}),
+      ]);
+      const rowById=new Map(rows.map(row=>[row.id,row])),itemByCode=new Map(items.map(item=>[item.code,item]));
+      const result=[];
+      for(const entry of links) {
+        const row=rowById.get(entry.rowId),item=itemByCode.get(entry.code);
+        if(!row || !item) throw new BadRequestException('Строка или код больше не доступны: '+entry.code);
+        result.push({rowId:row.id,...await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item)});
+      }
+      return {links:result};
+    },{timeout:120000});
+  }
+
+  private async linkCatalogRowInTx(tx: any,tenantId: string,id: string,company: any,row: any,item: any,
+    requestedUnits?: number,barcodeChecked = false,preservePrimary = false) {
       const linkedRow = await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, counterpartyId: id, catalogItemId: row.id, isActive: true },
       });
       if (linkedRow && linkedRow.inventoryItemId !== item.id)
         throw new BadRequestException('Эта позиция уже связана с другой карточкой склада.');
-      await assertStockBarcodeAvailable(tx,tenantId,row.barcode,item.id);
+      if(!barcodeChecked) await assertStockBarcodeAvailable(tx,tenantId,row.barcode,item.id);
 
       // Reuse an exact catalog row or one unambiguous compatible manual
       // placeholder; never overwrite a different linked article.
@@ -1001,22 +1058,14 @@ export class InventoryCounterpartyService {
       }) : null;
       // Keep the explicitly selected primary when linking another article
       // from its supplier; the alternate retains its own price.
-      if (!primary || primary.offerId === offerId) {
-        await tx.inventoryItem.update({
-          where: { id: item.id },
-          data: {
-            primaryOfferId: offerId,
-            supplier: company.name,
-            catalogName: row.name,
-            ...(currentPrice == null ? {} : { referencePrice: currentPrice }),
-          },
-        });
-      }
-      await tx.inventoryItem.update({
-        where: {id:item.id},
-        data:linkStockIdentifiers(item,row.supplierSku,row.barcode),
-      });
+      const data={
+        ...linkStockIdentifiers(item,row.supplierSku,row.barcode),
+        ...((!primary && !(preservePrimary && item.primaryOfferId)) || primary?.offerId===offerId
+          ? {primaryOfferId:offerId,supplier:company.name,catalogName:row.name,
+            ...(currentPrice==null ? {} : {referencePrice:currentPrice})} : {}),
+      };
+      await tx.inventoryItem.update({where:{id:item.id},data});
+      Object.assign(item,data);
       return {offerId,itemId:item.itemId,code:item.code};
-    });
   }
 }
