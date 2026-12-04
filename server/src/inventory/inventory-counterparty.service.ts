@@ -700,6 +700,12 @@ export class InventoryCounterpartyService {
     }
     if ('name' in changes && !changes.name)
       throw new BadRequestException('Наименование поставщика не может быть пустым.');
+    if (Object.prototype.hasOwnProperty.call(input, 'supplierAvailable')) {
+      const value = input.supplierAvailable;
+      if (value !== null && typeof value !== 'boolean')
+        throw new BadRequestException('Наличие должно быть логическим значением.');
+      changes.supplierAvailable = value;
+    }
     if (Object.prototype.hasOwnProperty.call(input, 'listPrice'))
       changes.listPrice = this.nonnegativePrice(input.listPrice);
     if (Object.prototype.hasOwnProperty.call(input, 'retailPrice'))
@@ -747,7 +753,7 @@ export class InventoryCounterpartyService {
       throw new BadRequestException('Выберите от 1 до 100 разных позиций прайса.');
     const field = plain(body?.field);
     const allowed = new Set(['name','shortName','manufacturer','brand','category','supplierNote',
-      'supplierSku','barcode','unit','listPrice','retailPrice','discountPercent','packageQuantity']);
+      'supplierSku','barcode','unit','listPrice','retailPrice','discountPercent','packageQuantity','supplierAvailable']);
     if (!allowed.has(field)) throw new BadRequestException('Выберите характеристику прайса.');
     const changes = this.catalogRowChanges({ [field]: body?.value });
     return this.prisma.$transaction(async tx => {
@@ -986,8 +992,42 @@ export class InventoryCounterpartyService {
       const rowById=new Map(rows.map(row=>[row.id,row])),itemByCode=new Map(items.map(item=>[item.code,item]));
       const result=[];
       for(const entry of links) {
-        const row=rowById.get(entry.rowId),item=itemByCode.get(entry.code);
+        const row=rowById.get(entry.rowId),item=itemByCode.has(entry.code)?await tx.inventoryItem.findFirst({where:{tenantId,code:entry.code,archivedAt:null}}):null;
         if(!row || !item) throw new BadRequestException('Строка или код больше не доступны: '+entry.code);
+        // A manually changed code explicitly corrects the catalog association.
+        // Archive the former offer, preserving the old order/movement references.
+        await tx.inventorySupplierOffer.updateMany({
+          where:{tenantId,counterpartyId:id,catalogItemId:row.id,isActive:true,item:{archivedAt:{not:null}}},
+          data:{isActive:false},
+        });
+        const previous=await tx.inventorySupplierOffer.findFirst({
+          where:{tenantId,counterpartyId:id,catalogItemId:row.id,isActive:true},
+        });
+        if(previous && previous.inventoryItemId!==item.id){
+          const old=await tx.inventoryItem.findFirst({where:{tenantId,id:previous.inventoryItemId,archivedAt:null}});
+          if(!old)throw new BadRequestException('Предыдущая складская позиция недоступна.');
+          // Never steal a barcode used by another catalog association or an
+          // unrelated identifier pair. Only transfer this exact article pair.
+          const same=(a:unknown,b:unknown)=>plain(a).toLocaleUpperCase('ru-RU')===plain(b).toLocaleUpperCase('ru-RU');
+          const barcode=plain(row.barcode);
+          const pairs=stockIdentifierPairs(old);
+          if(barcode && pairs.some(pair=>same(pair.barcode,barcode))){
+            const otherOffers=await tx.inventorySupplierOffer.findMany({where:{tenantId,inventoryItemId:old.id,isActive:true,id:{not:previous.id},catalogItemId:{not:null}}});
+            const otherRows=otherOffers.length?await tx.inventoryCounterpartyCatalogItem.findMany({where:{tenantId,id:{in:otherOffers.flatMap(offer=>offer.catalogItemId?[offer.catalogItemId]:[])}}}):[];
+            if(otherRows.some(other=>same(other.barcode,barcode))||pairs.some(pair=>same(pair.barcode,barcode)&&!same(pair.sku,row.supplierSku)))
+              throw new BadRequestException('Штрихкод используется другой связью предыдущей позиции.');
+            const remaining=pairs.filter(pair=>!(same(pair.barcode,barcode)&&same(pair.sku,row.supplierSku)));
+            const primaryRemoved=same(old.barcode,barcode)&&same(old.sku,row.supplierSku);
+            await tx.inventoryItem.update({where:{id:old.id},data:{
+              identifierPairs:remaining,
+              ...(primaryRemoved?{sku:remaining[0]?.sku??'',barcode:remaining[0]?.barcode??''}:{}),
+              ...(old.primaryOfferId===previous.offerId?{primaryOfferId:null}:{}),
+            }});
+          }else if(old.primaryOfferId===previous.offerId){
+            await tx.inventoryItem.update({where:{id:old.id},data:{primaryOfferId:null}});
+          }
+          await tx.inventorySupplierOffer.update({where:{id:previous.id},data:{isActive:false}});
+        }
         result.push({rowId:row.id,...await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item)});
       }
       return {links:result};
@@ -996,6 +1036,12 @@ export class InventoryCounterpartyService {
 
   private async linkCatalogRowInTx(tx: any,tenantId: string,id: string,company: any,row: any,item: any,
     requestedUnits?: number,barcodeChecked = false,preservePrimary = false) {
+      // Legacy archived stock may still have active offers. Retire only those
+      // offers, never a link to a different live stock item.
+      await tx.inventorySupplierOffer.updateMany({
+        where:{tenantId,counterpartyId:id,catalogItemId:row.id,isActive:true,item:{archivedAt:{not:null}}},
+        data:{isActive:false},
+      });
       const linkedRow = await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, counterpartyId: id, catalogItemId: row.id, isActive: true },
       });
