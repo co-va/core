@@ -545,10 +545,11 @@ export class InventoryService {
     const supplierCatalogRows = supplierCatalogIds.length
       ? await this.prisma.inventoryCounterpartyCatalogItem.findMany({
         where: { tenantId, id: { in: supplierCatalogIds } },
-        select: { id: true, name: true, retailPrice: true },
+        select: { id: true, name: true, retailPrice: true, barcode: true },
       }) : [];
     const supplierCatalogNames = new Map(supplierCatalogRows.map(row => [row.id, row.name]));
     const supplierCatalogRetail = new Map(supplierCatalogRows.map(row => [row.id, row.retailPrice]));
+    const supplierCatalogBarcodes = new Map(supplierCatalogRows.map(row => [row.id,row.barcode]));
 
     const itemByInternal = new Map(items.map((item: AnyRecord) => [item.id, item]));
     const offersByItem = new Map<string, AnyRecord[]>();
@@ -568,6 +569,7 @@ export class InventoryService {
         effectivePrice: effectiveSupplierOfferPrice(offer),
         unitPrice: supplierOfferUnitPrice(offer),
         supplierSku: offer.supplierSku,
+        barcode: supplierCatalogBarcodes.get(offer.catalogItemId) || '',
         note: offer.note,
       });
       offersByItem.set(offer.inventoryItemId, rows);
@@ -744,6 +746,9 @@ export class InventoryService {
         total: Math.round((order.lines || []).reduce((sum: number, line: AnyRecord) =>
           sum + Number(line.packages) * decimalNumber(line.packPrice), 0) * 100) / 100,
         lines: (order.lines || []).map((line: AnyRecord) => ({
+          lineId: line.id,
+          sku: line.sku,
+          barcode: line.barcode,
           itemId: line.itemId,
           name: line.name,
           manufacturer: line.manufacturer,
@@ -791,56 +796,66 @@ export class InventoryService {
 
   // Purchase orders are stored independently of movements. Only receiving one
   // paid order posts a canonical RECEIPT, inside the same database transaction.
-  private async preparePurchaseOrderLines(tx: Tx, tenantId: string, body: unknown) {
+  private async preparePurchaseOrderLines(tx: Tx, tenantId: string, body: unknown, supplier: string = '') {
     const rows = Array.isArray(body) ? body.map(objectValue) : [];
     if (!rows.length || rows.length > 500) throw new BadRequestException('Выберите позиции заказа');
-    const ids = rows.map(row => text(row.itemId));
-    if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
-      throw new BadRequestException('В заказе не может быть пустых или повторяющихся позиций');
-    }
-    const items = await tx.inventoryItem.findMany({
-      where: { tenantId, itemId: { in: ids }, archivedAt: null },
-    });
-    const byId = new Map((items as AnyRecord[]).map(row => [row.itemId, row]));
+    const ids = rows.map(row=>text(row.itemId));
+    if (ids.some(id=>!id) || new Set(ids).size!==ids.length) throw new BadRequestException('В заказе не может быть пустых или повторяющихся позиций');
+    const items = await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null}});
+    const byId = new Map((items as AnyRecord[]).map(row=>[row.itemId,row]));
     if (byId.size !== ids.length) throw new BadRequestException('Не все позиции заказа найдены в складе');
-    const offerIds = [...new Set(rows.map((row, index) =>
-      text(row.offerId || byId.get(ids[index])?.primaryOfferId)).filter(Boolean))];
-    const offers = offerIds.length ? await tx.inventorySupplierOffer.findMany({
-      where: { tenantId, offerId: { in: offerIds }, isActive: true },
+    const offers = await tx.inventorySupplierOffer.findMany({
+      where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},
+    });
+    const catalogIds = [...new Set((offers as AnyRecord[]).map(offer=>offer.catalogItemId).filter(Boolean))];
+    const catalog = catalogIds.length ? await tx.inventoryCounterpartyCatalogItem.findMany({
+      where:{tenantId,id:{in:catalogIds}},select:{id:true,barcode:true},
     }) : [];
-    const offersById = new Map((offers as AnyRecord[]).map(row => [row.offerId, row]));
-    return rows.map((row, index) => {
-      const item = byId.get(ids[index]) as AnyRecord;
+    const barcodes = new Map((catalog as AnyRecord[]).map(row=>[row.id,text(row.barcode)]));
+    const normalize = (value: unknown)=>text(value).replace(/\s+/g,' ').toLocaleUpperCase('ru-RU');
+    return rows.map((row,index)=>{
+      const item = byId.get(text(row.itemId)) as AnyRecord;
       const packages = Number(row.packages);
-      if (!Number.isSafeInteger(packages) || packages < 1 || packages > 100000) {
+      if (!Number.isSafeInteger(packages) || packages<1 || packages>100000)
         throw new BadRequestException('Количество упаковок должно быть целым положительным числом');
-      }
       const unit = text(item.unit) || 'шт.';
-      const weighted = ['г', 'гр', 'гр.', 'грамм', 'граммы'].includes(unit.toLocaleLowerCase('ru-RU'));
-      // A purchase order commits whole packages, not grams. A missing net
-      // package weight must not prevent creating/editing/paying an order.
-      // Use 0 to explicitly mark unresolved gram content of a weighed pack.
+      const weighted = ['г','гр','гр.','грамм','граммы'].includes(unit.toLocaleLowerCase('ru-RU'));
       const configuredSize = item.packageQuantity == null ? 0 : decimalNumber(item.packageQuantity);
       const packageSize = configuredSize > 0 ? configuredSize : weighted ? 0 : 1;
-      const offerId = text(row.offerId || item.primaryOfferId);
-      const offer = offersById.get(offerId) as AnyRecord | undefined;
-      if (row.offerId && (!offer || offer.inventoryItemId !== item.id)) {
-        throw new BadRequestException('Поставщик не соответствует позиции: ' + text(item.name));
-      }
+      const all = (offers as AnyRecord[]).filter(offer=>offer.inventoryItemId===item.id);
+      const eligible = all.filter(offer=>!supplier || normalize(offer.supplier)===normalize(supplier));
+      const requestedOffer = text(row.offerId);
+      const sku = text(row.sku ?? item.sku), barcode = text(row.barcode ?? item.barcode);
+      const exact = eligible.filter(offer=>
+        (!sku || normalize(offer.supplierSku)===normalize(sku)) &&
+        (!barcode || normalize(barcodes.get(offer.catalogItemId))===normalize(barcode)) &&
+        !!(sku || barcode));
+      const primary = eligible.find(offer=>offer.offerId===item.primaryOfferId);
+      const offer = requestedOffer
+        ? eligible.find(offer=>offer.offerId===requestedOffer)
+        : exact.length===1 ? exact[0]
+          : eligible.length===1 ? eligible[0]
+            : !supplier ? primary : undefined;
+      if (requestedOffer && !offer)
+        throw new BadRequestException('Поставщик не соответствует позиции: '+text(item.name));
       const offeredUnitCost = offer ? supplierOfferUnitPrice(offer) : null;
-      const suggestedPrice = offeredUnitCost == null
-        ? item.referencePrice == null ? 0 : decimalNumber(item.referencePrice)
-        : offeredUnitCost * packageSize;
-      const price = row.packPrice == null || row.packPrice === ''
-        ? suggestedPrice : Number(String(row.packPrice).replace(',', '.'));
-      if (!Number.isFinite(price) || price < 0 || price > 100000000) {
-        throw new BadRequestException('Проверьте цену упаковки: ' + text(item.name));
-      }
+      const offeredPrice = offer ? effectiveSupplierOfferPrice(offer) : null;
+      const suggestedPrice = offer
+        ? offeredUnitCost != null && packageSize>0 ? offeredUnitCost*packageSize : offeredPrice ?? 0
+        : eligible.length || (supplier && (all.length || item.primaryOfferId || (item.supplier && normalize(item.supplier)!==normalize(supplier))))
+          ? 0 : item.referencePrice == null ? 0 : decimalNumber(item.referencePrice);
+      const price = row.packPrice == null || row.packPrice === '' || Number(row.packPrice)===0
+        ? suggestedPrice : Number(String(row.packPrice).replace(',','.'));
+      if (!Number.isFinite(price) || price<0 || price>100000000)
+        throw new BadRequestException('Проверьте цену упаковки: '+text(item.name));
+      const savedSku = offer ? text(offer.supplierSku) || sku : sku;
+      const savedBarcode = offer
+        ? text(barcodes.get(offer.catalogItemId)) || (normalize(savedSku)===normalize(item.sku) ? text(item.barcode) : '')
+        : barcode;
       return {
-        tenantId, itemId: item.itemId, name: text(item.name),
-        manufacturer: text(item.manufacturer), unit, packageSize,
-        packages, packPrice: Math.round(price * 100) / 100,
-        offerId: offer ? offerId : '', position: index,
+        tenantId,itemId:item.itemId,name:text(item.name),manufacturer:text(item.manufacturer),unit,packageSize,
+        packages,packPrice:Math.round(price*100)/100,offerId:offer?.offerId || '',
+        sku:savedSku,barcode:savedBarcode,position:index,
       };
     });
   }
@@ -849,7 +864,7 @@ export class InventoryService {
     const raw = objectValue(body);
     const orderId = randomUUID();
     await this.prisma.$transaction(async (tx: Tx) => {
-      const lines = await this.preparePurchaseOrderLines(tx, tenantId, raw.lines);
+      const lines = await this.preparePurchaseOrderLines(tx, tenantId, raw.lines, optionalText(raw.supplier));
       await tx.inventoryPurchaseOrder.create({
         data: {
           tenantId, orderId, supplier: optionalText(raw.supplier), note: optionalText(raw.note),
@@ -863,7 +878,7 @@ export class InventoryService {
   async updatePurchaseOrder(tenantId: string, orderId: string, body: unknown) {
     const raw = objectValue(body);
     await this.prisma.$transaction(async (tx: Tx) => {
-      const lines = await this.preparePurchaseOrderLines(tx, tenantId, raw.lines);
+      const lines = await this.preparePurchaseOrderLines(tx, tenantId, raw.lines, optionalText(raw.supplier));
       const claimed = await tx.inventoryPurchaseOrder.updateMany({
         where: { tenantId, orderId, status: 'formed' },
         data: { supplier: optionalText(raw.supplier), note: optionalText(raw.note) },

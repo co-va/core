@@ -1017,6 +1017,8 @@ model InventoryPurchaseOrderLine {
   packages         Int
   packPrice        Decimal  @db.Decimal(14, 4)
   offerId          String   @default("")
+  sku              String?
+  barcode          String?
   position         Int      @default(0)
 
   order InventoryPurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)

@@ -33,14 +33,15 @@ const text = value => String(value ?? '').trim();
 let sequence = 0;
 const Purchase = new Function(
   'objectValue', 'text', 'optionalText', 'BadRequestException',
-  'randomUUID', 'decimalNumber', 'supplierOfferUnitPrice',
+  'randomUUID', 'decimalNumber', 'supplierOfferUnitPrice','effectiveSupplierOfferPrice',
   'return class TestedPurchaseOwner {' + body + '}',
 )(
   value => value && typeof value === 'object' ? value : {},
   text, text, Error,
   () => 'order-' + (++sequence),
   value => Number(value) || 0,
-  offer => offer.actualPrice / offer.unitsPerOffer,
+  offer => offer.unitsPerOffer ? offer.actualPrice / offer.unitsPerOffer : null,
+  offer => offer.actualPrice ?? offer.listPrice ?? null,
 );
 
 const catalog = [
@@ -55,12 +56,13 @@ const catalog = [
   { id: 'db-e', itemId: 'e', name: 'Colour with measured tare', manufacturer: 'CHI',
     unit: 'г', packageQuantity: null, grossWeight: 80, tareWeight: 10, referencePrice: 500 },
 ];
-const orders = [], receipts = [], expenses = [];
+const orders = [], receipts = [], expenses = [],supplierOffers=[],supplierCatalog=[];
 const tx = {
   inventoryItem: {
     findMany: async ({ where }) => catalog.filter(item => where.itemId.in.includes(item.itemId)),
   },
-  inventorySupplierOffer: { findMany: async () => [] },
+  inventorySupplierOffer: { findMany: async () => supplierOffers },
+  inventoryCounterpartyCatalogItem:{findMany:async()=>supplierCatalog},
   inventoryPurchaseOrder: {
     create: async ({ data }) => {
       const row = { id: data.orderId, orderId: data.orderId, status: 'formed',
@@ -181,3 +183,11 @@ await assert.rejects(() => owner.deletePurchaseOrder('tenant', orderId));
 await assert.rejects(() => owner.createPurchaseOrder('tenant', { lines: [{ itemId: 'a', packages: 1.5 }] }));
 
 console.log('PASS: purchase orders persist, amounts in whole packs, Finance once, canonical receipt once');
+
+supplierOffers.push({offerId:'old',inventoryItemId:'db-a',supplier:'Seller',supplierSku:'A',catalogItemId:'row-a',actualPrice:500,unitsPerOffer:60},{offerId:'new',inventoryItemId:'db-a',supplier:'Seller',supplierSku:'B',catalogItemId:'row-b',actualPrice:550,unitsPerOffer:60});
+supplierCatalog.push({id:'row-a',barcode:'01'},{id:'row-b',barcode:'02'});
+const firstQuote=await owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'old',packages:2}],'Seller');
+const secondQuote=await owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'new',packages:3}],'Seller');
+assert.deepEqual([...firstQuote,...secondQuote].map(line=>[line.sku,line.barcode,line.packPrice]),[['A','01',500],['B','02',550]]);
+await assert.rejects(()=>owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'old',packages:1}],'Different seller'));
+console.log('PASS: article-specific order price and supplier validation');
