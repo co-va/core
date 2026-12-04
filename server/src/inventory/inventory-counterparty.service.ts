@@ -700,6 +700,12 @@ export class InventoryCounterpartyService {
     }
     if ('name' in changes && !changes.name)
       throw new BadRequestException('Наименование поставщика не может быть пустым.');
+    if (Object.prototype.hasOwnProperty.call(input, 'supplierAvailable')) {
+      const value = input.supplierAvailable;
+      if (value !== null && typeof value !== 'boolean')
+        throw new BadRequestException('Наличие должно быть логическим значением.');
+      changes.supplierAvailable = value;
+    }
     if (Object.prototype.hasOwnProperty.call(input, 'listPrice'))
       changes.listPrice = this.nonnegativePrice(input.listPrice);
     if (Object.prototype.hasOwnProperty.call(input, 'retailPrice'))
@@ -747,7 +753,7 @@ export class InventoryCounterpartyService {
       throw new BadRequestException('Выберите от 1 до 100 разных позиций прайса.');
     const field = plain(body?.field);
     const allowed = new Set(['name','shortName','manufacturer','brand','category','supplierNote',
-      'supplierSku','barcode','unit','listPrice','retailPrice','discountPercent','packageQuantity']);
+      'supplierSku','barcode','unit','listPrice','retailPrice','discountPercent','packageQuantity','supplierAvailable']);
     if (!allowed.has(field)) throw new BadRequestException('Выберите характеристику прайса.');
     const changes = this.catalogRowChanges({ [field]: body?.value });
     return this.prisma.$transaction(async tx => {
