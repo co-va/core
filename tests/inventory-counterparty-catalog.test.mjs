@@ -65,6 +65,9 @@ assert.deepEqual(validator.catalogRowChanges({shortName:'Кр-1N'}), {shortName:
 assert.deepEqual(validator.catalogRowChanges({unit:'шт.'}), {unit:'шт.'});
 assert.deepEqual(validator.catalogRowChanges({packageQuantity:2}), {packageQuantity:2});
 assert.deepEqual(validator.catalogRowChanges({shortName:''}), {shortName:''});
+assert.deepEqual(validator.catalogRowChanges({supplierAvailable:true}),{supplierAvailable:true});
+assert.deepEqual(validator.catalogRowChanges({supplierAvailable:false}),{supplierAvailable:false});
+assert.throws(()=>validator.catalogRowChanges({supplierAvailable:'false'}),/логическим/);
 console.log('PASS: independent catalog fields without creating stock cards');
 
  // Regression: two catalog rows of the same supplier can link to one stock
@@ -79,8 +82,8 @@ const linkMethod = service.slice(service.indexOf('  async link(tenantId: string'
   .replace(/:\s*Record<string, unknown>|\?:\s*number|\?:\s*string|:\s*(string|unknown|any)\b/g,'')
   .replaceAll('const result=[]','const result=[]');
 let offerSequence = 0;
-const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers','assertStockBarcodeAvailable',
-  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers,identity.assertStockBarcodeAvailable);
+const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers','assertStockBarcodeAvailable','stockIdentifierPairs',
+  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers,identity.assertStockBarcodeAvailable,identity.stockIdentifierPairs);
 const linkOwner = new LinkOwner();
 linkOwner.latestCatalogInTx=async()=>({id:'list'});
 linkOwner.requireAccess = async () => {};
@@ -90,20 +93,20 @@ const stock = [{id:'db-10G',itemId:'10G',code:'CHI-10G',unit:'г',primaryOfferId
 const supplierRows = [{id:'old',supplierSku:'A',barcode:'01',name:'10G old',unit:'г',packageQuantity:60,listPrice:500,discountPercent:null,actualPrice:null},
   {id:'new',supplierSku:'B',barcode:'02',name:'10G new',unit:'г',packageQuantity:60,listPrice:550,discountPercent:null,actualPrice:null}];
 const offers = [];
-const matchesWhere = (row, where) => Object.entries(where).every(([key,value]) => key === 'OR' ? value.some(part => matchesWhere(row,part)) : row[key] === value);
+const matchesWhere = (row, where) => Object.entries(where).every(([key,value]) => key === 'OR' ? value.some(part => matchesWhere(row,part)) : value && typeof value==='object' && 'not' in value ? (row[key]??null)!==value.not : row[key] === value);
 const linkTx = {
   $queryRaw: async () => [],
   inventoryCounterpartyPriceList: {findFirst:async () => ({id:'list'})},
   inventoryCounterpartyCatalogItem: {findFirst:async ({where}) => supplierRows.find(row => row.id === where.id),
     findMany:async ({where})=>supplierRows.filter(row=>!where.id?.in || where.id.in.includes(row.id))},
   inventoryItem: {
-    findFirst:async ({where}) => stock.find(row => where.code ? row.code === where.code : row.itemId === where.itemId),
+    findFirst:async ({where}) => stock.find(row => where.code ? row.code === where.code : where.id ? row.id === where.id : row.itemId === where.itemId),
     findMany:async ()=>stock,
     update:async ({where,data}) => Object.assign(stock.find(row => row.id === where.id),data),
   },
   inventorySupplierOffer: {
     findFirst:async ({where}) => offers.find(row => matchesWhere(row,where)),
-    findMany:async ({where,take}) => offers.filter(row => matchesWhere(row,where)).slice(0,take),
+    findMany:async ({where,take}) => offers.filter(row => matchesWhere(row,where)).slice(0,take??offers.length),
     create:async ({data}) => offers.push({id:data.offerId,isActive:true,...data}),
     update:async ({where,data}) => Object.assign(offers.find(row => row.id === where.id),data),
   },
@@ -138,6 +141,14 @@ const batch=await linkOwner.linkCatalogCodes('tenant','supplier',{links:[{rowId:
 assert.equal(batch.links.length,2);
 assert.equal(offers.length,2);
 console.log('PASS: batch code links reuse existing supplier offers');
+const corrected=await linkOwner.linkCatalogCodes('tenant','supplier',{links:[{rowId:'new',code:'5 Volt'}]});
+assert.equal(corrected.links[0].itemId,'other');
+assert.equal(offers.find(o=>o.offerId===alternateLink.offerId).isActive,false);
+assert.equal(stock[0].identifierPairs.some(p=>p.barcode==='02'),false);
+assert.equal(stock[0].identifierPairs.some(p=>p.barcode==='01'),true);
+assert.equal(stock[1].barcode,'02');
+assert.equal((await linkOwner.linkCatalogCodes('tenant','supplier',{links:[{rowId:'new',code:'5 Volt'}]})).links[0].offerId,corrected.links[0].offerId);
+console.log('PASS: corrected code retains old offer history, other pairs and idempotence');
 
 const manualSource=inventory.slice(inventory.indexOf('  private async manualInventoryCode('),inventory.indexOf('  private inventoryPosition('))
   .replace('private async','async').replace(/:\s*(Tx|string|unknown)\b/g,'');

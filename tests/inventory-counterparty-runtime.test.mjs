@@ -285,6 +285,11 @@ const edited = await service.editCatalogRow('tenant', company.id, beforeBatch[0]
   name: 'Correct supplier long name', category: 'Supplier own group',
   listPrice: 500, discountPercent: 0,
 });
+const available=await service.editCatalogRow('tenant',company.id,beforeBatch[0].id,{supplierAvailable:true});
+assert.equal(available.supplierAvailable,true);
+const unavailable=await service.editCatalogRow('tenant',company.id,beforeBatch[0].id,{supplierAvailable:false});
+assert.equal(unavailable.supplierAvailable,false);
+await assert.rejects(()=>service.editCatalogRow('tenant',company.id,beforeBatch[0].id,{supplierAvailable:'false'}),/логическим/);
 assert.equal(edited.effectivePrice, 500, 'Item-specific 0% overrides the 10% agreement');
 assert.equal(edited.discountSource, 'product');
 assert.equal(offers[0].discountPercent, 0);
@@ -396,3 +401,26 @@ assert.equal(autoStatus.code,stock.code);
 const same=await service.linkCatalogCodes('tenant',company.id,{links:[{rowId:autoRow.id,code:stock.code}]});
 assert.equal(same.links[0].itemId,stock.itemId);
 console.log('PASS: known barcode automatic supplier offer and batch code link');
+
+// Explicit code correction preserves the historical offer and transfers only this row's pair.
+const otherStock={id:'stock-db-2',itemId:'stock-2',tenantId:'tenant',name:'Correct stock',code:'CORRECT',sku:'',barcode:'',identifierPairs:[],unit:'г'};
+const priorOffer=offers.find(offer=>offer.catalogItemId===autoRow.id&&offer.isActive!==false);
+const oldTransaction=db.$transaction;
+db.$transaction=async callback=>oldTransaction(async tx=>{
+  tx.inventoryItem.findFirst=async ({where})=>[stock,otherStock].find(x=>where.id?x.id===where.id:where.code?x.code===where.code:x.itemId===where.itemId)||null;
+  tx.inventoryItem.findMany=async ({where})=>[stock,otherStock].filter(x=>(!where.id?.not||x.id!==where.id.not)&&(!where.code?.in||where.code.in.includes(x.code)));
+  tx.inventoryItem.update=async ({where,data})=>Object.assign([stock,otherStock].find(x=>x.id===where.id),data);
+  return callback(tx);
+});
+// Avoid an unrelated manually entered barcode pair in this fixture.
+stock.sku=autoRow.supplierSku;stock.barcode=autoRow.barcode;
+stock.identifierPairs=[{sku:autoRow.supplierSku,barcode:autoRow.barcode}];
+const corrected=await service.linkCatalogCodes('tenant',company.id,{links:[{rowId:autoRow.id,code:otherStock.code}]});
+assert.equal(corrected.links[0].itemId,otherStock.itemId);
+assert.equal(priorOffer.isActive,false);
+assert.equal(priorOffer.inventoryItemId,stock.id);
+assert.equal(otherStock.barcode,autoRow.barcode);
+assert.equal(stock.barcode,'');
+assert.equal(stock.name,'Working Dye');
+assert.equal(otherStock.name,'Correct stock');
+console.log('PASS: explicit code correction archives former offer without changing stock names');
