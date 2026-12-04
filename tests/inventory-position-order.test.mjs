@@ -5,7 +5,7 @@ const source = readFileSync('server/src/inventory/inventory.service.ts', 'utf8')
 
 const uniquenessSource = source.slice(
   source.indexOf('  private async assertInventoryNameAvailable('),
-  source.indexOf('  private inventoryPosition('),
+  source.indexOf('  private async manualInventoryCode('),
 );
 assert.ok(uniquenessSource.includes('archivedAt: null'), 'Name uniqueness covers the active stock');
 assert.ok(uniquenessSource.includes('tenantId, archivedAt: null'), 'Uniqueness is scoped to specialist account');
