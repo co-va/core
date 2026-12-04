@@ -4,6 +4,7 @@ import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
 import { effectiveSupplierOfferPrice } from './inventory-pricing';
+import { assertStockBarcodeAvailable, stockIdentifierPairs, linkStockIdentifiers, sameSupplierArticle } from './inventory-identity';
 
 export type SupplierFile = { originalname: string; buffer: Buffer; size: number };
 type Row = {
@@ -469,10 +470,12 @@ export class InventoryCounterpartyService {
   }
 
   private async saveParsedInTx(tx: any, tenantId: string, id: string,
-    file: SupplierFile, parsed: Parsed, company: { discountPercent?: unknown }) {
+    file: SupplierFile, parsed: Parsed, company: { name: string; discountPercent?: unknown }) {
     const hash = createHash('sha256').update(file.buffer).digest('hex');
 
-      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard) AS guard`;
+      const identityLock=`inventory-order:${tenantId}`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
       const duplicate = await tx.inventoryCounterpartyPriceList.findFirst({
         where: { tenantId, counterpartyId: id, sha256: hash },
         select: { id: true, revision: true, parserStatus: true },
@@ -502,43 +505,69 @@ export class InventoryCounterpartyService {
             tenantId, priceListId: list.id, excludedAt: inheritedExcluded[i + offset] })),
         });
       }
-      // Refresh only explicitly connected offers with unique supplier SKU.
-      // Price-list updates must never alter historical receipts, lots or purchase documents.
+      // Only a unique, compatible supplier article can inherit an existing
+      // confirmed offer. Never overwrite an old offer on a barcode conflict.
       if (parsed.status === 'READY') {
-        const skuCounts = new Map<string, number>();
-        for (const row of parsed.rows) {
-          if (row.supplierSku) skuCounts.set(row.supplierSku, (skuCounts.get(row.supplierSku) || 0) + 1);
+        const [catalogRows, linkedOffers] = await Promise.all([
+          tx.inventoryCounterpartyCatalogItem.findMany({
+            where: {tenantId,priceListId:list.id,excludedAt:null},
+          }),
+          tx.inventorySupplierOffer.findMany({
+            where:{tenantId,counterpartyId:id,isActive:true,catalogItemId:{not:null}},
+          }),
+        ]);
+        const previousIds = [...new Set<string>(linkedOffers.map((offer:any)=>offer.catalogItemId).filter(Boolean))];
+        const previousRows = previousIds.length ? await tx.inventoryCounterpartyCatalogItem.findMany({
+          where:{tenantId,id:{in:previousIds}},
+        }) : [];
+        const byId = new Map<string,any>(previousRows.map((row:any)=>[row.id,row]));
+        const norm = (value:unknown)=>plain(value).toLocaleUpperCase('ru-RU');
+        const bySku = new Map<string,any[]>(), byBarcode = new Map<string,any[]>();
+        for (const row of catalogRows) for (const [value,index] of [[norm(row.supplierSku),bySku],[norm(row.barcode),byBarcode]] as const) {
+          if (!value) continue;
+          const values=index.get(value)||[]; values.push(row); index.set(value,values);
         }
-        const uniqueSkus = [...skuCounts].filter(([, count]) => count === 1).map(([sku]) => sku);
-        if (uniqueSkus.length) {
-          const [catalogRows, linkedOffers] = await Promise.all([
-            tx.inventoryCounterpartyCatalogItem.findMany({
-              where: { tenantId, priceListId: list.id, supplierSku: { in: uniqueSkus } },
-              select: { id: true, supplierSku: true, listPrice: true, actualPrice: true, discountPercent: true },
-            }),
-            tx.inventorySupplierOffer.findMany({
-              where: { tenantId, counterpartyId: id, isActive: true,
-                catalogItemId: { not: null }, supplierSku: { in: uniqueSkus } },
-              select: { id: true, supplierSku: true, agreementPriced: true },
-            }),
-          ]);
-          const current = new Map<string, { id: string; listPrice: unknown; discountPercent: unknown }>(
-            (catalogRows as Array<{ id: string; supplierSku: string; listPrice: unknown; discountPercent: unknown }>)
-              .map(row => [row.supplierSku, row]));
-          for (const offer of linkedOffers) {
-            const row = current.get(offer.supplierSku);
-            if (!row) continue;
-            await tx.inventorySupplierOffer.update({
-              where: { id: offer.id }, data: {
-                catalogItemId: row.id, listPrice: row.listPrice,
-                ...(offer.agreementPriced
-                  ? { discountPercent: this.appliedDiscount(row, company.discountPercent) }
-                  : {}),
-                // Keep legacy manual prices unchanged until the agreement is configured.
-                // Invoice / movement history is never re-priced.
-              },
-            });
+        const targets = new Map<string,any[]>();
+        for (const offer of linkedOffers) {
+          const previous = byId.get(offer.catalogItemId);
+          if (!previous) continue;
+          const sku = norm(previous.supplierSku), barcode = norm(previous.barcode);
+          const candidates = [...new Set<any>([...(sku ? bySku.get(sku)||[] : []),...(barcode ? byBarcode.get(barcode)||[] : [])])]
+            .filter(row=>sameSupplierArticle(previous,row));
+          if(candidates.length!==1) continue;
+          const row=candidates[0], matches=targets.get(row.id)||[];
+          matches.push({offer,row}); targets.set(row.id,matches);
+        }
+        const refreshedRows=new Set<string>();
+        for(const matches of targets.values()) {
+          if(matches.length!==1) continue;
+          const {offer,row}=matches[0];
+          await tx.inventorySupplierOffer.update({
+            where:{id:offer.id},data:{
+              catalogItemId:row.id,supplierSku:row.supplierSku,listPrice:row.listPrice,
+              ...(offer.agreementPriced ? {discountPercent:this.appliedDiscount(row,company.discountPercent)} : {}),
+            },
+          });
+          refreshedRows.add(row.id);
+        }
+        // Only a unique already-known physical barcode may create an automatic
+        // new supplier offer. Name/SKU-only matches remain suggestions.
+        const items=await tx.inventoryItem.findMany({where:{tenantId,archivedAt:null}});
+        const stockBarcode=new Map<string,Set<any>>(),stockSku=new Map<string,Set<any>>();
+        for(const item of items) for(const pair of stockIdentifierPairs(item)) {
+          for(const [value,index] of [[norm(pair.barcode),stockBarcode],[norm(pair.sku),stockSku]] as const) {
+            if(!value) continue;
+            const set=index.get(value)||new Set();set.add(item);index.set(value,set);
           }
+        }
+        for(const row of catalogRows) {
+          const barcode=norm(row.barcode),sku=norm(row.supplierSku);
+          if(!barcode || refreshedRows.has(row.id) || targets.has(row.id) || byBarcode.get(barcode)?.length!==1) continue;
+          const matching=stockBarcode.get(barcode);
+          if(matching?.size!==1) continue;
+          const item=[...matching][0],skuMatches=stockSku.get(sku);
+          if(skuMatches && [...skuMatches].some(candidate=>candidate.id!==item.id)) continue;
+          await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,undefined,true,true);
         }
       }
       return { id: list.id, revision: list.revision, parserStatus: list.parserStatus,
@@ -644,6 +673,7 @@ export class InventoryCounterpartyService {
       ...(search.trim() ? { OR: [
         { name: { contains: search.trim(), mode: 'insensitive' as const } },
         { supplierSku: { contains: search.trim(), mode: 'insensitive' as const } },
+        { barcode: { contains: search.trim(), mode: 'insensitive' as const } },
         { manufacturer: { contains: search.trim(), mode: 'insensitive' as const } },
       ] } : {}),
     };
@@ -797,7 +827,7 @@ export class InventoryCounterpartyService {
         select: { id: true, supplierSku: true, barcode: true },
       }),
       this.prisma.inventoryItem.findMany({
-        where: { tenantId, archivedAt: null }, select: { id: true, itemId: true, sku: true, barcode: true },
+        where: { tenantId, archivedAt: null }, select: { id: true, itemId: true, code: true, name: true, sku: true, barcode: true, identifierPairs: true },
       }),
       this.prisma.inventorySupplierOffer.findMany({
         where: { tenantId, counterpartyId: id, isActive: true, catalogItemId: { not: null } },
@@ -818,27 +848,32 @@ export class InventoryCounterpartyService {
     };
     const rowBySku = index(rows, row => norm(row.supplierSku));
     const rowByBarcode = index(rows, row => norm(row.barcode));
-    const itemBySku = index(items, row => norm(row.sku));
-    const itemByBarcode = index(items, row => norm(row.barcode));
+    const identityRows = items.flatMap(item => stockIdentifierPairs(item).map(pair => ({...item,...pair})));
+    const itemBySku = index(identityRows, row => norm(row.sku));
+    const itemByBarcode = index(identityRows, row => norm(row.barcode));
     const itemByDbId = new Map(items.map(row => [row.id, row]));
     const offerByRow = index(offers, row => row.catalogItemId || '');
+    const itemByItemId = new Map(items.map(item => [item.itemId,item]));
+    const linkedStatus = (catalogItemId: string,itemId: string,status: 'linked' | 'matched') => {
+      const item = itemByItemId.get(itemId);
+      return {catalogItemId,status,itemId,code:item?.code || '',shortName:item?.name || ''};
+    };
     const statuses = rows.map(row => {
       const confirmed = [...new Set((offerByRow.get(row.id) || [])
         .map(offer => itemByDbId.get(offer.inventoryItemId)?.itemId).filter(Boolean))];
-      if (confirmed.length === 1) return { catalogItemId: row.id,
-        status: 'linked', itemId: confirmed[0] };
+      if (confirmed.length === 1) return linkedStatus(row.id,confirmed[0]!, 'linked');
       if (confirmed.length > 1) return { catalogItemId: row.id,
         status: 'conflict', itemId: null };
       const candidates = new Set<string>();
       const sku = norm(row.supplierSku), barcode = norm(row.barcode);
-      if (sku && rowBySku.get(sku)?.length === 1 && itemBySku.get(sku)?.length === 1)
-        candidates.add(itemBySku.get(sku)![0].itemId);
-      if (barcode && rowByBarcode.get(barcode)?.length === 1
-        && itemByBarcode.get(barcode)?.length === 1)
-        candidates.add(itemByBarcode.get(barcode)![0].itemId);
+      const skuIds = [...new Set((itemBySku.get(sku) || []).map(item=>item.itemId))];
+      const barcodeIds = [...new Set((itemByBarcode.get(barcode) || []).map(item=>item.itemId))];
+      if (sku && rowBySku.get(sku)?.length === 1 && skuIds.length === 1) candidates.add(skuIds[0]);
+      if (barcode && rowByBarcode.get(barcode)?.length === 1 && barcodeIds.length === 1) candidates.add(barcodeIds[0]);
+      if ((sku && skuIds.length > 1) || (barcode && barcodeIds.length > 1))
+        return {catalogItemId:row.id,status:'conflict',itemId:null};
       if (candidates.size > 1) return { catalogItemId: row.id, status: 'conflict', itemId: null };
-      if (candidates.size === 1) return { catalogItemId: row.id,
-        status: 'matched', itemId: [...candidates][0] };
+      if (candidates.size === 1) return linkedStatus(row.id,[...candidates][0],'matched');
       return { catalogItemId: row.id, status: 'unlinked', itemId: null };
     });
     return { count: statuses.length, statuses };
@@ -906,11 +941,12 @@ export class InventoryCounterpartyService {
     });
   }
 
-  async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number) {
+  async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number, code?: string) {
     await this.requireAccess(tenantId);
     const company = await this.company(tenantId, id);
     return this.prisma.$transaction(async tx => {
-      // Serialise supplier-specific links to avoid duplicate offers from concurrent taps.
+      const identityLock = `inventory-order:${tenantId}`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
       const latest = await tx.inventoryCounterpartyPriceList.findFirst({
         where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
@@ -921,21 +957,61 @@ export class InventoryCounterpartyService {
         tx.inventoryCounterpartyCatalogItem.findFirst({
           where: { id: rowId, tenantId, priceListId: latest.id, excludedAt: null },
         }),
-        tx.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } }),
+        tx.inventoryItem.findFirst({ where: { tenantId, ...(code ? { code } : { itemId }), archivedAt: null } }),
       ]);
       if (!row) throw new NotFoundException('Позиция не найдена в действующем ассортименте');
       if (!item) throw new NotFoundException('Карточка склада не найдена');
+      if (itemId && item.itemId !== itemId) throw new BadRequestException('Код не соответствует карточке склада.');
+      return this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,requestedUnits);
+    });
+  }
+
+  async linkCatalogCodes(tenantId: string,id: string,body: Record<string, unknown>) {
+    await this.requireAccess(tenantId);
+    const company=await this.company(tenantId,id);
+    const raw=Array.isArray(body?.links) ? body.links : [];
+    const links=raw.map(value=>({rowId:plain(value?.rowId),code:plain(value?.code)}));
+    if(!links.length || links.length>100 || links.some(value=>!value.rowId || !value.code)
+      || new Set(links.map(value=>value.rowId)).size!==links.length)
+      throw new BadRequestException('Выберите от 1 до 100 разных строк и коды позиций.');
+    return this.prisma.$transaction(async tx=>{
+      const identityLock=`inventory-order:${tenantId}`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}),hashtext(${id}))) AS guard`;
+      const latest=await this.latestCatalogInTx(tx,tenantId,id);
+      const [rows,items]=await Promise.all([
+        tx.inventoryCounterpartyCatalogItem.findMany({where:{tenantId,priceListId:latest.id,excludedAt:null,id:{in:links.map(value=>value.rowId)}}}),
+        tx.inventoryItem.findMany({where:{tenantId,archivedAt:null,code:{in:[...new Set(links.map(value=>value.code))]}}}),
+      ]);
+      const rowById=new Map(rows.map(row=>[row.id,row])),itemByCode=new Map(items.map(item=>[item.code,item]));
+      const result=[];
+      for(const entry of links) {
+        const row=rowById.get(entry.rowId),item=itemByCode.get(entry.code);
+        if(!row || !item) throw new BadRequestException('Строка или код больше не доступны: '+entry.code);
+        result.push({rowId:row.id,...await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item)});
+      }
+      return {links:result};
+    },{timeout:120000});
+  }
+
+  private async linkCatalogRowInTx(tx: any,tenantId: string,id: string,company: any,row: any,item: any,
+    requestedUnits?: number,barcodeChecked = false,preservePrimary = false) {
       const linkedRow = await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, counterpartyId: id, catalogItemId: row.id, isActive: true },
       });
       if (linkedRow && linkedRow.inventoryItemId !== item.id)
         throw new BadRequestException('Эта позиция уже связана с другой карточкой склада.');
+      if(!barcodeChecked) await assertStockBarcodeAvailable(tx,tenantId,row.barcode,item.id);
 
-      const existing = linkedRow || await tx.inventorySupplierOffer.findFirst({
-        where: { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true },
+      // Reuse an exact catalog row or one unambiguous compatible manual
+      // placeholder; never overwrite a different linked article.
+      const manualCandidates = linkedRow ? [] : await tx.inventorySupplierOffer.findMany({
+        where: { tenantId, inventoryItemId: item.id, counterpartyId: id,
+          isActive: true, catalogItemId: null,
+          OR: [{ supplierSku: row.supplierSku }, { supplierSku: '' }] },
+        take: 2,
       });
-      if (existing?.catalogItemId && existing.catalogItemId !== row.id)
-        throw new BadRequestException('У позиции уже есть другая связь с каталогом этого контрагента.');
+      const existing = linkedRow || (manualCandidates.length === 1 ? manualCandidates[0] : null);
       const unit = (value: unknown) => plain(value).toLocaleLowerCase('ru-RU').replace(/\.$/, '');
       const supplierUnit = unit(row.unit), itemUnit = unit(item.unit);
       const explicit = requestedUnits == null ? null : Number(requestedUnits);
@@ -976,16 +1052,20 @@ export class InventoryCounterpartyService {
         actualPrice: row.actualPrice == null ? null : Number(row.actualPrice),
         discountPercent: fields.discountPercent,
       });
-      await tx.inventoryItem.update({
-        where: { id: item.id },
-        data: {
-          primaryOfferId: offerId,
-          supplier: company.name,
-          catalogName: row.name,
-          ...(currentPrice == null ? {} : { referencePrice: currentPrice }),
-        },
-      });
-      return { offerId, itemId };
-    });
+      const primary = item.primaryOfferId ? await tx.inventorySupplierOffer.findFirst({
+        where: { tenantId, inventoryItemId: item.id, counterpartyId: id,
+          offerId: item.primaryOfferId, isActive: true },
+      }) : null;
+      // Keep the explicitly selected primary when linking another article
+      // from its supplier; the alternate retains its own price.
+      const data={
+        ...linkStockIdentifiers(item,row.supplierSku,row.barcode),
+        ...((!primary && !(preservePrimary && item.primaryOfferId)) || primary?.offerId===offerId
+          ? {primaryOfferId:offerId,supplier:company.name,catalogName:row.name,
+            ...(currentPrice==null ? {} : {referencePrice:currentPrice})} : {}),
+      };
+      await tx.inventoryItem.update({where:{id:item.id},data});
+      Object.assign(item,data);
+      return {offerId,itemId:item.itemId,code:item.code};
   }
 }
