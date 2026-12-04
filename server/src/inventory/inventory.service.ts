@@ -1685,7 +1685,7 @@ export class InventoryService {
       const active = items.filter((item: AnyRecord) => !item.archivedAt);
       if (!active.length) {
         // Repair legacy archived rows on an idempotent retry, without deleting history.
-        await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map(item=>item.id)},isActive:true},data:{isActive:false}});
+        await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},data:{isActive:false}});
         return;
       }
       // Lock the selected items with one query, rather than one per product.
@@ -1699,7 +1699,7 @@ export class InventoryService {
       });
       if (updated.count !== active.length)
         throw new BadRequestException('Состав товаров изменился. Повторите операцию.');
-      await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map(item=>item.id)},isActive:true},data:{isActive:false}});
+      await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},data:{isActive:false}});
       // Removing a numbered product must never leave a gap in its company.
       // The archive flag and rank compaction commit in the SAME transaction.
       for (const manufacturer of [...new Set<string>(active.map((item: AnyRecord) =>
