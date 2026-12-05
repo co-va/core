@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash as createHashForTest } from 'node:crypto';
 
 let code=readFileSync('server/src/inventory/inventory-usage.ts','utf8');
 code=code.replace(/^export type InventoryAmountUnit = .*;\n/m,'')
@@ -64,3 +65,83 @@ assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:null}],[{unitCost:1
 assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:0}],[],8),8);
 assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:85}],[{unitCost:18}],10),18);
 console.log('PASS: Core fallback uses normalized stock-unit prices (grams, ml, pieces, discounts, missing conversion, FIFO comparison)');
+
+// Execute the actual historical recovery methods, including the saved 40800 -> 480 case.
+const repairJs=readFileSync('server/src/inventory/inventory-cost-repair.ts','utf8')
+  .replace(/^import .*;\n/m,'').replace(/^type Row = .*;\n/m,'')
+  .replace(/export function /g,'function ').replace(/: Row\[\]|: Row|: unknown|: number/g,'')
+  .replace(/ as const/g,'').replace(/\.packPrice!(?!=)|\.unitPrice!(?!=)/g,x=>x.slice(0,-1));
+const repair=new Function('effectiveSupplierOfferPrice','supplierOfferUnitPrice',repairJs+';return historicalFallbackCostRepair;')(
+  new Function(pricingJs+';return effectiveSupplierOfferPrice;')(),unitPrice);
+const pack={offerId:'X7A',actualPrice:1360,unitsPerOffer:85,isActive:true};
+const badLine={costKnown:true,direction:'OUT',quantity:30,unitCost:1360,amount:40800,allocations:[]};
+const result=repair({},[pack],[],badLine);
+assert.equal(result.reason,'candidate');
+assert.equal(result.beforeAmount,40800);
+assert.equal(result.afterAmount,480);
+assert.equal(result.afterUnitCost,16);
+assert.equal(repair({},[pack],[],{...badLine,amount:480,unitCost:16}).reason,'no-matching-quote');
+const split=repair({},[pack],[{unitCost:1.5,costKnown:true}],{...badLine,amount:27215,unitCost:907.1667,
+  allocations:[{quantity:10,unitCost:1.5,amount:15}]});
+assert.equal(split.reason,'candidate');
+assert.equal(split.afterAmount,335);
+assert.equal(split.allocatedAmount,15);
+assert.equal(split.remaining,20);
+assert.equal(repair({},[{...pack,unitsPerOffer:null}],[],badLine).reason,'ambiguous-pack-conversion');
+assert.equal(repair({},[{...pack,unitsPerOffer:1}],[],badLine).reason,'ambiguous-pack-conversion');
+assert.equal(repair({lastPurchasePrice:1360},[pack],[],badLine).reason,'ambiguous-historical-source');
+assert.equal(repair({},[pack],[{unitCost:1360,costKnown:true}],badLine).reason,'ambiguous-historical-source');
+assert.equal(repair({},[pack],[],{...badLine,allocations:[{quantity:30,unitCost:1360,amount:40800}]}).reason,'allocated-pack-price');
+assert.equal(repair({},[pack],[],{...badLine,allocations:[{quantity:30,unitCost:16,amount:480}],amount:480,unitCost:16}).reason,'fully-allocated');
+assert.equal(repair({},[pack],[],{...badLine,costKnown:false}).reason,'unknown-cost');
+assert.equal(repair({},[pack],[],{...badLine,direction:'IN'}).reason,'unknown-cost');
+assert.equal(repair({},[pack],[],{...badLine,unitCost:1400}).reason,'inconsistent-saved-cost');
+assert.equal(repair({},[pack,{offerId:'unconverted',actualPrice:700,unitsPerOffer:null}],[],badLine).reason,'ambiguous-pack-conversion');
+assert.equal(repair({},[pack,{offerId:'small',actualPrice:200,unitsPerOffer:10}],[],badLine).afterAmount,600);
+assert.equal(repair({},[{...pack,actualPrice:1355,unitsPerOffer:1000}],[],{...badLine,quantity:20,unitCost:1355,amount:27100}).afterAmount,27.1);
+console.log('PASS: historical fallback recovery; 40800 -> 480, partial FIFO, existing valid cost, missing conversion, independent lot evidence, no blind rewrite');
+
+const recoveryStart=costingSource.indexOf('  private async historicalCostRepairPlan(');
+const recoveryEnd=costingSource.indexOf('  private async maxKnownUnitCostInTx(',recoveryStart);
+assert.ok(recoveryStart>=0&&recoveryEnd>recoveryStart);
+const recoveryJs=costingSource.slice(recoveryStart,recoveryEnd).replace('private async ','async ')
+  .replace(/: \{ platformAccountId: string; role: string \}/g,'')
+  .replace(/:\s*AnyRecord\[\]\[\]|:\s*AnyRecord\[\]|:\s*AnyRecord|: Tx|: string|: unknown/g,'')
+  .replace(/new Map<string,AnyRecord\[\]>/g,'new Map');
+const RepairOwner=new Function('historicalFallbackCostRepair','createHash','randomUUID','BadRequestException','Prisma','objectValue','text','decimalNumber',
+  'return class {constructor(prisma){this.prisma=prisma;} '+recoveryJs+'}')(
+  repair,createHashForTest,()=> 'correlation',Error,{TransactionIsolationLevel:{RepeatableRead:'RepeatableRead',Serializable:'Serializable'}},
+  x=>x||{},x=>String(x??'').trim(),Number);
+const saved={...badLine,id:'internal-line',lineId:'line',inventoryItemId:'item',
+  movement:{tenantId:'tenant',movementId:'movement',sourceId:'record',procedureKey:'service',kind:'CONSUMPTION',status:'completed'}};
+const reversed={...saved,lineId:'reversed',movement:{...saved.movement,sourceId:'returned'}};
+const correction={...reversed,id:'return',lineId:'return',direction:'IN',movement:{...reversed.movement,kind:'CORRECTION'}};
+const records=[saved,reversed,correction];let writes=0,mode='';
+const db={inventoryMovementLine:{
+  findMany:async({where})=>{assert.equal(where.tenantId,'tenant');assert.equal(where.movement.tenantId,'tenant');assert.equal(where.movement.sourceType,'record-consumption');return records.filter(x=>!where.movement.sourceId||x.movement.sourceId===where.movement.sourceId)},
+  updateMany:async({where,data})=>{assert.equal(where.tenantId,'tenant');assert.equal(where.quantity,30);assert.equal(where.amount,40800);assert.equal(where.movement.sourceType,'record-consumption');assert.deepEqual(Object.keys(data).sort(),['amount','unitCost']);assert.equal(data.amount,480);assert.equal(data.unitCost,16);assert.equal(where.lineId,'line');Object.assign(saved,data);writes++;return {count:1}}
+ },inventoryItem:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return [{id:'item',itemId:'X7A',name:'X7A',unit:'г'}]}},
+ inventorySupplierOffer:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return [{...pack,inventoryItemId:'item'}]}},
+ inventoryLot:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return []}},
+ $queryRaw:async()=>[]};
+const recovery=new RepairOwner({$transaction:async(fn,options)=>{mode=options.isolationLevel;return fn(db)}});
+const preview=await recovery.previewHistoricalCostRepair('tenant',{recordId:''});
+assert.equal(mode,'RepeatableRead');
+assert.equal(writes,0,'Preview cannot write');
+assert.equal(preview.changes.length,1);
+assert.equal(preview.unresolved[0].reason,'record-reversal');
+assert.equal(preview.beforeAmount,40800);
+assert.equal(preview.afterAmount,480);
+await assert.rejects(recovery.applyHistoricalCostRepair('tenant',{token:'0'.repeat(64)},{platformAccountId:'owner',role:'owner'}),/изменились/);
+assert.equal(writes,0,'Stale or fabricated plan cannot write');
+const repaired=await recovery.applyHistoricalCostRepair('tenant',{token:preview.token},{platformAccountId:'owner',role:'owner'});
+assert.equal(mode,'Serializable');
+assert.equal(repaired.updatedCount,1);
+assert.equal(writes,1);
+assert.equal(saved.amount,480);
+assert.equal(saved.quantity,30);
+assert.equal(reversed.amount,40800);
+await assert.rejects(recovery.applyHistoricalCostRepair('tenant',{token:preview.token},{platformAccountId:'owner',role:'owner'}),/изменились/);
+assert.equal(writes,1,'Replay is rejected');
+assert.equal((await recovery.previewHistoricalCostRepair('tenant',{recordId:'record'})).changes.length,0);
+console.log('PASS: actual recovery service preview, tenant scope, reversal guard, reviewed atomic cost-only update and stale/replay rejection');
