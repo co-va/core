@@ -2757,18 +2757,16 @@ export class InventoryService {
       }),
       tx.inventorySupplierOffer.findMany({
         where: { tenantId, inventoryItemId, isActive: true },
-        select: { actualPrice: true, listPrice: true, discountPercent: true },
+        select: { actualPrice: true, listPrice: true, discountPercent: true, agreementPriced: true, unitsPerOffer: true },
       }),
     ]);
 
     let maximum = Math.max(0, fallback);
     for (const lot of lots as AnyRecord[]) maximum = Math.max(maximum, decimalNumber(lot.unitCost));
     for (const offer of offers as AnyRecord[]) {
-      const listPrice = offer.listPrice == null ? null : decimalNumber(offer.listPrice);
-      const discount = offer.discountPercent == null ? null : decimalNumber(offer.discountPercent);
-      const actual = offer.actualPrice == null ? null : decimalNumber(offer.actualPrice);
-      const effective = actual ?? (listPrice == null ? null : listPrice * (1 - (discount ?? 0) / 100));
-      if (effective != null) maximum = Math.max(maximum, effective);
+      // Supplier quotes are per purchasable pack; FIFO and fallback costs are per stock unit.
+      const unitCost = supplierOfferUnitPrice(offer);
+      if (unitCost != null) maximum = Math.max(maximum, unitCost);
     }
     return maximum;
   }
