@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { InventoryCriteriaService } from './inventory-criteria.service';
 import { PrismaService } from '../prisma.service';
@@ -2800,10 +2800,13 @@ export class InventoryService {
     return {recordId,token,changes,unresolved,scannedCount:lines.length,beforeAmount,afterAmount};
   }
 
-  async previewHistoricalCostRepair(tenantId: string, body: unknown) {
+  async previewHistoricalCostRepair(tenantId: string, body: unknown, actor: { platformAccountId: string; role: string }) {
     const recordId=text(objectValue(body).recordId);
-    return this.prisma.$transaction(tx=>this.historicalCostRepairPlan(tx,tenantId,recordId),
-      {isolationLevel:Prisma.TransactionIsolationLevel.RepeatableRead,timeout:60000});
+    return this.prisma.$transaction(async tx=>{
+      const membership=await tx.membership.findUnique({where:{tenantId_platformAccountId:{tenantId,platformAccountId:actor.platformAccountId}}});
+      if(membership?.role!=='OWNER')throw new ForbiddenException('Восстановление себестоимости доступно владельцу.');
+      return this.historicalCostRepairPlan(tx,tenantId,recordId);
+    },{isolationLevel:Prisma.TransactionIsolationLevel.RepeatableRead,timeout:60000});
   }
 
   async applyHistoricalCostRepair(tenantId: string, body: unknown, actor: { platformAccountId: string; role: string }) {
@@ -2813,12 +2816,14 @@ export class InventoryService {
       // Repeat the exact reviewed plan in a serializable transaction.
       // No stock movements, quantities, allocations, lot prices, purchase
       // documents or cash operations are created or changed by this repair.
+      const membership=await tx.membership.findUnique({where:{tenantId_platformAccountId:{tenantId,platformAccountId:actor.platformAccountId}}});
+      if(membership?.role!=='OWNER')throw new ForbiddenException('Восстановление себестоимости доступно владельцу.');
       const plan=await this.historicalCostRepairPlan(tx,tenantId,recordId);
       if(plan.token!==token||!plan.changes.length)
         throw new BadRequestException('Данные изменились после проверки. Повторите сравнение.');
       const correlationId=randomUUID();
       await tx.$queryRaw`SELECT set_config('co_va.history_actor_id', ${actor.platformAccountId}, true),
-        set_config('co_va.history_actor_role', ${actor.role}, true),
+        set_config('co_va.history_actor_role', ${membership.role}, true),
         set_config('co_va.history_reason', 'Восстановление ошибочной цены упаковки в себестоимости расхода', true),
         set_config('co_va.history_correlation_id', ${correlationId}, true)`;
       for(const row of plan.changes){
