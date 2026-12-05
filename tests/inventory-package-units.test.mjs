@@ -108,16 +108,18 @@ const recoveryJs=costingSource.slice(recoveryStart,recoveryEnd).replace('private
   .replace(/: \{ platformAccountId: string; role: string \}/g,'')
   .replace(/:\s*AnyRecord\[\]\[\]|:\s*AnyRecord\[\]|:\s*AnyRecord|: Tx|: string|: unknown/g,'')
   .replace(/new Map<string,AnyRecord\[\]>/g,'new Map');
-const RepairOwner=new Function('historicalFallbackCostRepair','createHash','randomUUID','BadRequestException','Prisma','objectValue','text','decimalNumber',
+const RepairOwner=new Function('historicalFallbackCostRepair','createHash','randomUUID','BadRequestException','ForbiddenException','Prisma','objectValue','text','decimalNumber',
   'return class {constructor(prisma){this.prisma=prisma;} '+recoveryJs+'}')(
-  repair,createHashForTest,()=> 'correlation',Error,{TransactionIsolationLevel:{RepeatableRead:'RepeatableRead',Serializable:'Serializable'}},
+  repair,createHashForTest,()=> 'correlation',Error,Error,{TransactionIsolationLevel:{RepeatableRead:'RepeatableRead',Serializable:'Serializable'}},
   x=>x||{},x=>String(x??'').trim(),Number);
 const saved={...badLine,id:'internal-line',lineId:'line',inventoryItemId:'item',
   movement:{tenantId:'tenant',movementId:'movement',sourceId:'record',procedureKey:'service',kind:'CONSUMPTION',status:'completed'}};
 const reversed={...saved,lineId:'reversed',movement:{...saved.movement,sourceId:'returned'}};
 const correction={...reversed,id:'return',lineId:'return',direction:'IN',movement:{...reversed.movement,kind:'CORRECTION'}};
 const records=[saved,reversed,correction];let writes=0,mode='';
-const db={inventoryMovementLine:{
+let role='OWNER';
+const actor={platformAccountId:'owner',role:'owner'};
+const db={membership:{findUnique:async({where})=>{assert.equal(where.tenantId_platformAccountId.tenantId,'tenant');assert.equal(where.tenantId_platformAccountId.platformAccountId,'owner');return {role}}},inventoryMovementLine:{
   findMany:async({where})=>{assert.equal(where.tenantId,'tenant');assert.equal(where.movement.tenantId,'tenant');assert.equal(where.movement.sourceType,'record-consumption');return records.filter(x=>!where.movement.sourceId||x.movement.sourceId===where.movement.sourceId)},
   updateMany:async({where,data})=>{assert.equal(where.tenantId,'tenant');assert.equal(where.quantity,30);assert.equal(where.amount,40800);assert.equal(where.movement.sourceType,'record-consumption');assert.deepEqual(Object.keys(data).sort(),['amount','unitCost']);assert.equal(data.amount,480);assert.equal(data.unitCost,16);assert.equal(where.lineId,'line');Object.assign(saved,data);writes++;return {count:1}}
  },inventoryItem:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return [{id:'item',itemId:'X7A',name:'X7A',unit:'г'}]}},
@@ -125,9 +127,13 @@ const db={inventoryMovementLine:{
  inventoryLot:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return []}},
  $queryRaw:async()=>[]};
 const recovery=new RepairOwner({$transaction:async(fn,options)=>{mode=options.isolationLevel;return fn(db)}});
-const preview=await recovery.previewHistoricalCostRepair('tenant',{recordId:''});
+const preview=await recovery.previewHistoricalCostRepair('tenant',{recordId:''},actor);
 assert.equal(mode,'RepeatableRead');
 assert.equal(writes,0,'Preview cannot write');
+role='MEMBER';
+await assert.rejects(recovery.previewHistoricalCostRepair('tenant',{},actor),/владельцу/);
+await assert.rejects(recovery.applyHistoricalCostRepair('tenant',{token:preview.token},actor),/владельцу/);
+role='OWNER';
 assert.equal(preview.changes.length,1);
 assert.equal(preview.unresolved[0].reason,'record-reversal');
 assert.equal(preview.beforeAmount,40800);
@@ -143,5 +149,5 @@ assert.equal(saved.quantity,30);
 assert.equal(reversed.amount,40800);
 await assert.rejects(recovery.applyHistoricalCostRepair('tenant',{token:preview.token},{platformAccountId:'owner',role:'owner'}),/изменились/);
 assert.equal(writes,1,'Replay is rejected');
-assert.equal((await recovery.previewHistoricalCostRepair('tenant',{recordId:'record'})).changes.length,0);
+assert.equal((await recovery.previewHistoricalCostRepair('tenant',{recordId:'record'},actor)).changes.length,0);
 console.log('PASS: actual recovery service preview, tenant scope, reversal guard, reviewed atomic cost-only update and stale/replay rejection');
