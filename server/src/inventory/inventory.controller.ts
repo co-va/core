@@ -23,6 +23,16 @@ export class InventoryController {
     return this.inventory.snapshot(request.auth!.tenantId);
   }
 
+  @Post('cost-repair/preview')
+  previewHistoricalCostRepair(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
+    return this.inventory.previewHistoricalCostRepair(request.auth!.tenantId, body);
+  }
+
+  @Post('cost-repair/apply')
+  applyHistoricalCostRepair(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
+    return this.inventory.applyHistoricalCostRepair(request.auth!.tenantId, body, request.auth!);
+  }
+
   @Post('criteria/recovery/preview')
   previewClassificationRecovery(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     return this.recovery.preview(request.auth!.tenantId, body);
