@@ -32,10 +32,10 @@ export class InventoryCounterpartyController {
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 8 * 1024 * 1024 } }))
   importGlobal(@Req() request: Authorized, @UploadedFile() file: SupplierFile,
     @Body('counterpartyId') counterpartyId?: string, @Body('name') name?: string,
-    @Body('confirmedPdf') confirmedPdf?: string) {
+    @Body('confirmedPdf') confirmedPdf?: string, @Body('effectiveFrom') effectiveFrom?: string) {
     if (!file) throw new BadRequestException('Выберите Excel или PDF.');
     return this.companies.importGlobal(request.auth!.tenantId, file,
-      { counterpartyId, name, confirmedPdf: confirmedPdf === 'true' });
+      { counterpartyId, name, confirmedPdf: confirmedPdf === 'true', effectiveFrom });
   }
 
   @Get('template/xlsx')
@@ -97,9 +97,9 @@ export class InventoryCounterpartyController {
   @Post(':id/pricelists')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 8 * 1024 * 1024 } }))
   import(@Req() request: Authorized, @Param('id') id: string, @UploadedFile() file: SupplierFile,
-    @Body('confirmedPdf') confirmedPdf?: string) {
+    @Body('confirmedPdf') confirmedPdf?: string, @Body('effectiveFrom') effectiveFrom?: string) {
     if (!file) throw new BadRequestException('Выберите файл Excel или PDF');
-    return this.companies.import(request.auth!.tenantId, id, file, confirmedPdf === 'true');
+    return this.companies.import(request.auth!.tenantId, id, file, confirmedPdf === 'true', effectiveFrom);
   }
 
   @Get(':id/pricelists/:listId/download')
