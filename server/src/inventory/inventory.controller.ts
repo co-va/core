@@ -23,6 +23,11 @@ export class InventoryController {
     return this.inventory.snapshot(request.auth!.tenantId);
   }
 
+  @Get('items/:itemId/cost-history')
+  itemCostHistory(@Req() request: AuthenticatedRequest, @Param('itemId') itemId: string) {
+    return this.inventory.itemCostHistory(request.auth!.tenantId, itemId);
+  }
+
   @Get('records/:recordId/consumption-costs')
   recordConsumptionCosts(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string) {
     return this.inventory.recordConsumptionCosts(request.auth!.tenantId, recordId);
