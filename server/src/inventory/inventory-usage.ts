@@ -22,7 +22,7 @@ export function canonicalInventoryUnit(value: unknown): InventoryAmountUnit | nu
 // Whole pieces of measured product are also convertible using their net
 // contents. g <-> ml requires density and is never inferred.
 export function stockQuantityForUnit(item: {
-  unit?: unknown; packageQuantity?: unknown; netPackageWeight?: unknown;
+  unit?: unknown; receiptUnit?: unknown; packageQuantity?: unknown; netPackageWeight?: unknown;
   nominalQuantity?: unknown; nominalUnit?: unknown; conversionRules?: unknown;
 }, quantity: number, enteredUnit: unknown, roundToStockPrecision = true): number {
   const finish = (value: number) => roundToStockPrecision ? Math.round(value * 1000) / 1000 : value;
@@ -35,6 +35,25 @@ export function stockQuantityForUnit(item: {
   const metric = Object.fromEntries([['кг>г', 1000], ['г>кг', 0.001], ['л>мл', 1000], ['мл>л', 0.001], ['м>см', 100], ['см>м', 0.01]]);
   const intrinsic = metric[requested + '>' + stock];
   if (intrinsic) return finish(quantity * intrinsic);
+  // Receipt kind determines the meaning of contents. For one physical piece
+  // with documented net weight or volume, derive both directions from those
+  // facts, never from a stale cached conversion or the default piece count.
+  const receipt = canonicalInventoryUnit(item.receiptUnit) ?? (stock === 'уп.' ? 'уп.' : 'шт.');
+  const measuredUnit = stock === 'шт.' ? requested : stock;
+  if (receipt === 'шт.' && (measuredUnit === 'г' || measuredUnit === 'мл')
+      && (stock === 'шт.' || requested === 'шт.')) {
+    const net = Number(item.netPackageWeight);
+    const nominal = Number(item.nominalQuantity);
+    const pack = Number(item.packageQuantity);
+    const contents = measuredUnit === 'г' && Number.isFinite(net) && net > 0 ? net
+      : canonicalInventoryUnit(item.nominalUnit) === measuredUnit && Number.isFinite(nominal) && nominal > 0 ? nominal
+      : stock === measuredUnit && Number.isFinite(pack) && pack > 1 ? pack : null;
+    if (contents !== null) {
+      if (requested === 'шт.' && !Number.isSafeInteger(quantity))
+        throw new Error('Количество штук должно быть целым');
+      return finish(stock === 'шт.' ? quantity / contents : quantity * contents);
+    }
+  }
   const rules = Array.isArray(item.conversionRules) ? item.conversionRules : [];
   const explicit = rules.find((entry) => canonicalInventoryUnit(entry?.unit) === requested);
   if (explicit) {
@@ -56,7 +75,8 @@ export function stockQuantityForUnit(item: {
       ? NaN : Number(item.packageQuantity);
     const netMass = item.netPackageWeight == null || item.netPackageWeight === ''
       ? NaN : Number(item.netPackageWeight);
-    const capacity = Number.isFinite(specifiedSize) && specifiedSize > 0 ? specifiedSize
+    const capacity = Number.isFinite(specifiedSize) && specifiedSize > 0
+      && !(receipt === 'шт.' && requested === 'шт.' && specifiedSize === 1) ? specifiedSize
       : stock === 'г' && Number.isFinite(netMass) && netMass > 0 ? netMass : null;
     if (capacity === null) throw new Error(
       requested === 'уп.' ? 'Укажите количество внутри упаковки' : 'Сначала укажите содержимое одной штуки',

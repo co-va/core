@@ -174,6 +174,29 @@ try {
     assert.equal(pieceQuote.rows[0].amount,256);
     const pieceCard=(await transactionalService.snapshot(tenantId)).items.find(item=>item.itemId===pieceTube.itemId);
     assert.equal(pieceCard.consumeUnitPrice,16);
+
+    // Exact user-reported card: 1075.25 for one 107g bottle, 20g tare.
+    // Saved legacy conversion or a missing conversion must not set the price of one gram.
+    const realTube=await tx.inventoryItem.create({data:{tenantId,itemId:'reported-liquid-11n',name:'Reported liquid 11N',position:17,unit:'шт.',receiptUnit:'шт.',packageQuantity:1,grossWeight:107,tareWeight:20,nominalQuantity:87,nominalUnit:'г',consumeUnit:'г',referencePrice:1075.25,conversionRules:[{unit:'г',stockPerUnit:1}]}});
+    const reportedQuote=()=>transactionalService.quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:realTube.itemId,quantity:10,unit:'г'}]});
+    for(const conversionRules of [[{unit:'г',stockPerUnit:1}],[]]){
+      await tx.inventoryItem.update({where:{id:realTube.id},data:{conversionRules}});
+      const actual=(await reportedQuote()).rows[0];
+      assert.equal(actual.unitCost,12.3592);
+      assert.equal(actual.amount,123.592);
+      assert.equal((await transactionalService.snapshot(tenantId)).items.find(item=>item.itemId===realTube.itemId).consumeUnitPrice,12.3592);
+    }
+
+    // Owner's exact card: 1075.25 / (107 - 20). Both legacy shapes
+    // must return the same rate and amount without editing the card.
+    const realPiece=await tx.inventoryItem.create({data:{tenantId,itemId:'owner-card-87',name:'87 gram fixture',position:17,unit:'шт.',receiptUnit:'шт.',packageQuantity:1,grossWeight:107,tareWeight:20,nominalQuantity:87,nominalUnit:'г',consumeUnit:'г',referencePrice:1075.25,conversionRules:[{unit:'г',stockPerUnit:1}]}});
+    for(const rules of [[{unit:'г',stockPerUnit:1}],[]]){
+      await tx.inventoryItem.update({where:{id:realPiece.id},data:{conversionRules:rules}});
+      const actual=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:realPiece.itemId,quantity:30,unit:'г'}]});
+      assert.equal(actual.rows[0].unitCost,12.3592);
+      assert.equal(actual.rows[0].amount,370.776);
+      assert.equal((await transactionalService.snapshot(tenantId)).items.find(item=>item.itemId===realPiece.itemId).consumeUnitPrice,12.3592);
+    }
     // Stale movement money is not an alternative price source.
     await tx.inventoryMovementLine.update({where:{id:(await lineFor(importedMovement)).id},data:{unitCost:1360,amount:4080}});
     assert.equal((await transactionalService.recordConsumptionCosts(tenantId,'old-visit')).total,31.7646);

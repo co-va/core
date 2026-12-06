@@ -24,8 +24,8 @@ const stockFactor = (item: Record<string, any>, unit: string): number | null => 
   try {
     const quantity = stockQuantityForUnit({
       ...item,
-      netPackageWeight: gross != null && tare != null && gross >= tare ? gross - tare : null,
-    }, 1, unit);
+      netPackageWeight: gross != null && gross > (tare ?? 0) ? gross - (tare ?? 0) : null,
+    }, 1, unit, false);
     return Number.isFinite(quantity) && quantity > 0 ? quantity : null;
   } catch {
     return null;
