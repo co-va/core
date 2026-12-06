@@ -620,7 +620,7 @@ export class InventoryCounterpartyService {
         await tx.inventoryCounterpartyCatalogItem.createMany({data:additions.slice(i,i+500)});
       list=await tx.inventoryCounterpartyPriceList.update({where:{id:previousReady.id},data:{
         filename:file.originalname.slice(0,250),format:parsed.format,sha256:hash,
-        terms:parsed.terms||'',sourceFile:Uint8Array.from(file.buffer),
+        terms:parsed.terms||'',sourceFile: Uint8Array.from(file.buffer),
       }});
     }else{
       const last=await tx.inventoryCounterpartyPriceList.findFirst({
@@ -630,7 +630,7 @@ export class InventoryCounterpartyService {
       list=await tx.inventoryCounterpartyPriceList.create({data:{
         tenantId,counterpartyId:id,revision:(last?.revision||0)+1,
         filename:file.originalname.slice(0,250),format:parsed.format,sha256:hash,
-        parserStatus:parsed.status,terms:parsed.terms||'',sourceFile:Uint8Array.from(file.buffer),
+        parserStatus:parsed.status,terms:parsed.terms||'',sourceFile: Uint8Array.from(file.buffer),
         effectiveFrom,historicalOnly,
       }});
       for(let i=0;i<parsed.rows.length;i+=500)
