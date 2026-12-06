@@ -12,6 +12,25 @@ const rollback = new Error('rollback smoke fixture');
 try {
   await prisma.$transaction(async tx => {
     await tx.tenant.create({data:{id:tenantId,name:'Isolated unit cost smoke'}});
+    // Regression: a receipt of one physical tube must not be interpreted
+    // as one gram of usable contents. The persisted/API rate is 16.35 ₽/g.
+    const tube = await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-piece-tube',name:'Receipt piece tube',position:10,unit:'г',receiptUnit:'шт.',packageQuantity:1,grossWeight:100,tareWeight:15,nominalQuantity:85,nominalUnit:'г',referencePrice:1389.75}});
+    assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),16.35);
+    const tubeOffer=await tx.inventorySupplierOffer.create({data:{tenantId,inventoryItemId:tube.id,offerId:'receipt-piece-primary',supplier:'Supplier',listPrice:1635,discountPercent:15,agreementPriced:true}});
+    await tx.inventoryItem.update({where:{id:tube.id},data:{primaryOfferId:tubeOffer.offerId}});
+    assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),16.35);
+    const tubeQuote=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
+    assert.equal(tubeQuote.rows[0].unitCost,16.35);
+    assert.equal(tubeQuote.rows[0].amount,523.2);
+    const bottle=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-piece-bottle',name:'Bottle',position:11,unit:'мл',receiptUnit:'шт.',packageQuantity:1,nominalQuantity:250,nominalUnit:'мл',referencePrice:1000}});
+    assert.equal(Number(bottle.baseUnitPrice),4);
+    const pieces=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-pack-pieces',name:'Pack',position:12,unit:'шт.',receiptUnit:'уп.',packageQuantity:12,referencePrice:1200}});
+    assert.equal(Number(pieces.baseUnitPrice),100);
+    const unknownPiece=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-unknown-content',name:'Unknown contents',position:13,unit:'г',receiptUnit:'шт.',packageQuantity:1,referencePrice:1389.75}});
+    assert.equal(unknownPiece.baseUnitPrice,null);
+    // Explicit, documented supplier quantity still takes precedence.
+    await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:170}});
+    assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),8.175);
     const card = await tx.inventoryItem.create({data:{tenantId,itemId:'tube',name:'Tube',position:1,unit:'г',receiptUnit:'шт.',grossWeight:100,tareWeight:15}});
     const load = () => tx.inventoryItem.findUnique({where:{id:card.id}});
     assert.equal((await load()).baseUnitPrice,null);
