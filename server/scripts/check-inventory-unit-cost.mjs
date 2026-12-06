@@ -27,6 +27,16 @@ try {
     assert.ok(displayedTube);
     assert.equal(displayedTube.consumeUnitPrice, tubeQuote.rows[0].unitCost, 'Card and current expenses use the same rate');
     assert.equal(displayedTube.consumeUnitPrice, 16.35, 'One tube is not one gram');
+    const tubeHistory=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).itemCostHistory(tenantId,'receipt-piece-tube');
+    assert.equal(tubeHistory.unitCost,displayedTube.consumeUnitPrice);
+    assert.equal(tubeHistory.purchasePrice,1389.75);
+    assert.equal(tubeHistory.contents,85);
+    assert.equal(tubeHistory.net,85);
+    assert.equal(tubeHistory.status,'known');
+    assert.equal(tubeHistory.periods[0].unitCost,16.35);
+    assert.equal(tubeHistory.periods[0].receiptEquivalent,1389.75);
+    await assert.rejects(()=>new InventoryService(tx,null,new InventoryCriteriaService(tx)).itemCostHistory('other-tenant','receipt-piece-tube'),/Складская позиция не найдена/);
+
     await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:1}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),16.35,'Legacy one piece is not one gram');
     const onePrice=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
@@ -37,6 +47,12 @@ try {
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:pieces.id}})).baseUnitPrice),100);
     const unknownPiece=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-unknown-content',name:'Unknown contents',position:13,unit:'г',receiptUnit:'шт.',packageQuantity:1,referencePrice:1389.75}});
     assert.equal((await tx.inventoryItem.findUnique({where:{id:unknownPiece.id}})).baseUnitPrice,null);
+    const unknownHistory=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).itemCostHistory(tenantId,'receipt-unknown-content');
+    assert.equal(unknownHistory.purchasePrice,1389.75);
+    assert.equal(unknownHistory.unitCost,null);
+    assert.equal(unknownHistory.status,'missing-period');
+    assert.deepEqual(unknownHistory.periods,[]);
+
     // Explicit stock quantity on older cards is also known content, not a tube count.
     const packaged=await tx.inventoryItem.create({data:{tenantId,itemId:'documented-pack',name:'Documented pack',position:15,unit:'г',receiptUnit:'шт.',packageQuantity:85,referencePrice:1360}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:packaged.id}})).baseUnitPrice),16);
@@ -93,6 +109,12 @@ try {
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-06-30')),8.7059);
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-07-01')),9.4118);
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2011-12-31')),8.7059);
+    const timelineHistory=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).itemCostHistory(tenantId,'tube');
+    assert.deepEqual(timelineHistory.periods.slice(0,2).map(p=>[p.effectiveFrom,p.effectiveTo,p.unitCost]),[
+      ['2012-01-01','2012-07-01',8.7059],['2012-07-01',timelineHistory.periods[2].effectiveFrom,9.4118]]);
+    assert.equal(timelineHistory.periods[0].counterpartyName,'Catalog supplier');
+    assert.equal(timelineHistory.unitCost,16);
+
     const now = new Date();
     await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',occurredAt:old.toISOString(),lines:[{itemId:'tube',quantity:85,unitCost:10}]});
     const expense = (quantity, date) => service.createMovementInTx(tx,tenantId,{
