@@ -449,6 +449,57 @@ export class InventoryService {
     return {itemId,unit,quantity,stockQuantity,unitCost,amount,pricePeriod:period||null};
   }
 
+  // Read only: expose the exact existing rate timeline, not a second price engine.
+  async itemCostHistory(tenantId: string, itemId: string) {
+    const raw = await this.prisma.inventoryItem.findUnique({
+      where: { tenantId_itemId: { tenantId, itemId } },
+      include: { supplierOffers: { where: { isActive: true } } },
+    });
+    if (!raw || raw.archivedAt) throw new NotFoundException('Складская позиция не найдена.');
+    const item: AnyRecord = raw;
+    const today = new Date().toISOString().slice(0,10);
+    const unit = item.consumeUnit || canonicalInventoryUnit(item.unit) || item.unit;
+    const receiptUnit = item.receiptUnit || (canonicalInventoryUnit(item.unit) === 'уп.' ? 'уп.' : 'шт.');
+    const gross = item.grossWeight == null ? null : decimalNumber(item.grossWeight);
+    const tare = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
+    const net = gross == null ? null : Math.max(0, gross - (tare ?? 0));
+    const facts = { ...item, netPackageWeight: net };
+    let contents: number | null = null;
+    try {
+      const receiptFactor = stockQuantityForUnit(facts, 1, receiptUnit, false);
+      const expenseFactor = stockQuantityForUnit(facts, 1, unit, false);
+      if (receiptFactor > 0 && expenseFactor > 0) contents = receiptFactor / expenseFactor;
+    } catch { /* Missing conversion is shown, never invented. */ }
+    const pricing = resolveInventoryBasePricing(item, item.supplierOffers);
+    const stored = await this.prisma.inventoryUnitCostPeriod.findMany({
+      where: { tenantId, inventoryItemId: item.id, unitCost: { not: null } },
+      orderBy: { effectiveFrom: 'asc' },
+    });
+    const dates = stored.map(row => row.effectiveFrom.toISOString().slice(0,10));
+    const catalogIds = [...new Set(stored.map(row => row.catalogId).filter((id): id is string => !!id))];
+    const catalogs = await this.prisma.inventoryCounterpartyPriceList.findMany({
+      where: { tenantId, id: { in: catalogIds } },
+      select: { id: true, filename: true, counterparty: { select: { name: true } } },
+    });
+    const sources = new Map(catalogs.map(row => [row.id, row]));
+    const periods = stored.map((row, i) => {
+      const period = { unitCost: Number(row.unitCost) };
+      const quote = this.expenseCost(item, { itemId, unit, quantity: 1 }, period);
+      const receipt = this.expenseCost(item, { itemId, unit: receiptUnit, quantity: 1 }, period);
+      const source = row.catalogId ? sources.get(row.catalogId) : undefined;
+      return { effectiveFrom: dates[i], effectiveTo: dates[i+1] ?? null,
+        unitCost: quote.unitCost, receiptEquivalent: receipt.amount,
+        counterpartyName: source?.counterparty.name ?? null, catalogFilename: source?.filename ?? null,
+        catalogId: row.catalogId };
+    });
+    const currentPeriod = (await this.pricePeriods(this.prisma, tenantId, [itemId], today)).get(itemId);
+    const current = this.expenseCost(item, { itemId, unit, quantity: 1 }, currentPeriod);
+    return { itemId, today, unit, receiptUnit, gross, tare, net, contents,
+      purchasePrice: pricing.basePrice, purchaseSource: pricing.primarySupplier || null,
+      unitCost: current.unitCost, periods,
+      status: !currentPeriod ? 'missing-period' : current.unitCost == null ? 'missing-conversion' : 'known' };
+  }
+
   // A posted record's actual recipe is the quantity source for money.
   // The physical ledger is still authoritative for stock and verifies that
   // the saved recipe was posted. No saved money from an obsolete rate is used.
