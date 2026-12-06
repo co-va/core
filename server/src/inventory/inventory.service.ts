@@ -408,72 +408,76 @@ export class InventoryService {
     return this.listClassificationGroups(tenantId);
   }
 
-  // A record's saved costs are independent of the bounded stock movement list.
-  // Read only that record's saved facts, including historical imported consumption.
+  // Record quantities are physical facts. Expense valuation is a separate
+  // read of the same price timeline used for draft quotes and posting.
   async recordConsumptionCosts(tenantId: string, recordId: string) {
-    const lines = await this.prisma.inventoryMovementLine.findMany({
-      where: { tenantId, movement: { tenantId, recordId, status: 'completed',
-        OR: [{ kind: 'CONSUMPTION' }, { kind: 'CORRECTION', sourceType: 'record-consumption' }] } },
-      include: { movement: { select: { procedureKey: true } },
-        item: { select: { itemId: true, name: true, unit: true } } },
-      orderBy: { createdAt: 'asc' },
-    });
-    const grouped = new Map<string, { procedureId: string; itemId: string; name: string; unit: string;
-      quantity: number; amount: number; known: boolean; rate: number | null; mixed: boolean }>();
-    for (const line of lines) {
-      const procedureId = line.movement.procedureKey, itemId = line.item.itemId;
-      const key = JSON.stringify([procedureId, itemId]);
-      const known = line.costKnown !== false;
-      const rate = known ? decimalNumber(line.unitCost) : null;
-      const row = grouped.get(key) || { procedureId, itemId, name: line.item.name, unit: line.item.unit,
-        quantity: 0, amount: 0, known: true, rate, mixed: false };
-      const sign = line.direction === 'OUT' ? 1 : -1;
-      row.quantity += sign * decimalNumber(line.quantity);
-      row.amount += sign * decimalNumber(line.amount);
-      row.known = row.known && known;
-      row.mixed = row.mixed || row.rate !== rate;
-      grouped.set(key, row);
+    const [record, lines] = await Promise.all([
+      this.prisma.record.findUnique({where:{tenantId_recordId:{tenantId,recordId}},select:{data:true}}),
+      this.prisma.inventoryMovementLine.findMany({
+        where:{tenantId,movement:{tenantId,recordId,status:'completed',
+          OR:[{kind:'CONSUMPTION'},{kind:'CORRECTION',sourceType:'record-consumption'}]}},
+        include:{movement:{select:{procedureKey:true,occurredAt:true}},item:true},
+        orderBy:{createdAt:'asc'},
+      }),
+    ]);
+    const day = text(objectValue(record?.data).date).slice(0,10);
+    const grouped = new Map<string, AnyRecord>();
+    for(const line of lines){
+      const procedureId=line.movement.procedureKey,itemId=line.item.itemId;
+      const key=JSON.stringify([procedureId,itemId]);
+      const row=grouped.get(key)||{procedureId,itemId,name:line.item.name,unit:line.item.unit,quantity:0,item:line.item,
+        occurredAt:line.movement.occurredAt};
+      row.quantity+=(line.direction==='OUT'?1:-1)*decimalNumber(line.quantity);
+      grouped.set(key,row);
     }
-    const rows = [...grouped.values()].filter(row => Math.abs(row.quantity) > EPSILON || Math.abs(row.amount) > EPSILON).map(row => ({
-      procedureId: row.procedureId, itemId: row.itemId, name: row.name, unit: row.unit,
-      quantity: Math.round(row.quantity * 1000) / 1000,
-      unitCost: row.known && !row.mixed ? row.rate : null,
-      amount: row.known ? Math.round(row.amount * 10000) / 10000 : null,
+    const rows=await Promise.all([...grouped.values()].filter(row=>Math.abs(row.quantity)>EPSILON).map(async row=>{
+      const quantity=Math.round(row.quantity*1000)/1000;
+      const date=day?new Date(day+'T00:00:00Z'):row.occurredAt;
+      const unitCost=await this.consumptionUnitCostInTx(this.prisma,tenantId,row.item,date,true);
+      return {procedureId:row.procedureId,itemId:row.itemId,name:row.name,unit:row.unit,quantity,unitCost,
+        amount:unitCost==null?null:Math.round(quantity*unitCost*10000)/10000};
     }));
-    return { recordId, rows, complete: rows.every(row => row.amount != null),
-      total: rows.some(row => row.amount != null) ? Math.round(rows.reduce((sum,row) => sum + (row.amount ?? 0), 0) * 10000) / 10000 : null };
+    return {recordId,rows,complete:rows.every(row=>row.amount!=null),
+      total:rows.some(row=>row.amount!=null)?Math.round(rows.reduce((sum,row)=>sum+(row.amount??0),0)*10000)/10000:null};
   }
 
-  // Norms and unsaved quantities use only the already persisted current rate.
-  // Missing quantity or price never blocks selecting a stock item.
+  // All quotes use the same timeline; recordId resolves the authoritative
+  // visit date. Without a record, use an explicit date or today's date.
   async quoteConsumptionCosts(tenantId: string, body: unknown) {
-    const input = objectValue(body).rows;
-    if (!Array.isArray(input) || input.length > 2000) throw new BadRequestException('Некорректный список расходников.');
-    const requested = input.map(objectValue);
-    const ids = [...new Set(requested.map(row => text(row.itemId)))].filter(Boolean);
-    const items = await this.prisma.inventoryItem.findMany({ where: { tenantId, itemId: { in: ids } } });
-    const byId = new Map(items.map(item => [item.itemId, item]));
-    const rows = requested.map(row => {
-      const itemId = text(row.itemId), item = byId.get(itemId);
-      const unit = text(row.unit) || item?.unit || '';
-      const quantity = nullableNonNegative(row.quantity);
-      let stockQuantity: number | null = null;
-      let unitCost: number | null = null;
-      if (item && quantity != null && quantity > 0) {
-        try {
-          const line = normalizedMovementLines('CONSUMPTION', [{ itemId, quantity, quantityUnit: unit }]);
-          applyMovementQuantityUnits(line, [item]);
-          stockQuantity = line[0]?.quantity ?? null;
-          if (stockQuantity != null && item.baseUnitPrice != null)
-            unitCost = Math.round(decimalNumber(item.baseUnitPrice) * stockQuantity / quantity * 10000) / 10000;
-        } catch { /* An incomplete quantity/conversion is not a storage validation error. */ }
+    const request=objectValue(body),input=request.rows;
+    if(!Array.isArray(input)||input.length>2000)throw new BadRequestException('Некорректный список расходников.');
+    const recordId=text(request.recordId);
+    const record=recordId?await this.prisma.record.findUnique({where:{tenantId_recordId:{tenantId,recordId}},select:{data:true}}):null;
+    const day=text(objectValue(record?.data).date||request.date).slice(0,10);
+    const date=day?new Date(day+'T00:00:00Z'):new Date();
+    if(!Number.isFinite(date.getTime())||(day&&date.toISOString().slice(0,10)!==day))
+      throw new BadRequestException('Некорректная дата расхода.');
+    const requested=input.map(objectValue);
+    const ids=[...new Set(requested.map(row=>text(row.itemId)))].filter(Boolean);
+    const items=await this.prisma.inventoryItem.findMany({where:{tenantId,itemId:{in:ids}}});
+    const rates=new Map(await Promise.all(items.map(async item=>[item.itemId,
+      await this.consumptionUnitCostInTx(this.prisma,tenantId,item,date,true)] as const)));
+    const byId=new Map(items.map(item=>[item.itemId,item]));
+    const rows=requested.map(row=>{
+      const itemId=text(row.itemId),item=byId.get(itemId),unit=text(row.unit)||item?.unit||'';
+      const quantity=nullableNonNegative(row.quantity);
+      let stockQuantity:number|null=null,unitCost:number|null=null,amount:number|null=null;
+      if(item&&quantity!=null&&quantity>0){
+        try{
+          const lines=normalizedMovementLines('CONSUMPTION',[{itemId,quantity,quantityUnit:unit}]);
+          applyMovementQuantityUnits(lines,[item]);
+          stockQuantity=lines[0]?.quantity??null;
+          const rate=rates.get(itemId);
+          if(stockQuantity!=null&&rate!=null){
+            amount=Math.round(stockQuantity*rate*10000)/10000;
+            unitCost=Math.round(rate*stockQuantity/quantity*10000)/10000;
+          }
+        }catch{/* Unknown conversion must not prevent selecting a stock item. */}
       }
-      return { itemId, unit, quantity, stockQuantity, unitCost,
-        amount: stockQuantity != null && item?.baseUnitPrice != null
-          ? Math.round(stockQuantity * decimalNumber(item.baseUnitPrice) * 10000) / 10000 : null };
+      return {itemId,unit,quantity,stockQuantity,unitCost,amount};
     });
-    return { rows, complete: rows.every(row => row.amount != null),
-      total: rows.some(row => row.amount != null) ? Math.round(rows.reduce((sum,row) => sum + (row.amount ?? 0), 0) * 10000) / 10000 : null };
+    return {rows,complete:rows.every(row=>row.amount!=null),
+      total:rows.some(row=>row.amount!=null)?Math.round(rows.reduce((sum,row)=>sum+(row.amount??0),0)*10000)/10000:null};
   }
 
   async snapshot(tenantId: string) {
@@ -2292,7 +2296,7 @@ export class InventoryService {
       const item = byId.get(row.itemId)!;
       if (delta > 0 && (item.archivedAt || item.canConsume === false)) throw new BadRequestException('Товар недоступен для расхода: ' + item.name);
       const group = changes.get(row.procedureId) || { adds: [], returns: [], occurredAt: dates.get(row.procedureId) || date };
-      if (delta > 0) group.adds.push({ itemId: row.itemId, quantity: delta, unitCost: old?.unitCost ?? null });
+      if (delta > 0) group.adds.push({ itemId: row.itemId, quantity: delta });
       else group.returns.push({ itemId: row.itemId, quantity: -delta, direction: 'IN', unitCost: old?.unitCost ?? null });
       changes.set(row.procedureId, group);
     }
@@ -2933,18 +2937,19 @@ export class InventoryService {
 
   // Current expense reads the card. Historical expense reads one saved
   // period (start inclusive, next start exclusive). Neither computes pack prices.
-  private async consumptionUnitCostInTx(tx: Tx, tenantId: string, item: AnyRecord, occurredAt: Date, historical: boolean) {
-    if (historical) {
-      const day = new Date(occurredAt.toISOString().slice(0,10) + 'T00:00:00.000Z');
-      const period = await tx.inventoryUnitCostPeriod.findFirst({
-        where: { tenantId, inventoryItemId: item.id, effectiveFrom: { lte: day } },
-        orderBy: { effectiveFrom: 'desc' },
-        select: { unitCost: true },
-      });
-      if (period?.unitCost != null) return Number(period.unitCost);
-    }
-    const rate = item.baseUnitPrice == null ? null : Number(item.baseUnitPrice);
-    return rate != null && Number.isFinite(rate) && rate >= 0 ? rate : null;
+  private async consumptionUnitCostInTx(tx: Tx, tenantId: string, item: AnyRecord, occurredAt: Date, _historical: boolean) {
+    const day=new Date(occurredAt.toISOString().slice(0,10)+'T00:00:00.000Z');
+    const known={tenantId,inventoryItemId:item.id,unitCost:{not:null}};
+    const period=await tx.inventoryUnitCostPeriod.findFirst({
+      where:{...known,effectiveFrom:{lte:day}},orderBy:{effectiveFrom:'desc'},select:{unitCost:true},
+    })||await tx.inventoryUnitCostPeriod.findFirst({
+      where:known,orderBy:{effectiveFrom:'asc'},select:{unitCost:true},
+    });
+    // The earliest known price extends backwards. A missing later quote
+    // does not erase the preceding known rate. No purchase/pack calculation here.
+    const value=period?.unitCost??item.baseUnitPrice;
+    const rate=value==null?null:Number(value);
+    return rate!=null&&Number.isFinite(rate)&&rate>=0?rate:null;
   }
 
   // Allocate physical lots only. The expense's money has already been
