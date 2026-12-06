@@ -482,7 +482,6 @@ export class InventoryService {
     const [items, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements] = await Promise.all([
       this.prisma.inventoryItem.findMany({
         where: { tenantId, archivedAt: null },
-        include:{unitCostPeriods:{where:{unitCost:{not:null}},orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true}}},
         orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }, { name: 'asc' }],
       }),
       this.prisma.inventoryLot.findMany({
@@ -704,8 +703,6 @@ export class InventoryService {
       }
       return values;
     };
-    const currentRates=new Map(await Promise.all((orderedItems as AnyRecord[]).map(async item=>[item.id,
-      await this.consumptionUnitCostInTx(this.prisma,tenantId,{...item,unitCostPeriods:item.unitCostPeriods??[]},new Date(),false)] as const)));
     return {
       classificationGroups: (classificationGroups as AnyRecord[]).map(row => ({
         groupId: row.groupId, parentGroupId: row.parentGroupId,
@@ -715,7 +712,7 @@ export class InventoryService {
         const grossWeight = item.grossWeight == null ? null : decimalNumber(item.grossWeight);
         const tareWeight = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
         const itemOffers = offersByItem.get(item.id) || [];
-        const basePricing = resolveInventoryBasePricing({...item,baseUnitPrice:currentRates.get(item.id)??null}, itemOffers);
+        const basePricing = resolveInventoryBasePricing(item, itemOffers);
         const expenseUnit=item.consumeUnit||canonicalInventoryUnit(item.unit);
         let consumeUnitPrice:number|null=null;
         if(basePricing.baseUnitPrice!=null&&expenseUnit){
