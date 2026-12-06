@@ -82,8 +82,8 @@ const linkMethod = service.slice(service.indexOf('  async link(tenantId: string'
   .replace(/:\s*Record<string, unknown>|\?:\s*number|\?:\s*string|:\s*(string|unknown|any)\b/g,'')
   .replaceAll('const result=[]','const result=[]');
 let offerSequence = 0;
-const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers','assertStockBarcodeAvailable','stockIdentifierPairs',
-  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers,identity.assertStockBarcodeAvailable,identity.stockIdentifierPairs);
+const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers','assertStockBarcodeAvailable','stockIdentifierPairs','catalogDateOrder',
+  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers,identity.assertStockBarcodeAvailable,identity.stockIdentifierPairs,[{effectiveFrom:'desc'},{revision:'desc'}]);
 const linkOwner = new LinkOwner();
 linkOwner.latestCatalogInTx=async()=>({id:'list'});
 linkOwner.requireAccess = async () => {};
