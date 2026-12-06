@@ -555,7 +555,7 @@ export class InventoryCounterpartyService {
           const {offer,row}=matches[0];
           await tx.inventorySupplierOffer.update({
             where:{id:offer.id},data:{
-              catalogItemId:row.id,supplierSku:row.supplierSku,listPrice:row.listPrice,actualPrice:row.actualPrice,
+              catalogItemId:row.id,supplierSku:row.supplierSku,listPrice:row.listPrice,
               ...(offer.agreementPriced ? {discountPercent:this.appliedDiscount(row,company.discountPercent)} : {}),
             },
           });
