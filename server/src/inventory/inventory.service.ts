@@ -407,38 +407,98 @@ export class InventoryService {
     return this.listClassificationGroups(tenantId);
   }
 
-  // Fast read of materialized consumption amounts. Price-period changes
-  // update affected lines at write time; reads never consult the timeline.
-  async recordConsumptionCosts(tenantId: string, recordId: string) {
-    const lines=await this.prisma.inventoryMovementLine.findMany({
-      where:{tenantId,movement:{tenantId,recordId,status:'completed',
-        OR:[{kind:'CONSUMPTION'},{kind:'CORRECTION',sourceType:'record-consumption'}]}},
-      include:{movement:{select:{procedureKey:true}},item:{select:{itemId:true,name:true,unit:true}}},
-      orderBy:{createdAt:'asc'},
-    });
-    const grouped=new Map<string,AnyRecord>();
-    for(const line of lines){
-      const procedureId=line.movement.procedureKey,itemId=line.item.itemId;
-      const key=JSON.stringify([procedureId,itemId]),known=line.costKnown!==false;
-      const rate=known?decimalNumber(line.unitCost):null;
-      const row=grouped.get(key)||{procedureId,itemId,name:line.item.name,unit:line.item.unit,quantity:0,amount:0,known:true,rate,mixed:false};
-      const sign=line.direction==='OUT'?1:-1;
-      row.quantity+=sign*decimalNumber(line.quantity);
-      row.amount+=sign*decimalNumber(line.amount);
-      row.known=row.known&&known;row.mixed=row.mixed||row.rate!==rate;
-      grouped.set(key,row);
+  // Both inventory cards and record expenses read the same normalized
+  // dated source. A batch lookup avoids one query per row or per product.
+  private async pricePeriods(tx: Tx, tenantId: string, ids: string[], day: string) {
+    if (!ids.length) return new Map<string, AnyRecord>();
+    const rows = await tx.$queryRaw`
+      SELECT card."itemId", period."unitCost",period."catalogId",
+        period."effectiveFrom"::text AS "effectiveFrom",period."effectiveTo"::text AS "effectiveTo"
+      FROM "InventoryItem" card
+      CROSS JOIN LATERAL inventory_cost_period_at(card."tenantId",card."id",${day}::date) period
+      WHERE card."tenantId"=${tenantId} AND card."itemId"=ANY(${ids}::text[])`;
+    return new Map<string, AnyRecord>(rows.map((row: AnyRecord) => [
+      row.itemId, { unitCost: Number(row.unitCost), catalogId: row.catalogId,
+        effectiveFrom: row.effectiveFrom, effectiveTo: row.effectiveTo },
+    ]));
+  }
+
+  private expenseCost(item: AnyRecord | undefined, row: AnyRecord, period: AnyRecord | undefined) {
+    const itemId=text(row.itemId),unit=text(row.unit)||item?.unit||'';
+    const quantity=nullableNonNegative(row.quantity);
+    let stockQuantity:number|null=null,unitCost:number|null=null,amount:number|null=null;
+    if(item&&quantity!=null&&quantity>0){
+      try{
+        const netPackageWeight=item.grossWeight!=null
+          ? decimalNumber(item.grossWeight)-decimalNumber(item.tareWeight) : null;
+        const stockItem={...item,netPackageWeight};
+        stockQuantity=stockQuantityForUnit(stockItem,quantity,unit);
+        const exactFactor=stockQuantityForUnit(stockItem,1,unit,false);
+        if(period){
+          unitCost=Math.round(period.unitCost*exactFactor*10000)/10000;
+          amount=Math.round(quantity*unitCost*10000)/10000;
+        }
+      }catch{/* Unknown conversion must not prevent selecting a stock item. */}
     }
-    const rows=[...grouped.values()].filter(row=>Math.abs(row.quantity)>EPSILON).map(row=>({
-      procedureId:row.procedureId,itemId:row.itemId,name:row.name,unit:row.unit,
-      quantity:Math.round(row.quantity*1000)/1000,unitCost:row.known&&!row.mixed?row.rate:null,
-      amount:row.known?Math.round(row.amount*10000)/10000:null,
-    }));
+    return {itemId,unit,quantity,stockQuantity,unitCost,amount,pricePeriod:period||null};
+  }
+
+  // A posted record's actual recipe is the quantity source for money.
+  // The physical ledger is still authoritative for stock and verifies that
+  // the saved recipe was posted. No saved money from an obsolete rate is used.
+  async recordConsumptionCosts(tenantId: string, recordId: string) {
+    const [record,lines]=await Promise.all([
+      this.prisma.record.findUnique({where:{tenantId_recordId:{tenantId,recordId}},select:{data:true}}),
+      this.prisma.inventoryMovementLine.findMany({
+        where:{tenantId,movement:{tenantId,status:'completed',
+          AND:[{OR:[{recordId},{sourceType:'record-consumption',sourceId:recordId}]},
+            {OR:[{kind:'CONSUMPTION'},{kind:'CORRECTION',sourceType:'record-consumption'}]}]}},
+        include:{movement:{select:{procedureKey:true,occurredAt:true}},item:true},
+        orderBy:{createdAt:'asc'},
+      }),
+    ]);
+    const data=objectValue(record?.data),date=text(data.date).slice(0,10)
+      || lines[0]?.movement.occurredAt.toISOString().slice(0,10) || new Date().toISOString().slice(0,10);
+    const byId=new Map<string,AnyRecord>(lines.map(line=>[line.item.itemId,line.item]));
+    const periods=await this.pricePeriods(this.prisma,tenantId,[...byId.keys()],date);
+    const grouped=new Map<string,AnyRecord>();
+    const keyOf=(procedureId:string,itemId:string)=>JSON.stringify([procedureId,itemId]);
+    for(const line of lines){
+      const procedureId=line.movement.procedureKey,itemId=line.item.itemId,key=keyOf(procedureId,itemId);
+      const entry=grouped.get(key)||{procedureId,itemId,name:line.item.name,unit:line.item.unit,quantity:0};
+      entry.quantity+=(line.direction==='OUT'?1:-1)*decimalNumber(line.quantity);
+      grouped.set(key,entry);
+    }
+    const recipes=new Map<string,AnyRecord[]>();
+    for(const template of Array.isArray(data.consumableTemplates)?data.consumableTemplates:[]){
+      for(const group of Array.isArray(template.groups)?template.groups:[]){
+        for(const row of Array.isArray(group.items)?group.items:[]){
+          const key=keyOf(text(template.procedureId),text(row.itemId));
+          const entries=recipes.get(key)||[];entries.push(row);recipes.set(key,entries);
+        }
+      }
+    }
+    const rows=[...grouped.values()].filter(row=>Math.abs(row.quantity)>EPSILON).map(row=>{
+      const period=periods.get(row.itemId),quantity=Math.round(row.quantity*1000)/1000;
+      const actual=recipes.get(keyOf(row.procedureId,row.itemId));
+      let amount:number|null=null;
+      if(actual?.length){
+        const costs=actual.map(entry=>this.expenseCost(byId.get(row.itemId),entry,period));
+        const matched=costs.every(entry=>entry.stockQuantity!=null)
+          && Math.abs(costs.reduce((sum,entry)=>sum+(entry.stockQuantity??0),0)-quantity)<=0.001;
+        if(matched&&costs.every(entry=>entry.amount!=null))
+          amount=Math.round(costs.reduce((sum,entry)=>sum+(entry.amount??0),0)*10000)/10000;
+      }else if(period){
+        // Old imported visits may have only the posted accounting quantity.
+        amount=Math.round(quantity*period.unitCost*10000)/10000;
+      }
+      return {procedureId:row.procedureId,itemId:row.itemId,name:row.name,unit:row.unit,
+        quantity,unitCost:period?.unitCost??null,amount,pricePeriod:period||null};
+    });
     return {recordId,rows,complete:rows.every(row=>row.amount!=null),
       total:rows.some(row=>row.amount!=null)?Math.round(rows.reduce((sum,row)=>sum+(row.amount??0),0)*10000)/10000:null};
   }
 
-  // All quotes use the same timeline; recordId resolves the authoritative
-  // visit date. Without a record, use an explicit date or today's date.
   async quoteConsumptionCosts(tenantId: string, body: unknown) {
     const request=objectValue(body),input=request.rows;
     if(!Array.isArray(input)||input.length>2000)throw new BadRequestException('Некорректный список расходников.');
@@ -450,30 +510,12 @@ export class InventoryService {
       throw new BadRequestException('Некорректная дата расхода.');
     const requested=input.map(objectValue);
     const ids=[...new Set(requested.map(row=>text(row.itemId)))].filter(Boolean);
-    const items=await this.prisma.inventoryItem.findMany({where:{tenantId,itemId:{in:ids}}});
-    const rateRows=await this.prisma.$queryRaw<{itemId:string;rate:Prisma.Decimal|null}[]>`
-      SELECT card."itemId",inventory_cost_rate_at(card."tenantId",card."id",${date.toISOString().slice(0,10)}::date) AS rate
-      FROM "InventoryItem" card WHERE card."tenantId"=${tenantId} AND card."itemId"=ANY(${ids}::text[])`;
-    const rates=new Map(rateRows.map(row=>[row.itemId,row.rate==null?null:Number(row.rate)]));
+    const [items,periods]=await Promise.all([
+      this.prisma.inventoryItem.findMany({where:{tenantId,itemId:{in:ids}}}),
+      this.pricePeriods(this.prisma,tenantId,ids,date.toISOString().slice(0,10)),
+    ]);
     const byId=new Map(items.map(item=>[item.itemId,item]));
-    const rows=requested.map(row=>{
-      const itemId=text(row.itemId),item=byId.get(itemId),unit=text(row.unit)||item?.unit||'';
-      const quantity=nullableNonNegative(row.quantity);
-      let stockQuantity:number|null=null,unitCost:number|null=null,amount:number|null=null;
-      if(item&&quantity!=null&&quantity>0){
-        try{
-          const lines=normalizedMovementLines('CONSUMPTION',[{itemId,quantity,quantityUnit:unit}]);
-          applyMovementQuantityUnits(lines,[item]);
-          stockQuantity=lines[0]?.quantity??null;
-          const rate=rates.get(itemId);
-          if(stockQuantity!=null&&rate!=null){
-            amount=Math.round(stockQuantity*rate*10000)/10000;
-            unitCost=Math.round(rate*stockQuantity/quantity*10000)/10000;
-          }
-        }catch{/* Unknown conversion must not prevent selecting a stock item. */}
-      }
-      return {itemId,unit,quantity,stockQuantity,unitCost,amount};
-    });
+    const rows=requested.map(row=>this.expenseCost(byId.get(text(row.itemId)),row,periods.get(text(row.itemId))));
     return {rows,complete:rows.every(row=>row.amount!=null),
       total:rows.some(row=>row.amount!=null)?Math.round(rows.reduce((sum,row)=>sum+(row.amount??0),0)*10000)/10000:null};
   }
@@ -519,6 +561,8 @@ export class InventoryService {
       this.prisma.inventorySupplierClaim.findMany({ where: { tenantId }, orderBy: { createdAt: 'desc' } }),
       this.prisma.inventorySupplierClaimSettlement.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' } }),
     ]);
+
+    const currentPeriods=await this.pricePeriods(this.prisma,tenantId,items.map(item=>item.itemId),new Date().toISOString().slice(0,10));
 
     // The UI requests only the latest 600 movements. Fetch line details
     // for those movements alone; old lines were already counted above.
@@ -712,15 +756,10 @@ export class InventoryService {
         const grossWeight = item.grossWeight == null ? null : decimalNumber(item.grossWeight);
         const tareWeight = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
         const itemOffers = offersByItem.get(item.id) || [];
-        const basePricing = resolveInventoryBasePricing(item, itemOffers);
+        const pricePeriod=currentPeriods.get(item.itemId);
+        const basePricing = resolveInventoryBasePricing({...item,baseUnitPrice:pricePeriod?.unitCost??null}, itemOffers);
         const expenseUnit=item.consumeUnit||canonicalInventoryUnit(item.unit);
-        let consumeUnitPrice:number|null=null;
-        if(basePricing.baseUnitPrice!=null&&expenseUnit){
-          try{
-            const factor=stockQuantityForUnit({...item,netPackageWeight:grossWeight!=null&&tareWeight!=null?Math.max(0,grossWeight-tareWeight):null},1,expenseUnit);
-            consumeUnitPrice=Math.round(basePricing.baseUnitPrice*factor*10000)/10000;
-          }catch{/* Unknown conversion has no consumption-unit price. */}
-        }
+        const consumeUnitPrice=this.expenseCost(item,{itemId:item.itemId,unit:expenseUnit,quantity:1},pricePeriod).unitCost;
         return {
           itemId: item.itemId,
           code: item.code,
@@ -772,6 +811,7 @@ export class InventoryService {
           primaryOfferId: item.primaryOfferId || null,
           ...basePricing,
           consumeUnitPrice,
+          pricePeriod:pricePeriod||null,
           lastPurchasePrice: item.lastPurchasePrice == null ? null : decimalNumber(item.lastPurchasePrice),
           supplierOffers: itemOffers,
           trackLots: item.trackLots,
