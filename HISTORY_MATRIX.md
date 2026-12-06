@@ -1,5 +1,8 @@
 # History #844 — source / owner / action / actor matrix
 
+> **07.12.2026 — обязательное решение владельца для каждого нового чата:** [BUSINESS_ARCHITECTURE.md — актуальная граница Core/Professional и порядок продолжения](https://github.com/co-va/core/blob/staging/BUSINESS_ARCHITECTURE.md). Прикладная бизнес-логика Professional, в том числе склад и себестоимость, переносится в Professional; Core — общая платформа и хранение фактов. Старые указания об обратном исторические. Не выпускать в main до отдельного решения владельца. Не начинать заново.
+
+
 Canonical contract: `scope/owner → entityType → entityId → action → actor → occurredAt → recordedAt → before/after → reason (when known) → source → result → correlationId`.
 
 ## Tenant — one BusinessHistoryEvent source, not copied to other domains
