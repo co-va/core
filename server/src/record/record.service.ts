@@ -643,10 +643,18 @@ export class RecordService {
       const payment = await this.finance.recordSettlementPaymentState(tenantId, recordId, settlement ? objectValue(settlement.data) : null, tx);
       const post = record.consumablesPosted === true || (payment.state === 'paid' &&
         (payment.paid > 0 || events.some(event => text(objectValue(event.data).type) === 'completed')));
+      // One optional note belongs to the actual expense of this visit,
+      // not the person, the procedure definition or the general record note.
+      // An older client which omits it must not erase a saved note.
+      const note = Object.prototype.hasOwnProperty.call(input, 'note')
+        ? (input.note == null ? '' : input.note)
+        : (typeof record.consumablesNote === 'string' ? record.consumablesNote : '');
+      if (typeof note !== 'string') throw new BadRequestException('Примечание должно быть текстом.');
       const templates = await this.inventory.syncRecordConsumptionInTx(tx, tenantId, record, input.templates, post);
+      const posted = post && templates.length > 0;
       await tx.record.update({ where: { id: row.id }, data: { data: json({ ...record,
-        consumableTemplates: templates, consumablesPosted: post && templates.length > 0 }) } });
-      return { recordId, templates, posted: post && templates.length > 0 };
+        consumableTemplates: templates, consumablesPosted: posted, consumablesNote: note }) } });
+      return { recordId, templates, posted, note };
     }, { timeout: 60000 });
   }
 
@@ -798,6 +806,8 @@ export class RecordService {
           throw new BadRequestException('Сначала удалите индивидуальный расход перед сменой человека.');
         Object.assign(stored, { consumableTemplates: saved.consumableTemplates, consumablesPosted: saved.consumablesPosted === true });
       }
+      // Preserve the note read under the same lock, even on an empty recipe.
+      if (typeof saved.consumablesNote === 'string') Object.assign(stored, { consumablesNote: saved.consumablesNote });
       if (productsChanged) await this.inventory.syncRecordSalesInTx(tx, tenantId, id, products, {
         personKey: text(person.key), workplaceKey: incomingWorkplaceId,
       });
