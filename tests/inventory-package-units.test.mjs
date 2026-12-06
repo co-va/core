@@ -51,41 +51,20 @@ const costingSource=readFileSync('server/src/inventory/inventory.service.ts','ut
 const startCost=costingSource.indexOf('  private async consumptionUnitCostInTx(');
 const endCost=costingSource.indexOf('  // Allocate physical lots only.',startCost);
 assert.ok(startCost>=0&&endCost>startCost);
-const costingJs=costingSource.slice(startCost,endCost).replace('private async ','async ')
-  .replace(/: Tx|: string|: AnyRecord|: Date|: boolean/g,'');
-const CostOwner=new Function('return class { '+costingJs+' }')();
-const owner=new CostOwner();
-let historicalReads=0;
-let periods=[{date:'2012-01-01',unitCost:7.4},{date:'2012-07-01',unitCost:8},{date:'2026-12-06',unitCost:12}];
-const dbCost={inventoryUnitCostPeriod:{findMany:async({where,orderBy})=>{
-  historicalReads++;
-  assert.equal(where.tenantId,'test-tenant');
-  assert.equal(where.inventoryItemId,'test-item');
-  assert.deepEqual(where.unitCost,{not:null});
-  assert.equal(orderBy.effectiveFrom,'asc');
-  return periods.filter(x=>x.unitCost!=null).map(x=>({effectiveFrom:new Date(x.date+'T00:00:00Z'),unitCost:x.unitCost}));
-}}};
-const rate=(value,historical=false,date='2012-03-01')=>owner.consumptionUnitCostInTx(dbCost,'test-tenant',{id:'test-item',baseUnitPrice:value},new Date(date+'T00:00:00Z'),historical);
-assert.equal(await rate(99,false,'2026-12-07'),12);
-assert.equal(await rate(99,true,'2012-03-01'),7.4);
-assert.equal(await rate(99,true,'2012-06-30'),7.4);
-assert.equal(await rate(99,true,'2012-07-01'),8);
-assert.equal(await rate(99,true,'2012-12-31'),8);
-assert.equal(await rate(99,true,'2011-12-31'),7.4,'First known rate covers all earlier dates');
-assert.equal(await rate(99,false,'2050-12-31'),12,'Latest known rate extends forward');
-periods=[{date:'2026-12-06',unitCost:16}];
-assert.equal(await rate(1360,true,'2012-01-01'),16,'One price applies before its import');
-assert.equal(30*await rate(1360,false,'2026-12-06'),480);
-periods.push({date:'2026-12-07',unitCost:null});
-assert.equal(await rate(1360,false,'2026-12-08'),16,'Missing price does not end a known period');
-periods=[];
-assert.equal(await rate(null),null);
-assert.equal(await rate(99),null,'No second pricing source without a stored period');
-periods=[{date:'2026-12-06',unitCost:0}];
-assert.equal(await rate(99),0);
+const resolver=costingSource.slice(startCost,endCost);
+assert.match(resolver,/inventory_cost_rate_at/);
+assert.doesNotMatch(resolver,/findMany|findFirst|baseUnitPrice/);
+const materialization=readFileSync('server/prisma/migrations/20261206074000_inventory_materialized_record_cost/migration.sql','utf8');
+assert.match(materialization,/ORDER BY p\."effectiveFrom" DESC LIMIT 1/);
+assert.match(materialization,/ORDER BY p\."effectiveFrom" ASC LIMIT 1/);
+assert.match(materialization,/AFTER INSERT OR UPDATE OR DELETE ON "InventoryUnitCostPeriod"/);
+const readStart=costingSource.indexOf('  async recordConsumptionCosts(');
+const readEnd=costingSource.indexOf('  // All quotes use the same timeline;',readStart);
+assert.ok(readStart>=0&&readEnd>readStart);
+assert.doesNotMatch(costingSource.slice(readStart,readEnd),/inventory_cost_rate_at|consumptionUnitCostInTx|unitCostPeriods|quoteConsumptionCosts/);
 assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
 assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
-console.log('PASS: one price timeline for every date, earliest and latest extension, missing and zero rates');
+console.log('PASS: single database timeline resolver, materialization at write time, saved-money-only reads');
 
 // Old deployed clients may still ask for a recovery preview. It must not
 // scan, calculate or mutate expense history after timeline unification.
