@@ -22,6 +22,10 @@ try {
     const tubeQuote=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
     assert.equal(tubeQuote.rows[0].unitCost,16.35);
     assert.equal(tubeQuote.rows[0].amount,523.2);
+    await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:1}});
+    assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),16.35,'Legacy one piece is not one gram');
+    const onePrice=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
+    assert.equal(onePrice.rows[0].amount,523.2,'First catalog rate extends backwards');
     const bottle=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-piece-bottle',name:'Bottle',position:11,unit:'мл',receiptUnit:'шт.',packageQuantity:1,nominalQuantity:250,nominalUnit:'мл',referencePrice:1000}});
     assert.equal(Number(bottle.baseUnitPrice),4);
     const pieces=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-pack-pieces',name:'Pack',position:12,unit:'шт.',receiptUnit:'уп.',packageQuantity:12,referencePrice:1200}});
@@ -62,7 +66,7 @@ try {
     assert.deepEqual(frozen.sort((a,b)=>a.effectiveFrom-b.effectiveFrom).map(x=>Number(x.unitCost)),[7.4,8]);
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-06-30'),true),7.4);
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-07-01'),true),8);
-    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2011-12-31'),true),16);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2011-12-31'),true),7.4);
     const now = new Date();
     await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',occurredAt:old.toISOString(),lines:[{itemId:'tube',quantity:85,unitCost:10}]});
     const expense = (quantity, date, historical=false) => service.createMovementInTx(tx,tenantId,{
@@ -90,7 +94,7 @@ try {
     assert.equal(quote.rows[0].amount,36);
     assert.equal(quote.rows[1].amount,null);
     assert.equal(quote.complete,false);
-    // New catalog evidence never rewrites an already posted historical expense.
+    // A dated catalog changes valuation for that date, not the physical or acquisition ledger.
     const revised=await makeCatalog('2012-01-01',4,900,true);
     await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_catalog_periods(${tenantId},${revised.list.id})) AS periods`;
     assert.equal(Number((await lineFor(importedMovement)).amount),22.2);
@@ -98,12 +102,20 @@ try {
     assert.equal(Number((await lineFor(importedMovement)).amount),22.2,'Repeat import preserves the frozen amount');
     assert.equal(Number((await load()).baseUnitPrice),12);
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01'),true),9);
+    const revisedView=await transactionalService.recordConsumptionCosts(tenantId,'old-visit');
+    assert.equal(revisedView.total,27,'Opening a visit reads revised period, not stored movement money');
+    const datedQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2012-03-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
+    assert.equal(datedQuote.rows[0].amount,27);
+    const earliestQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2000-01-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
+    assert.equal(earliestQuote.rows[0].amount,27);
+    const nextPeriodQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2012-07-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
+    assert.equal(nextPeriodQuote.rows[0].amount,24);
     const second=await expense(3,new Date(now.getTime()+1));
     assert.equal(Number((await lineFor(second)).amount),36);
     assert.equal(Number((await lineFor(first)).amount),48);
     const earlier=await expense(2,new Date(old.getTime()+1000),true);
     assert.equal(Number((await lineFor(earlier)).amount),16,'The applicable saved 2012 catalog rate is 8 until superseded');
-    assert.equal(Number((await lineFor(first)).amount),48,'Physical chronology rebuild must not change saved consumption');
+    assert.equal(Number((await lineFor(first)).amount),48,'Physical chronology rebuild must not change saved movement ledger');
     assert.equal(Number((await lineFor(second)).amount),36);
     assert.equal(Number((await tx.inventoryLot.findFirst({where:{tenantId,inventoryItemId:card.id}})).quantityRemaining),77);
     await tx.inventoryItem.create({data:{tenantId,itemId:'unknown',name:'Unknown',position:2,unit:'г'}});
@@ -121,4 +133,4 @@ try {
 } catch(error) {
   if(error!==rollback) throw error;
 } finally { await prisma.$disconnect(); }
-console.log('PASS: PostgreSQL persisted unit cost, supplier edits, current and dated expenses, unchanged historical amounts and physical lots');
+console.log('PASS: PostgreSQL unified price timeline, corrected historical valuation, preserved physical quantities and acquisition ledger');
