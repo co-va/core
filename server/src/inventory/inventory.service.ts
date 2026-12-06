@@ -243,9 +243,9 @@ function applyMovementQuantityUnits(lines: PreparedLine[], items: AnyRecord[]) {
     try {
       const unit = canonicalInventoryUnit(line.quantityUnit);
       line.quantity = stockQuantityForUnit({
-        unit: item.unit,
+        unit: item.unit, receiptUnit: item.receiptUnit,
         packageQuantity: item.packageQuantity,
-        netPackageWeight: item.grossWeight != null && item.tareWeight != null
+        netPackageWeight: item.grossWeight != null
           ? decimalNumber(item.grossWeight) - decimalNumber(item.tareWeight) : null,
         nominalQuantity: item.nominalQuantity, nominalUnit: item.nominalUnit,
         conversionRules: item.conversionRules,
@@ -639,10 +639,10 @@ export class InventoryService {
       } else {
         try {
           stockPerThreshold = stockQuantityForUnit({
-            unit: item.unit, packageQuantity: item.packageQuantity,
+            unit: item.unit, receiptUnit: item.receiptUnit, packageQuantity: item.packageQuantity,
             nominalQuantity: item.nominalQuantity, nominalUnit: item.nominalUnit,
             conversionRules: item.conversionRules,
-            netPackageWeight: item.grossWeight != null && item.tareWeight != null
+            netPackageWeight: item.grossWeight != null
               ? decimalNumber(item.grossWeight) - decimalNumber(item.tareWeight) : null,
           }, 1, thresholdUnit);
         } catch { stockPerThreshold = null; }
@@ -812,7 +812,7 @@ export class InventoryService {
           containerCount: item.containerCount == null ? null : Number(item.containerCount),
           grossWeight,
           tareWeight,
-          netPackageWeight: grossWeight != null && tareWeight != null ? Math.max(0, grossWeight - tareWeight) : null,
+          netPackageWeight: grossWeight != null ? Math.max(0, grossWeight - (tareWeight ?? 0)) : null,
           referencePrice: item.referencePrice == null ? null : decimalNumber(item.referencePrice),
           primaryOfferId: item.primaryOfferId || null,
           ...basePricing,
@@ -2198,9 +2198,9 @@ export class InventoryService {
       let stockAmount: number;
       try {
         stockAmount = stockQuantityForUnit({
-          unit: item.unit,
+          unit: item.unit, receiptUnit: item.receiptUnit,
           packageQuantity: item.packageQuantity,
-          netPackageWeight: item.grossWeight != null && item.tareWeight != null
+          netPackageWeight: item.grossWeight != null
             ? decimalNumber(item.grossWeight) - decimalNumber(item.tareWeight) : null,
           nominalQuantity: item.nominalQuantity, nominalUnit: item.nominalUnit,
           conversionRules: item.conversionRules,
@@ -2594,8 +2594,8 @@ export class InventoryService {
           physicalQuantities.set(itemId, count);
         } else {
           try {
-            stock = stockQuantityForUnit({ unit: item.unit, packageQuantity: item.packageQuantity,
-              netPackageWeight: item.grossWeight != null && item.tareWeight != null
+            stock = stockQuantityForUnit({ unit: item.unit, receiptUnit: item.receiptUnit, packageQuantity: item.packageQuantity,
+              netPackageWeight: item.grossWeight != null
                 ? decimalNumber(item.grossWeight) - decimalNumber(item.tareWeight) : null,
               nominalQuantity: item.nominalQuantity, nominalUnit: item.nominalUnit,
               conversionRules: item.conversionRules }, quantity, row.unit || item.unit);
