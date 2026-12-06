@@ -124,6 +124,14 @@ try {
     assert.equal((await tx.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'unknown'}}})).baseUnitPrice,null);
     const unknown=await service.createMovementInTx(tx,tenantId,{kind:'CONSUMPTION',lines:[{itemId:'unknown',quantity:3}]});
     assert.equal((await lineFor(unknown)).costKnown,false);
+    const receiptOnly=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-only',name:'Receipt only',position:14,unit:'г'}});
+    await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',lines:[{itemId:'receipt-only',quantity:20,unitCost:100}]});
+    assert.equal(await tx.inventoryUnitCostPeriod.count({where:{tenantId,inventoryItemId:receiptOnly.id,unitCost:{not:null}}}),0,'An invoice receipt must not invent a price-list period');
+    const receiptQuote=await transactionalService.quoteConsumptionCosts(tenantId,{rows:[{itemId:'receipt-only',unit:'г',quantity:1}]});
+    assert.equal(receiptQuote.rows[0].amount,null);
+    const datedRecord=await tx.record.create({data:{tenantId,recordId:'dated-visit',data:{date:'2012-03-01'}}});
+    const authoritative=await transactionalService.quoteConsumptionCosts(tenantId,{recordId:datedRecord.recordId,date:'2099-01-01',rows:[{itemId:'tube',unit:'г',quantity:3}]});
+    assert.equal(authoritative.rows[0].amount,27,'Record date, not device date or current price, determines the quote');
     await tx.inventorySupplierOffer.update({where:{id:offer.id},data:{listPrice:1275,discountPercent:20,agreementPriced:true}});
     assert.equal(Number((await load()).baseUnitPrice),12);
     await tx.inventorySupplierOffer.update({where:{id:offer.id},data:{unitsPerOffer:170}});
