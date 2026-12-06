@@ -715,6 +715,14 @@ export class InventoryService {
         const tareWeight = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
         const itemOffers = offersByItem.get(item.id) || [];
         const basePricing = resolveInventoryBasePricing(item, itemOffers);
+        const expenseUnit=item.consumeUnit||canonicalInventoryUnit(item.unit);
+        let consumeUnitPrice:number|null=null;
+        if(basePricing.baseUnitPrice!=null&&expenseUnit){
+          try{
+            const factor=stockQuantityForUnit({...item,netPackageWeight:grossWeight!=null&&tareWeight!=null?Math.max(0,grossWeight-tareWeight):null},1,expenseUnit);
+            consumeUnitPrice=Math.round(basePricing.baseUnitPrice*factor*10000)/10000;
+          }catch{/* Unknown conversion has no consumption-unit price. */}
+        }
         return {
           itemId: item.itemId,
           code: item.code,
@@ -765,6 +773,7 @@ export class InventoryService {
           referencePrice: item.referencePrice == null ? null : decimalNumber(item.referencePrice),
           primaryOfferId: item.primaryOfferId || null,
           ...basePricing,
+          consumeUnitPrice,
           lastPurchasePrice: item.lastPurchasePrice == null ? null : decimalNumber(item.lastPurchasePrice),
           supplierOffers: itemOffers,
           trackLots: item.trackLots,
