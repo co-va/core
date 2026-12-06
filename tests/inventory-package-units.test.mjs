@@ -5,10 +5,10 @@ import { createHash as createHashForTest } from 'node:crypto';
 let code=readFileSync('server/src/inventory/inventory-usage.ts','utf8');
 code=code.replace(/^export type InventoryAmountUnit = .*;\n/m,'')
   .replace(/export function /g,'function ')
-  .replace(/value: unknown/g,'value')
+  .replace(/value: unknown/g,'value').replace(/value: number/g,'value')
   .replace(/\): InventoryAmountUnit \| null/g,')')
-  .replace(/item: \{[\s\S]*?\}, quantity: number, enteredUnit: unknown\): number/g,
-    'item, quantity, enteredUnit)');
+  .replace(/item: \{[\s\S]*?\}, quantity: number, enteredUnit: unknown, roundToStockPrecision = true\): number/g,
+    'item, quantity, enteredUnit, roundToStockPrecision = true)');
 const { canonicalInventoryUnit, stockQuantityForUnit } =
   new Function(code+';return {canonicalInventoryUnit,stockQuantityForUnit};')();
 
@@ -20,6 +20,8 @@ assert.equal(stockQuantityForUnit({unit:'г',netPackageWeight:75},1,'уп.'),75)
 assert.equal(stockQuantityForUnit({unit:'мл',packageQuantity:250},2,'уп.'),500);
 assert.equal(stockQuantityForUnit({unit:'г',netPackageWeight:75},2,'шт.'),150);
 assert.equal(stockQuantityForUnit({unit:'шт.',packageQuantity:100},3,'шт.'),3);
+assert.equal(stockQuantityForUnit({unit:'шт.',conversionRules:[{unit:'г',stockPerUnit:1/85}]},1,'г',false),1/85);
+assert.equal(stockQuantityForUnit({unit:'шт.',conversionRules:[{unit:'г',stockPerUnit:1/85}]},1,'г'),0.012);
 assert.throws(()=>stockQuantityForUnit({unit:'шт.',packageQuantity:null},1,'уп.'),/количество внутри упаковки/i);
 assert.throws(()=>stockQuantityForUnit({unit:'шт.',packageQuantity:100},1.5,'уп.'),/целым/i);
 assert.throws(()=>stockQuantityForUnit({unit:'г'},1,'мл'),/нельзя пересчитать/i);
