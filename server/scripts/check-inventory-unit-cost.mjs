@@ -60,6 +60,17 @@ try {
     const importedMovement=await tx.inventoryMovement.findFirst({where:{tenantId,movementId:historicalImport}});
     assert.equal(Number((await lineFor(importedMovement)).unitCost),7.4);
     assert.equal(Number((await lineFor(importedMovement)).amount),22.2);
+    await tx.inventoryMovement.update({where:{id:importedMovement.id},data:{recordId:'old-visit',procedureKey:'dye'}});
+    const transactionalService = new InventoryService(tx, null, new InventoryCriteriaService(tx));
+    const historicalView=await transactionalService.recordConsumptionCosts(tenantId,'old-visit');
+    assert.equal(historicalView.total,22.2);
+    assert.deepEqual(historicalView.rows.map(({quantity,unitCost,amount})=>({quantity,unitCost,amount})),[{quantity:3,unitCost:7.4,amount:22.2}]);
+    const quote=await transactionalService.quoteConsumptionCosts(tenantId,{rows:[{itemId:'tube',quantity:3,unit:'г'},{itemId:'tube',unit:'г'}]});
+    assert.equal(quote.total,36);
+    assert.equal(quote.rows[0].unitCost,12);
+    assert.equal(quote.rows[0].amount,36);
+    assert.equal(quote.rows[1].amount,null);
+    assert.equal(quote.complete,false);
     // New catalog evidence never rewrites an already posted historical expense.
     const revised=await makeCatalog('2012-01-01',4,900,true);
     await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_catalog_periods(${tenantId},${revised.list.id})) AS periods`;

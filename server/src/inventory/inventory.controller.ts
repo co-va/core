@@ -23,6 +23,16 @@ export class InventoryController {
     return this.inventory.snapshot(request.auth!.tenantId);
   }
 
+  @Get('records/:recordId/consumption-costs')
+  recordConsumptionCosts(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string) {
+    return this.inventory.recordConsumptionCosts(request.auth!.tenantId, recordId);
+  }
+
+  @Post('consumption-costs/quote')
+  quoteConsumptionCosts(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
+    return this.inventory.quoteConsumptionCosts(request.auth!.tenantId, body);
+  }
+
   @Post('cost-repair/preview')
   previewHistoricalCostRepair(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     return this.inventory.previewHistoricalCostRepair(request.auth!.tenantId, body, request.auth!);

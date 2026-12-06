@@ -408,6 +408,74 @@ export class InventoryService {
     return this.listClassificationGroups(tenantId);
   }
 
+  // A record's saved costs are independent of the bounded stock movement list.
+  // Read only that record's saved facts, including historical imported consumption.
+  async recordConsumptionCosts(tenantId: string, recordId: string) {
+    const lines = await this.prisma.inventoryMovementLine.findMany({
+      where: { tenantId, movement: { tenantId, recordId, status: 'completed',
+        OR: [{ kind: 'CONSUMPTION' }, { kind: 'CORRECTION', sourceType: 'record-consumption' }] } },
+      include: { movement: { select: { procedureKey: true } },
+        item: { select: { itemId: true, name: true, unit: true } } },
+      orderBy: { createdAt: 'asc' },
+    });
+    const grouped = new Map<string, { procedureId: string; itemId: string; name: string; unit: string;
+      quantity: number; amount: number; known: boolean; rate: number | null; mixed: boolean }>();
+    for (const line of lines) {
+      const procedureId = line.movement.procedureKey, itemId = line.item.itemId;
+      const key = JSON.stringify([procedureId, itemId]);
+      const known = line.costKnown !== false;
+      const rate = known ? decimalNumber(line.unitCost) : null;
+      const row = grouped.get(key) || { procedureId, itemId, name: line.item.name, unit: line.item.unit,
+        quantity: 0, amount: 0, known: true, rate, mixed: false };
+      const sign = line.direction === 'OUT' ? 1 : -1;
+      row.quantity += sign * decimalNumber(line.quantity);
+      row.amount += sign * decimalNumber(line.amount);
+      row.known = row.known && known;
+      row.mixed = row.mixed || row.rate !== rate;
+      grouped.set(key, row);
+    }
+    const rows = [...grouped.values()].filter(row => Math.abs(row.quantity) > EPSILON || Math.abs(row.amount) > EPSILON).map(row => ({
+      procedureId: row.procedureId, itemId: row.itemId, name: row.name, unit: row.unit,
+      quantity: Math.round(row.quantity * 1000) / 1000,
+      unitCost: row.known && !row.mixed ? row.rate : null,
+      amount: row.known ? Math.round(row.amount * 10000) / 10000 : null,
+    }));
+    return { recordId, rows, complete: rows.every(row => row.amount != null),
+      total: rows.some(row => row.amount != null) ? Math.round(rows.reduce((sum,row) => sum + (row.amount ?? 0), 0) * 10000) / 10000 : null };
+  }
+
+  // Norms and unsaved quantities use only the already persisted current rate.
+  // Missing quantity or price never blocks selecting a stock item.
+  async quoteConsumptionCosts(tenantId: string, body: unknown) {
+    const input = objectValue(body).rows;
+    if (!Array.isArray(input) || input.length > 2000) throw new BadRequestException('Некорректный список расходников.');
+    const requested = input.map(objectValue);
+    const ids = [...new Set(requested.map(row => text(row.itemId)))].filter(Boolean);
+    const items = await this.prisma.inventoryItem.findMany({ where: { tenantId, itemId: { in: ids } } });
+    const byId = new Map(items.map(item => [item.itemId, item]));
+    const rows = requested.map(row => {
+      const itemId = text(row.itemId), item = byId.get(itemId);
+      const unit = text(row.unit) || item?.unit || '';
+      const quantity = nullableNonNegative(row.quantity);
+      let stockQuantity: number | null = null;
+      let unitCost: number | null = null;
+      if (item && quantity != null && quantity > 0) {
+        try {
+          const line = normalizedMovementLines('CONSUMPTION', [{ itemId, quantity, quantityUnit: unit }]);
+          applyMovementQuantityUnits(line, [item]);
+          stockQuantity = line[0]?.quantity ?? null;
+          if (stockQuantity != null && item.baseUnitPrice != null)
+            unitCost = Math.round(decimalNumber(item.baseUnitPrice) * stockQuantity / quantity * 10000) / 10000;
+        } catch { /* An incomplete quantity/conversion is not a storage validation error. */ }
+      }
+      return { itemId, unit, quantity, stockQuantity, unitCost,
+        amount: stockQuantity != null && item?.baseUnitPrice != null
+          ? Math.round(stockQuantity * decimalNumber(item.baseUnitPrice) * 10000) / 10000 : null };
+    });
+    return { rows, complete: rows.every(row => row.amount != null),
+      total: rows.some(row => row.amount != null) ? Math.round(rows.reduce((sum,row) => sum + (row.amount ?? 0), 0) * 10000) / 10000 : null };
+  }
+
   async snapshot(tenantId: string) {
     const [items, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements] = await Promise.all([
       this.prisma.inventoryItem.findMany({
