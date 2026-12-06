@@ -30,41 +30,56 @@ console.log('PASS: sale and consumption of whole packs, stock units and physical
 // Exercise the actual Core fallback and the shared supplier pricing function.
 // A quote for one pack must never be treated as a quote for a gram or ml.
 const pricingSource=readFileSync('server/src/inventory/inventory-pricing.ts','utf8');
-const pricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'),pricingSource.indexOf('// Base price is always comparable'))
+const pricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'),pricingSource.indexOf('// The current stock-unit rate'))
   .replace(/export function /g,'function ')
   .replace(/: PriceValue|: OfferPrice|: number \| null|: number/g,'');
 const unitPrice=new Function(pricingJs+';return supplierOfferUnitPrice;')();
+
+// Reading the card does not calculate the stored rate; current consumption
+// has no dependency on receipts, quotes or the price of an entire pack.
+const basePricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'))
+  .replace(/export function /g,'function ')
+  .replace(/: PriceValue|: OfferPrice\[\]|: OfferPrice|: ItemPrice|: number \| null|: number/g,'');
+const basePricing=new Function(basePricingJs+';return resolveInventoryBasePricing;')();
+const card={unit:'г',primaryOfferId:'linked',baseUnitPrice:12.3592};
+const quote={offerId:'linked',actualPrice:1075.25};
+assert.equal(basePricing(card,[quote]).baseUnitPrice,12.3592);
+assert.equal(basePricing(card,[{...quote,actualPrice:9999}]).baseUnitPrice,12.3592,'Reads do not reprice');
+assert.equal(basePricing({...card,baseUnitPrice:null},[quote]).baseUnitPrice,null);
+assert.equal(basePricing({...card,baseUnitPrice:0},[quote]).baseUnitPrice,0);
 const costingSource=readFileSync('server/src/inventory/inventory.service.ts','utf8');
-const startCost=costingSource.indexOf('  private async maxKnownUnitCostInTx(');
-const endCost=costingSource.indexOf('  private async rebuildItemCostingInTx(',startCost);
+const startCost=costingSource.indexOf('  private async consumptionUnitCostInTx(');
+const endCost=costingSource.indexOf('  // Allocate physical lots only.',startCost);
 assert.ok(startCost>=0&&endCost>startCost);
-const costingJs=costingSource.slice(startCost,endCost)
-  .replace('private async ','async ')
-  .replace(/: Tx|: string|: number| as AnyRecord\[\]/g,'');
-const CostOwner=new Function('supplierOfferUnitPrice','decimalNumber','return class { '+costingJs+' }')(unitPrice,Number);
+const costingJs=costingSource.slice(startCost,endCost).replace('private async ','async ')
+  .replace(/: Tx|: string|: AnyRecord|: Date|: boolean/g,'');
+const CostOwner=new Function('return class { '+costingJs+' }')();
 const owner=new CostOwner();
-async function fallback(offers,lots=[],last=0){
-  return owner.maxKnownUnitCostInTx({
-    inventoryLot:{findMany:async()=>lots},
-    inventorySupplierOffer:{findMany:async({where,select})=>{
-      assert.equal(where.isActive,true);
-      assert.equal(where.tenantId,'test-tenant');
-      assert.equal(where.inventoryItemId,'test-item');
-      assert.equal(select.unitsPerOffer,true);
-      assert.equal(select.agreementPriced,true);
-      return offers.map(row=>Object.fromEntries(Object.keys(select).map(key=>[key,row[key]])));
-    }},
-  },'test-tenant','test-item',last);
-}
-assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:85}]),16);
-assert.equal(30*await fallback([{actualPrice:1360,unitsPerOffer:85}]),480);
-assert.equal(await fallback([{actualPrice:1355,unitsPerOffer:1000}]),1.355);
-assert.equal(await fallback([{actualPrice:100,unitsPerOffer:1}]),100);
-assert.equal(await fallback([{listPrice:1700,discountPercent:20,actualPrice:1500,agreementPriced:true,unitsPerOffer:85}]),16);
-assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:null}],[{unitCost:12}],10),12);
-assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:0}],[],8),8);
-assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:85}],[{unitCost:18}],10),18);
-console.log('PASS: Core fallback uses normalized stock-unit prices (grams, ml, pieces, discounts, missing conversion, FIFO comparison)');
+let historicalReads=0;
+const periods=[{date:'2012-01-01',unitCost:7.4},{date:'2012-07-01',unitCost:8},{date:'2026-12-06',unitCost:12}];
+const dbCost={inventoryUnitCostPeriod:{findFirst:async({where,orderBy})=>{
+  historicalReads++;
+  assert.equal(where.tenantId,'test-tenant');
+  assert.equal(where.inventoryItemId,'test-item');
+  assert.equal(orderBy.effectiveFrom,'desc');
+  return periods.filter(x=>x.date<=where.effectiveFrom.lte.toISOString().slice(0,10)).at(-1)||null;
+}}};
+const rate=(value,historical=false,date='2012-03-01')=>owner.consumptionUnitCostInTx(dbCost,'test-tenant',{id:'test-item',baseUnitPrice:value},new Date(date+'T00:00:00Z'),historical);
+assert.equal(await rate(12),12);
+assert.equal(3*await rate(12),36);
+assert.equal(30*await rate(16),480);
+assert.equal(await rate(null),null);
+assert.equal(await rate(0),0);
+assert.equal(historicalReads,0,'Current expense must never look up historical periods');
+assert.equal(await rate(12,true),7.4);
+assert.equal(await rate(12,true,'2012-06-30'),7.4);
+assert.equal(await rate(12,true,'2012-07-01'),8);
+assert.equal(await rate(99,true,'2012-12-31'),8,'Current price does not change saved periods');
+assert.equal(await rate(12,true,'2011-12-31'),12,'No historical period: current rate');
+assert.equal(await rate(null,true,'2011-12-31'),null);
+assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
+assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
+console.log('PASS: one stored rate, current cost multiplication, historical catalog period only on backdate, null distinct from zero');
 
 // Execute the actual historical recovery methods, including the saved 40800 -> 480 case.
 const repairJs=readFileSync('server/src/inventory/inventory-cost-repair.ts','utf8')
@@ -102,7 +117,7 @@ assert.equal(repair({},[{...pack,actualPrice:1355,unitsPerOffer:1000}],[],{...ba
 console.log('PASS: historical fallback recovery; 40800 -> 480, partial FIFO, existing valid cost, missing conversion, independent lot evidence, no blind rewrite');
 
 const recoveryStart=costingSource.indexOf('  private async historicalCostRepairPlan(');
-const recoveryEnd=costingSource.indexOf('  private async maxKnownUnitCostInTx(',recoveryStart);
+const recoveryEnd=costingSource.indexOf('  // Current expense reads the card.',recoveryStart);
 assert.ok(recoveryStart>=0&&recoveryEnd>recoveryStart);
 const recoveryJs=costingSource.slice(recoveryStart,recoveryEnd).replace('private async ','async ')
   .replace(/: \{ platformAccountId: string; role: string \}/g,'')
@@ -116,17 +131,21 @@ const saved={...badLine,id:'internal-line',lineId:'line',inventoryItemId:'item',
   movement:{tenantId:'tenant',movementId:'movement',sourceId:'record',procedureKey:'service',kind:'CONSUMPTION',status:'completed'}};
 const reversed={...saved,lineId:'reversed',movement:{...saved.movement,sourceId:'returned'}};
 const correction={...reversed,id:'return',lineId:'return',direction:'IN',movement:{...reversed.movement,kind:'CORRECTION'}};
-const records=[saved,reversed,correction];let writes=0,mode='';
+const records=[saved,reversed,correction];let writes=0,mode='',historyScans=0;
 let role='OWNER';
 const actor={platformAccountId:'owner',role:'owner'};
 const db={membership:{findUnique:async({where})=>{assert.equal(where.tenantId_platformAccountId.tenantId,'tenant');assert.equal(where.tenantId_platformAccountId.platformAccountId,'owner');return {role}}},inventoryMovementLine:{
-  findMany:async({where})=>{assert.equal(where.tenantId,'tenant');assert.equal(where.movement.tenantId,'tenant');assert.equal(where.movement.sourceType,'record-consumption');return records.filter(x=>!where.movement.sourceId||x.movement.sourceId===where.movement.sourceId)},
+  findMany:async({where})=>{historyScans++;assert.equal(where.tenantId,'tenant');assert.equal(where.movement.tenantId,'tenant');assert.equal(where.movement.sourceType,'record-consumption');return records.filter(x=>!where.movement.sourceId||x.movement.sourceId===where.movement.sourceId)},
   updateMany:async({where,data})=>{assert.equal(where.tenantId,'tenant');assert.equal(where.quantity,30);assert.equal(where.amount,40800);assert.equal(where.movement.sourceType,'record-consumption');assert.deepEqual(Object.keys(data).sort(),['amount','unitCost']);assert.equal(data.amount,480);assert.equal(data.unitCost,16);assert.equal(where.lineId,'line');Object.assign(saved,data);writes++;return {count:1}}
  },inventoryItem:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return [{id:'item',itemId:'X7A',name:'X7A',unit:'г'}]}},
  inventorySupplierOffer:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return [{...pack,inventoryItemId:'item'}]}},
  inventoryLot:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return []}},
  $queryRaw:async()=>[]};
 const recovery=new RepairOwner({$transaction:async(fn,options)=>{mode=options.isolationLevel;return fn(db)}});
+const legacyPreview=await recovery.previewHistoricalCostRepair('tenant',{recordId:'record'},actor);
+assert.equal(legacyPreview.scannedCount,0);
+assert.equal(legacyPreview.changes.length,0);
+assert.equal(historyScans,0,'Old Professional record-open call never scans history');
 const preview=await recovery.previewHistoricalCostRepair('tenant',{recordId:''},actor);
 assert.equal(mode,'RepeatableRead');
 assert.equal(writes,0,'Preview cannot write');
