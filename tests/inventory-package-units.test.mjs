@@ -30,60 +30,51 @@ console.log('PASS: sale and consumption of whole packs, stock units and physical
 // Exercise the actual Core fallback and the shared supplier pricing function.
 // A quote for one pack must never be treated as a quote for a gram or ml.
 const pricingSource=readFileSync('server/src/inventory/inventory-pricing.ts','utf8');
-const pricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'),pricingSource.indexOf('// Base price is always comparable'))
+const pricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'),pricingSource.indexOf('// The current stock-unit rate'))
   .replace(/export function /g,'function ')
   .replace(/: PriceValue|: OfferPrice|: number \| null|: number/g,'');
 const unitPrice=new Function(pricingJs+';return supplierOfferUnitPrice;')();
 
-// The inventory snapshot must supply its single stock-unit rate even when
-// the article's quote omits unitsPerOffer but the receipt contents are known.
+// Reading the card does not calculate the stored rate; current consumption
+// has no dependency on receipts, quotes or the price of an entire pack.
 const basePricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'))
   .replace(/export function /g,'function ')
   .replace(/: PriceValue|: OfferPrice\[\]|: OfferPrice|: ItemPrice|: number \| null|: number/g,'');
-const basePricing=new Function('canonicalInventoryUnit',basePricingJs+';return resolveInventoryBasePricing;')(canonicalInventoryUnit);
-const card={unit:'г',primaryOfferId:'linked',grossWeight:100,tareWeight:13};
+const basePricing=new Function(basePricingJs+';return resolveInventoryBasePricing;')();
+const card={unit:'г',primaryOfferId:'linked',baseUnitPrice:12.3592};
 const quote={offerId:'linked',actualPrice:1075.25};
 assert.equal(basePricing(card,[quote]).baseUnitPrice,12.3592);
-assert.equal(Math.round(basePricing(card,[quote]).baseUnitPrice*10*100)/100,123.59);
-assert.equal(basePricing({...card,packageQuantity:85},[{...quote,actualPrice:1360}]).baseUnitPrice,16);
-assert.equal(basePricing(card,[{...quote,unitsPerOffer:50}]).baseUnitPrice,21.505);
-assert.equal(basePricing({unit:'г',primaryOfferId:'linked',nominalUnit:'мл',nominalQuantity:100},[quote]).baseUnitPrice,null);
-assert.equal(basePricing({unit:'г',primaryOfferId:'linked'},[quote]).baseUnitPrice,null);
-assert.equal(basePricing({unit:'мл',nominalUnit:'мл',nominalQuantity:250,referencePrice:500}).baseUnitPrice,2);
-assert.equal(basePricing(card,[{...quote,listPrice:1740,discountPercent:20,agreementPriced:true}]).baseUnitPrice,16);
-console.log('PASS: Core snapshot uses documented receipt contents and preserves unknown rates');
-
+assert.equal(basePricing(card,[{...quote,actualPrice:9999}]).baseUnitPrice,12.3592,'Reads do not reprice');
+assert.equal(basePricing({...card,baseUnitPrice:null},[quote]).baseUnitPrice,null);
+assert.equal(basePricing({...card,baseUnitPrice:0},[quote]).baseUnitPrice,0);
 const costingSource=readFileSync('server/src/inventory/inventory.service.ts','utf8');
-const startCost=costingSource.indexOf('  private async maxKnownUnitCostInTx(');
-const endCost=costingSource.indexOf('  private async rebuildItemCostingInTx(',startCost);
+const startCost=costingSource.indexOf('  private async consumptionUnitCostInTx(');
+const endCost=costingSource.indexOf('  // Allocate physical lots only.',startCost);
 assert.ok(startCost>=0&&endCost>startCost);
-const costingJs=costingSource.slice(startCost,endCost)
-  .replace('private async ','async ')
-  .replace(/: Tx|: string|: number| as AnyRecord\[\]/g,'');
-const CostOwner=new Function('supplierOfferUnitPrice','decimalNumber','return class { '+costingJs+' }')(unitPrice,Number);
+const costingJs=costingSource.slice(startCost,endCost).replace('private async ','async ')
+  .replace(/: Tx|: string|: AnyRecord|: Date|: boolean/g,'');
+const CostOwner=new Function('return class { '+costingJs+' }')();
 const owner=new CostOwner();
-async function fallback(offers,lots=[],last=0){
-  return owner.maxKnownUnitCostInTx({
-    inventoryLot:{findMany:async()=>lots},
-    inventorySupplierOffer:{findMany:async({where,select})=>{
-      assert.equal(where.isActive,true);
-      assert.equal(where.tenantId,'test-tenant');
-      assert.equal(where.inventoryItemId,'test-item');
-      assert.equal(select.unitsPerOffer,true);
-      assert.equal(select.agreementPriced,true);
-      return offers.map(row=>Object.fromEntries(Object.keys(select).map(key=>[key,row[key]])));
-    }},
-  },'test-tenant','test-item',last);
-}
-assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:85}]),16);
-assert.equal(30*await fallback([{actualPrice:1360,unitsPerOffer:85}]),480);
-assert.equal(await fallback([{actualPrice:1355,unitsPerOffer:1000}]),1.355);
-assert.equal(await fallback([{actualPrice:100,unitsPerOffer:1}]),100);
-assert.equal(await fallback([{listPrice:1700,discountPercent:20,actualPrice:1500,agreementPriced:true,unitsPerOffer:85}]),16);
-assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:null}],[{unitCost:12}],10),12);
-assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:0}],[],8),8);
-assert.equal(await fallback([{actualPrice:1360,unitsPerOffer:85}],[{unitCost:18}],10),18);
-console.log('PASS: Core fallback uses normalized stock-unit prices (grams, ml, pieces, discounts, missing conversion, FIFO comparison)');
+let historicalReads=0;
+const dbCost={inventoryMovementLine:{findFirst:async({where})=>{
+  historicalReads++;
+  assert.equal(where.tenantId,'test-tenant');
+  assert.equal(where.inventoryItemId,'test-item');
+  assert.equal(where.movement.kind,'RECEIPT');
+  return {unitCost:10};
+}}};
+const rate=(value,historical=false,db=dbCost)=>owner.consumptionUnitCostInTx(db,'test-tenant',{id:'test-item',baseUnitPrice:value},new Date(),historical);
+assert.equal(await rate(12),12);
+assert.equal(3*await rate(12),36);
+assert.equal(30*await rate(16),480);
+assert.equal(await rate(null),null);
+assert.equal(await rate(0),0);
+assert.equal(historicalReads,0,'Current expense must never look up receipt history');
+assert.equal(await rate(12,true),10);
+assert.equal(await rate(12,true,{inventoryMovementLine:{findFirst:async()=>null}}),12);
+assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
+assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
+console.log('PASS: one stored rate, current cost multiplication, historical receipt only on backdate, null distinct from zero');
 
 // Execute the actual historical recovery methods, including the saved 40800 -> 480 case.
 const repairJs=readFileSync('server/src/inventory/inventory-cost-repair.ts','utf8')
@@ -121,7 +112,7 @@ assert.equal(repair({},[{...pack,actualPrice:1355,unitsPerOffer:1000}],[],{...ba
 console.log('PASS: historical fallback recovery; 40800 -> 480, partial FIFO, existing valid cost, missing conversion, independent lot evidence, no blind rewrite');
 
 const recoveryStart=costingSource.indexOf('  private async historicalCostRepairPlan(');
-const recoveryEnd=costingSource.indexOf('  private async maxKnownUnitCostInTx(',recoveryStart);
+const recoveryEnd=costingSource.indexOf('  // Current consumption has one price:',recoveryStart);
 assert.ok(recoveryStart>=0&&recoveryEnd>recoveryStart);
 const recoveryJs=costingSource.slice(recoveryStart,recoveryEnd).replace('private async ','async ')
   .replace(/: \{ platformAccountId: string; role: string \}/g,'')

@@ -13,7 +13,7 @@ const {
 const standard = { offerId: 'main', supplier: 'Обычный поставщик', listPrice: 1000,
   discountPercent: 10, actualPrice: null, unitsPerOffer: 250 };
 const onSale = { offerId: 'market', supplier: 'Маркетплейс', actualPrice: 770, unitsPerOffer: 250 };
-const primaryProduct = { packageQuantity: 250, referencePrice: 950, primaryOfferId: 'main' };
+const primaryProduct = { packageQuantity: 250, referencePrice: 950, primaryOfferId: 'main', baseUnitPrice: 3.6 };
 
 assert.equal(effectiveSupplierOfferPrice(standard), 900, 'list price minus discount');
 assert.equal(effectiveSupplierOfferPrice({ ...standard, actualPrice: 820 }), 820, 'actual offer cost overrides discounted price');
@@ -42,7 +42,7 @@ assert.equal(resolveInventoryBasePricing(primaryProduct, [onSale]).basePrice, 95
   'archived or missing primary offer falls back to manual reference price');
 assert.equal(resolveInventoryBasePricing({ packageQuantity: 250 }, []).basePrice, null, 'missing price is not silently zero');
 
-assert.deepEqual(resolveInventoryBasePricing({ packageQuantity: 250, primaryOfferId: 'large' }, [
+assert.deepEqual(resolveInventoryBasePricing({ packageQuantity: 250, primaryOfferId: 'large', baseUnitPrice: 3 }, [
   { offerId: 'large', supplier: 'Большая упаковка', actualPrice: 1500, unitsPerOffer: 500 },
 ]), { basePrice: 1500, baseUnitPrice: 3, basePriceSource: 'primary-offer', primarySupplier: 'Большая упаковка' },
 'supplier quote remains the SKU price, unit cost uses verified conversion');
@@ -50,6 +50,7 @@ assert.equal(resolveInventoryBasePricing({ packageQuantity: 9, primaryOfferId: '
   { offerId: 'pack', supplier: 'Упаковка', actualPrice: 1000, unitsPerOffer: 3 },
 ]).basePrice, 1000, 'supplier price is independent of package conversion');
 assert.equal(effectiveSupplierOfferPrice({ actualPrice: 0, listPrice: 900 }), 0, 'explicit zero is not missing');
+assert.equal(resolveInventoryBasePricing({...primaryProduct,baseUnitPrice:null}, [standard]).baseUnitPrice,null,'Snapshot must not duplicate write-time calculation');
 
 const controller = fs.readFileSync('server/src/inventory/inventory.controller.ts', 'utf8');
 for (const route of [
