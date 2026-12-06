@@ -34,6 +34,25 @@ const pricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'
   .replace(/export function /g,'function ')
   .replace(/: PriceValue|: OfferPrice|: number \| null|: number/g,'');
 const unitPrice=new Function(pricingJs+';return supplierOfferUnitPrice;')();
+
+// The inventory snapshot must supply its single stock-unit rate even when
+// the article's quote omits unitsPerOffer but the receipt contents are known.
+const basePricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'))
+  .replace(/export function /g,'function ')
+  .replace(/: PriceValue|: OfferPrice\[\]|: OfferPrice|: ItemPrice|: number \| null|: number/g,'');
+const basePricing=new Function('canonicalInventoryUnit',basePricingJs+';return resolveInventoryBasePricing;')(canonicalInventoryUnit);
+const card={unit:'г',primaryOfferId:'linked',grossWeight:100,tareWeight:13};
+const quote={offerId:'linked',actualPrice:1075.25};
+assert.equal(basePricing(card,[quote]).baseUnitPrice,12.3592);
+assert.equal(Math.round(basePricing(card,[quote]).baseUnitPrice*10*100)/100,123.59);
+assert.equal(basePricing({...card,packageQuantity:85},[{...quote,actualPrice:1360}]).baseUnitPrice,16);
+assert.equal(basePricing(card,[{...quote,unitsPerOffer:50}]).baseUnitPrice,21.505);
+assert.equal(basePricing({unit:'г',primaryOfferId:'linked',nominalUnit:'мл',nominalQuantity:100},[quote]).baseUnitPrice,null);
+assert.equal(basePricing({unit:'г',primaryOfferId:'linked'},[quote]).baseUnitPrice,null);
+assert.equal(basePricing({unit:'мл',nominalUnit:'мл',nominalQuantity:250,referencePrice:500}).baseUnitPrice,2);
+assert.equal(basePricing(card,[{...quote,listPrice:1740,discountPercent:20,agreementPriced:true}]).baseUnitPrice,16);
+console.log('PASS: Core snapshot uses documented receipt contents and preserves unknown rates');
+
 const costingSource=readFileSync('server/src/inventory/inventory.service.ts','utf8');
 const startCost=costingSource.indexOf('  private async maxKnownUnitCostInTx(');
 const endCost=costingSource.indexOf('  private async rebuildItemCostingInTx(',startCost);
