@@ -32,6 +32,16 @@ try {
     assert.equal(Number(pieces.baseUnitPrice),100);
     const unknownPiece=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-unknown-content',name:'Unknown contents',position:13,unit:'г',receiptUnit:'шт.',packageQuantity:1,referencePrice:1389.75}});
     assert.equal(unknownPiece.baseUnitPrice,null);
+    // Explicit stock quantity on older cards is also known content, not a tube count.
+    const packaged=await tx.inventoryItem.create({data:{tenantId,itemId:'documented-pack',name:'Documented pack',position:15,unit:'г',receiptUnit:'шт.',packageQuantity:85,referencePrice:1360}});
+    assert.equal(Number(packaged.baseUnitPrice),16);
+    const packagedOffer=await tx.inventorySupplierOffer.create({data:{tenantId,inventoryItemId:packaged.id,offerId:'documented-primary',supplier:'Supplier',actualPrice:1360,unitsPerOffer:1}});
+    await tx.inventoryItem.update({where:{id:packaged.id},data:{primaryOfferId:packagedOffer.offerId}});
+    assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:packaged.id}})).baseUnitPrice),16);
+    const packagedQuote=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'documented-pack',quantity:16,unit:'г'},{itemId:'receipt-unknown-content',quantity:16,unit:'г'}]});
+    assert.equal(packagedQuote.rows[0].unitCost,16);
+    assert.equal(packagedQuote.rows[0].amount,256);
+    assert.equal(packagedQuote.rows[1].amount,null);
     // Explicit, documented supplier quantity still takes precedence.
     await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:170}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),8.175);
