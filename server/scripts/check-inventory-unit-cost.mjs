@@ -43,6 +43,9 @@ try {
     assert.equal(Number((await lineFor(second)).amount),36);
     assert.equal(Number((await tx.inventoryLot.findFirst({where:{tenantId,inventoryItemId:card.id}})).quantityRemaining),77);
     await tx.inventoryItem.create({data:{tenantId,itemId:'unknown',name:'Unknown',position:2,unit:'г'}});
+    const unpricedReceipt = await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',lines:[{itemId:'unknown',quantity:5}]});
+    assert.equal((await lineFor(unpricedReceipt)).costKnown,false);
+    assert.equal((await tx.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'unknown'}}})).baseUnitPrice,null);
     const unknown=await service.createMovementInTx(tx,tenantId,{kind:'CONSUMPTION',lines:[{itemId:'unknown',quantity:3}]});
     assert.equal((await lineFor(unknown)).costKnown,false);
     await tx.inventorySupplierOffer.update({where:{id:offer.id},data:{listPrice:1275,discountPercent:20,agreementPriced:true}});

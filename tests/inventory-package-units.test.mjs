@@ -126,17 +126,21 @@ const saved={...badLine,id:'internal-line',lineId:'line',inventoryItemId:'item',
   movement:{tenantId:'tenant',movementId:'movement',sourceId:'record',procedureKey:'service',kind:'CONSUMPTION',status:'completed'}};
 const reversed={...saved,lineId:'reversed',movement:{...saved.movement,sourceId:'returned'}};
 const correction={...reversed,id:'return',lineId:'return',direction:'IN',movement:{...reversed.movement,kind:'CORRECTION'}};
-const records=[saved,reversed,correction];let writes=0,mode='';
+const records=[saved,reversed,correction];let writes=0,mode='',historyScans=0;
 let role='OWNER';
 const actor={platformAccountId:'owner',role:'owner'};
 const db={membership:{findUnique:async({where})=>{assert.equal(where.tenantId_platformAccountId.tenantId,'tenant');assert.equal(where.tenantId_platformAccountId.platformAccountId,'owner');return {role}}},inventoryMovementLine:{
-  findMany:async({where})=>{assert.equal(where.tenantId,'tenant');assert.equal(where.movement.tenantId,'tenant');assert.equal(where.movement.sourceType,'record-consumption');return records.filter(x=>!where.movement.sourceId||x.movement.sourceId===where.movement.sourceId)},
+  findMany:async({where})=>{historyScans++;assert.equal(where.tenantId,'tenant');assert.equal(where.movement.tenantId,'tenant');assert.equal(where.movement.sourceType,'record-consumption');return records.filter(x=>!where.movement.sourceId||x.movement.sourceId===where.movement.sourceId)},
   updateMany:async({where,data})=>{assert.equal(where.tenantId,'tenant');assert.equal(where.quantity,30);assert.equal(where.amount,40800);assert.equal(where.movement.sourceType,'record-consumption');assert.deepEqual(Object.keys(data).sort(),['amount','unitCost']);assert.equal(data.amount,480);assert.equal(data.unitCost,16);assert.equal(where.lineId,'line');Object.assign(saved,data);writes++;return {count:1}}
  },inventoryItem:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return [{id:'item',itemId:'X7A',name:'X7A',unit:'г'}]}},
  inventorySupplierOffer:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return [{...pack,inventoryItemId:'item'}]}},
  inventoryLot:{findMany:async({where})=>{assert.equal(where.tenantId,'tenant');return []}},
  $queryRaw:async()=>[]};
 const recovery=new RepairOwner({$transaction:async(fn,options)=>{mode=options.isolationLevel;return fn(db)}});
+const legacyPreview=await recovery.previewHistoricalCostRepair('tenant',{recordId:'record'},actor);
+assert.equal(legacyPreview.scannedCount,0);
+assert.equal(legacyPreview.changes.length,0);
+assert.equal(historyScans,0,'Old Professional record-open call never scans history');
 const preview=await recovery.previewHistoricalCostRepair('tenant',{recordId:''},actor);
 assert.equal(mode,'RepeatableRead');
 assert.equal(writes,0,'Preview cannot write');

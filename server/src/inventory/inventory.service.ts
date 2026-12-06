@@ -2805,10 +2805,18 @@ export class InventoryService {
   }
 
   async previewHistoricalCostRepair(tenantId: string, body: unknown, actor: { platformAccountId: string; role: string }) {
-    const recordId=text(objectValue(body).recordId);
+    const request=objectValue(body),recordId=text(request.recordId);
     return this.prisma.$transaction(async tx=>{
       const membership=await tx.membership.findUnique({where:{tenantId_platformAccountId:{tenantId,platformAccountId:actor.platformAccountId}}});
       if(membership?.role!=='OWNER')throw new ForbiddenException('Восстановление себестоимости доступно владельцу.');
+      // Old Professional versions ask for a repair preview on every record
+      // open. Preserve the wire contract without scanning or repricing history.
+      // An explicit repair is separate from the ordinary record read.
+      if(recordId && request.explicit !== true) {
+        const changes: AnyRecord[] = [], unresolved: AnyRecord[] = [];
+        const token=createHash('sha256').update(JSON.stringify({tenantId,recordId,changes,unresolved})).digest('hex');
+        return {recordId,token,changes,unresolved,scannedCount:0,beforeAmount:0,afterAmount:0};
+      }
       return this.historicalCostRepairPlan(tx,tenantId,recordId);
     },{isolationLevel:Prisma.TransactionIsolationLevel.RepeatableRead,timeout:60000});
   }
@@ -3000,7 +3008,15 @@ export class InventoryService {
       });
     }
 
-    const latestLot = [...(lots as AnyRecord[])].sort((left, right) => {
+    // Returns, stocktakes and other inbound movements are not new purchase prices.
+    const pricedReceiptLots = new Set<string>();
+    for (const [lineId, lotId] of inboundLotByLine) {
+      const line = lineById.get(lineId) as AnyRecord;
+      const receipt = movementById.get(line.inventoryMovementId) as AnyRecord;
+      if (receipt?.kind === 'RECEIPT' && line.costKnown !== false && lotById.get(lotId)?.costKnown !== false)
+        pricedReceiptLots.add(lotId);
+    }
+    const latestLot = (lots as AnyRecord[]).filter(lot => pricedReceiptLots.has(lot.id)).sort((left, right) => {
       const byFact = compareDates(right.receivedAt, left.receivedAt);
       if (byFact !== 0) return byFact;
       return compareDates(right.createdAt, left.createdAt);
@@ -3043,10 +3059,11 @@ export class InventoryService {
     const pricedConsumption = kind === 'CONSUMPTION' && !raw.historicalTransfer;
     if (pricedConsumption) {
       // Serialize new allocations and read the rate after the item lock.
-      for (const item of [...items].sort((a: AnyRecord, b: AnyRecord) => String(a.id).localeCompare(String(b.id)))) {
+      for (const item of [...items].sort((a: AnyRecord, b: AnyRecord) => String(a.itemId).localeCompare(String(b.itemId)))) {
         await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${item.id} AND "tenantId" = ${tenantId} FOR UPDATE`;
       }
-      const refreshed = await tx.inventoryItem.findMany({ where: { tenantId, itemId: { in: requestedIds } } });
+      const refreshed = await tx.inventoryItem.findMany({ where: { tenantId, itemId: { in: requestedIds }, archivedAt: null } });
+      if (refreshed.length !== requestedIds.length) throw new BadRequestException('Одна из позиций склада не найдена');
       for (const item of refreshed) itemById.set(item.itemId, item);
     }
     applyMovementQuantityUnits(lines, items as AnyRecord[]);
@@ -3174,7 +3191,9 @@ export class InventoryService {
         // Purchase quantities and costs are always expressed in this item's stock unit.
         // User-supplied actual cost wins; the selected offer supplies only a default.
         const offerUnitPrice = offer ? supplierOfferUnitPrice(offer) : null;
-        const unitCost = line.unitCost ?? offerUnitPrice ?? (raw.historicalTransfer ? 0 : decimalNumber(item.lastPurchasePrice));
+        const receiptRate = line.unitCost ?? offerUnitPrice ?? (raw.historicalTransfer || item.lastPurchasePrice == null ? null : Number(item.lastPurchasePrice));
+        const knownReceiptRate = receiptRate != null && Number.isFinite(receiptRate) && receiptRate >= 0;
+        const unitCost = knownReceiptRate ? (receiptRate ?? 0) : 0;
         const packSize = offer?.unitsPerOffer == null ? null : decimalNumber(offer.unitsPerOffer);
         const offeredListPrice = offer?.listPrice == null || packSize == null || packSize <= 0
           ? null : decimalNumber(offer.listPrice) / packSize;
@@ -3190,7 +3209,7 @@ export class InventoryService {
             position,
             direction: 'IN',
             storageLocationId: line.storageLocationId,
-            costKnown: !raw.historicalTransfer || line.unitCost != null,
+            costKnown: knownReceiptRate,
             quantity: line.quantity,
             unitCost,
             amount: line.quantity * unitCost,
@@ -3205,7 +3224,7 @@ export class InventoryService {
             tenantId,
             lotId: randomUUID(),
             inventoryItemId: item.id,
-            costKnown: !raw.historicalTransfer || line.unitCost != null,
+            costKnown: knownReceiptRate,
             quantityReceived: line.quantity,
             quantityRemaining: line.quantity,
             unitCost,
@@ -3228,6 +3247,28 @@ export class InventoryService {
             amount: line.quantity * unitCost,
           },
         });
+        if (kind === 'RECEIPT' && !raw.historicalTransfer) {
+          const laterOut = await tx.inventoryMovementLine.findFirst({
+            where: { tenantId, inventoryItemId: item.id, direction: 'OUT',
+              movement: { tenantId, occurredAt: { gte: movement.occurredAt } } },
+            select: { id: true },
+          });
+          if (!laterOut) {
+            if (knownReceiptRate) {
+              const laterReceipt = await tx.inventoryMovementLine.findFirst({
+                where: { tenantId, inventoryItemId: item.id, direction: 'IN', costKnown: true,
+                  movement: { tenantId, kind: 'RECEIPT', occurredAt: { gt: movement.occurredAt } } },
+                select: { id: true },
+              });
+              if (!laterReceipt) {
+                await tx.inventoryItem.update({ where: { id: item.id }, data: { lastPurchasePrice: unitCost } });
+                item.lastPurchasePrice = unitCost;
+              }
+            }
+            // An appended receipt already created its physical lot; no rebuild.
+            affectedInternalIds.delete(item.id);
+          }
+        }
         continue;
       }
 
