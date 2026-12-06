@@ -97,13 +97,13 @@ try {
     // A dated catalog changes valuation for that date, not the physical or acquisition ledger.
     const revised=await makeCatalog('2012-01-01',4,900,true);
     await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_catalog_periods(${tenantId},${revised.list.id})) AS periods`;
-    assert.equal(Number((await lineFor(importedMovement)).amount),22.2);
+    assert.equal(Number((await lineFor(importedMovement)).amount),27,'Changed period materializes affected saved expense');
     await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:'tube',quantity:3,occurredAt:'2012-03-01T12:00:00Z',recordId:'old-visit',procedureKey:'dye'},historicalImport,tx);
-    assert.equal(Number((await lineFor(importedMovement)).amount),22.2,'Repeat import preserves the frozen amount');
+    assert.equal(Number((await lineFor(importedMovement)).amount),27,'Repeat import preserves the materialized amount');
     assert.equal(Number((await load()).baseUnitPrice),12);
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01'),true),9);
     const revisedView=await transactionalService.recordConsumptionCosts(tenantId,'old-visit');
-    assert.equal(revisedView.total,27,'Opening a visit reads revised period, not stored movement money');
+    assert.equal(revisedView.total,27,'Opening a visit reads the already materialized corrected amount');
     const datedQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2012-03-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
     assert.equal(datedQuote.rows[0].amount,27);
     const earliestQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2000-01-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
