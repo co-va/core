@@ -56,30 +56,34 @@ const costingJs=costingSource.slice(startCost,endCost).replace('private async ',
 const CostOwner=new Function('return class { '+costingJs+' }')();
 const owner=new CostOwner();
 let historicalReads=0;
-const periods=[{date:'2012-01-01',unitCost:7.4},{date:'2012-07-01',unitCost:8},{date:'2026-12-06',unitCost:12}];
+let periods=[{date:'2012-01-01',unitCost:7.4},{date:'2012-07-01',unitCost:8},{date:'2026-12-06',unitCost:12}];
 const dbCost={inventoryUnitCostPeriod:{findFirst:async({where,orderBy})=>{
   historicalReads++;
   assert.equal(where.tenantId,'test-tenant');
   assert.equal(where.inventoryItemId,'test-item');
-  assert.equal(orderBy.effectiveFrom,'desc');
-  return periods.filter(x=>x.date<=where.effectiveFrom.lte.toISOString().slice(0,10)).at(-1)||null;
+  assert.deepEqual(where.unitCost,{not:null});
+  const valid=periods.filter(x=>x.unitCost!=null&&(!where.effectiveFrom||x.date<=where.effectiveFrom.lte.toISOString().slice(0,10)));
+  return (orderBy.effectiveFrom==='desc'?valid.at(-1):valid[0])||null;
 }}};
 const rate=(value,historical=false,date='2012-03-01')=>owner.consumptionUnitCostInTx(dbCost,'test-tenant',{id:'test-item',baseUnitPrice:value},new Date(date+'T00:00:00Z'),historical);
-assert.equal(await rate(12),12);
-assert.equal(3*await rate(12),36);
-assert.equal(30*await rate(16),480);
+assert.equal(await rate(99,false,'2026-12-07'),12);
+assert.equal(await rate(99,true,'2012-03-01'),7.4);
+assert.equal(await rate(99,true,'2012-06-30'),7.4);
+assert.equal(await rate(99,true,'2012-07-01'),8);
+assert.equal(await rate(99,true,'2012-12-31'),8);
+assert.equal(await rate(99,true,'2011-12-31'),7.4,'First known rate covers all earlier dates');
+assert.equal(await rate(99,false,'2050-12-31'),12,'Latest known rate extends forward');
+periods=[{date:'2026-12-06',unitCost:16}];
+assert.equal(await rate(1360,true,'2012-01-01'),16,'One price applies before its import');
+assert.equal(30*await rate(1360,false,'2026-12-06'),480);
+periods.push({date:'2026-12-07',unitCost:null});
+assert.equal(await rate(1360,false,'2026-12-08'),16,'Missing price does not end a known period');
+periods=[];
 assert.equal(await rate(null),null);
 assert.equal(await rate(0),0);
-assert.equal(historicalReads,0,'Current expense must never look up historical periods');
-assert.equal(await rate(12,true),7.4);
-assert.equal(await rate(12,true,'2012-06-30'),7.4);
-assert.equal(await rate(12,true,'2012-07-01'),8);
-assert.equal(await rate(99,true,'2012-12-31'),8,'Current price does not change saved periods');
-assert.equal(await rate(12,true,'2011-12-31'),12,'No historical period: current rate');
-assert.equal(await rate(null,true,'2011-12-31'),null);
 assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
 assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
-console.log('PASS: one stored rate, current cost multiplication, historical catalog period only on backdate, null distinct from zero');
+console.log('PASS: one price timeline for every date, earliest and latest extension, missing and zero rates');
 
 // Execute the actual historical recovery methods, including the saved 40800 -> 480 case.
 const repairJs=readFileSync('server/src/inventory/inventory-cost-repair.ts','utf8')
