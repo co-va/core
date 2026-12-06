@@ -1,0 +1,39 @@
+name: Warehouse rebuild / paired storage tests
+on:
+  push:
+    branches: [warehouse-rebuild-20261206]
+permissions:
+  contents: read
+jobs:
+  warehouse-paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start disposable database and Core
+        run: docker compose -f docker-compose.staging.yml up -d --build db backend
+      - name: Wait for test database and migrations
+        run: |
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then exit 0; fi
+            sleep 2
+          done
+          docker compose -f docker-compose.staging.yml logs db backend
+          exit 1
+      - name: Test real Professional unit writes through storage-only Core API
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidate="$(mktemp -d)"
+          trap 'rm -rf "$candidate"' EXIT
+          git -C "$candidate" init -q
+          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 2752ce475d112238fe987a7fce1f41ff30508322
+          git -C "$candidate" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$candidate" rev-parse HEAD)" = "2752ce475d112238fe987a7fce1f41ff30508322"
+          cid="$(docker compose -f docker-compose.staging.yml ps -q backend)"
+          docker exec "$cid" mkdir -p /app/server/professional-candidate
+          docker cp "$candidate/backend" "$cid:/app/server/professional-candidate/backend"
+          docker compose -f docker-compose.staging.yml exec -T -e WAREHOUSE_ISOLATED_TEST=1 backend node scripts/check-warehouse-storage-rebuild.mjs
+      - name: Destroy disposable database
+        if: always()
+        run: docker compose -f docker-compose.staging.yml down -v

@@ -15,6 +15,7 @@ import { AuxiliaryStateModule } from './auxiliary-state/auxiliary-state.module';
 import { FinanceModule } from './finance/finance.module';
 import { LoyaltyModule } from './loyalty/loyalty.module';
 import { InventoryModule } from './inventory/inventory.module';
+import { WarehouseStorageModule } from './warehouse-storage/warehouse-storage.module';
 import { HistoryModule } from './history/history.module';
 import { NotificationModule } from './notification/notification.module';
 import { CommunicationModule } from './communication/communication.module';
@@ -40,6 +41,7 @@ import { NoteModule } from './note/note.module';
     FinanceModule,
     LoyaltyModule,
     InventoryModule,
+    WarehouseStorageModule,
     HistoryModule,
     NotificationModule,
     CommunicationModule,
