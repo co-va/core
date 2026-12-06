@@ -2199,13 +2199,13 @@ export class InventoryService {
       if (!post && (item.archivedAt || item.canConsume === false)) throw new BadRequestException('Товар недоступен для расхода: ' + item.name);
     }
     if (!post) return templates;
-    const previous = new Map<string, { procedureId: string; itemId: string; amount: number; unitCost: number }>();
+    const previous = new Map<string, { procedureId: string; itemId: string; amount: number; unitCost: number | null }>();
     const dates = new Map<string, Date>();
     for (const m of movements) for (const line of m.lines) {
       const procedureId = text(m.procedureKey), itemId = text(line.item?.itemId);
       if (!dates.has(procedureId)) dates.set(procedureId, m.occurredAt);
       const key = keyOf(procedureId, itemId);
-      const entry = previous.get(key) || { procedureId, itemId, amount: 0, unitCost: decimalNumber(line.unitCost) };
+      const entry = previous.get(key) || { procedureId, itemId, amount: 0, unitCost: line.costKnown === false ? null : decimalNumber(line.unitCost) };
       entry.amount += (line.direction === 'OUT' ? 1 : -1) * decimalNumber(line.quantity);
       previous.set(key, entry);
     }
@@ -2224,7 +2224,7 @@ export class InventoryService {
       const item = byId.get(row.itemId)!;
       if (delta > 0 && (item.archivedAt || item.canConsume === false)) throw new BadRequestException('Товар недоступен для расхода: ' + item.name);
       const group = changes.get(row.procedureId) || { adds: [], returns: [], occurredAt: dates.get(row.procedureId) || date };
-      if (delta > 0) group.adds.push({ itemId: row.itemId, quantity: delta });
+      if (delta > 0) group.adds.push({ itemId: row.itemId, quantity: delta, unitCost: old?.unitCost ?? null });
       else group.returns.push({ itemId: row.itemId, quantity: -delta, direction: 'IN', unitCost: old?.unitCost ?? null });
       changes.set(row.procedureId, group);
     }
@@ -2234,7 +2234,7 @@ export class InventoryService {
       if (group.returns.length) await this.createMovementInTx(tx, tenantId, { ...metadata, kind: 'CORRECTION',
         note: 'Корректировка расхода по записи', lines: group.returns }, { allowRecordConsumption: true });
       if (group.adds.length) await this.createMovementInTx(tx, tenantId, { ...metadata, kind: 'CONSUMPTION',
-        note: 'Расход по записи', lines: group.adds }, { allowRecordConsumption: true, historicalConsumption: day < today });
+        note: 'Расход по записи', lines: group.adds }, { allowRecordConsumption: true, historicalConsumption: day < today, consumptionDay: day });
     }
     return templates;
   }
@@ -2728,26 +2728,37 @@ export class InventoryService {
     if (!Number.isFinite(quantity) || quantity <= 0) throw new BadRequestException('Количество имеет неверный формат');
     if (!input.occurredAt) throw new BadRequestException('Не указана дата складского движения');
     const existing = await tx.inventoryMovement.findFirst({ where: { tenantId, movementId }, include: { lines: true } });
+    const importedDate = new Date(input.occurredAt);
+    if (!Number.isFinite(importedDate.getTime())) throw new BadRequestException('Некорректная дата складского движения');
+    const oldLine = existing?.lines?.length === 1 ? existing.lines[0] : null;
+    const sameDay = existing && new Date(existing.occurredAt).toISOString().slice(0,10) === importedDate.toISOString().slice(0,10);
+    // Explicit imported rates and frozen rates from a previous import win.
+    const importedRate = input.unitCost != null ? input.unitCost
+      : input.kind === 'CONSUMPTION' && text(input.direction).toUpperCase() !== 'IN'
+        ? oldLine && sameDay
+          ? oldLine.costKnown === false ? null : Number(oldLine.unitCost)
+          : await this.consumptionUnitCostInTx(tx, tenantId, item, importedDate, true)
+        : null;
     const raw = { ...input, movementId, historicalTransfer: true, lines: [{ itemId: item.itemId, quantity,
-      unitCost: input.unitCost, listPrice: input.listPrice, discountPercent: input.discountPercent, supplier: input.supplier, direction:input.direction, expectedQuantity:input.expectedQuantity,actualQuantity:input.actualQuantity, containerDelta:input.containerDelta, expectedContainerCount:input.expectedContainerCount, actualContainerCount:input.actualContainerCount }] };
+      unitCost: importedRate, listPrice: input.listPrice, discountPercent: input.discountPercent, supplier: input.supplier, direction:input.direction, expectedQuantity:input.expectedQuantity,actualQuantity:input.actualQuantity, containerDelta:input.containerDelta, expectedContainerCount:input.expectedContainerCount, actualContainerCount:input.actualContainerCount }] };
     if (!existing) {
       if (targetId && !initialStock) throw new NotFoundException('Перенесённое складское движение не найдено');
       await this.createMovementInTx(tx, tenantId, raw);
     } else {
       if (existing.lines.length !== 1 || existing.lines[0].inventoryItemId !== item.id || existing.kind !== input.kind) throw new BadRequestException('Позиция или тип движения не совпадает с ID переноса');
       const line = existing.lines[0];
-      const known = input.unitCost != null;
+      const known = importedRate != null;
       const allocations = await tx.inventoryMovementAllocation.findMany({ where: { inventoryMovementLineId: line.id } });
       await tx.inventoryMovement.update({ where: { id: existing.id }, data: { occurredAt: new Date(input.occurredAt),
         personKey: text(input.personKey), personUei: text(input.personUei), recordId: text(input.recordId),
         procedureKey: text(input.procedureKey), workplaceKey: text(input.workplaceKey), note: text(input.note) } });
-      await tx.inventoryMovementLine.update({ where: { id: line.id }, data: { quantity, costKnown: known, unitCost: input.unitCost ?? 0, amount: quantity * (input.unitCost ?? 0) } });
+      await tx.inventoryMovementLine.update({ where: { id: line.id }, data: { quantity, costKnown: known, unitCost: importedRate ?? 0, amount: quantity * (importedRate ?? 0) } });
       if (line.direction === 'IN') for (const allocation of allocations) {
         const lot = await tx.inventoryLot.findUnique({ where: { id: allocation.inventoryLotId } });
-        await tx.inventoryMovementAllocation.update({ where: { id: allocation.id }, data: { quantity, unitCost: input.unitCost ?? 0, amount: quantity * (input.unitCost ?? 0) } });
+        await tx.inventoryMovementAllocation.update({ where: { id: allocation.id }, data: { quantity, unitCost: importedRate ?? 0, amount: quantity * (importedRate ?? 0) } });
         if (lot) await tx.inventoryLot.update({ where: { id: lot.id }, data: { quantityReceived: quantity,
           quantityRemaining: Math.max(0, Number(lot.quantityRemaining) + quantity - Number(line.quantity)),
-          costKnown: known, unitCost: input.unitCost ?? 0, receivedAt: new Date(input.occurredAt) } });
+          costKnown: known, unitCost: importedRate ?? 0, receivedAt: new Date(input.occurredAt) } });
       }
     }
     await this.rebuildItemCostingInTx(tx,tenantId,item.id,true);
@@ -2852,17 +2863,17 @@ export class InventoryService {
     },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable,maxWait:10000,timeout:120000});
   }
 
-  // Current consumption has one price: the stored rate on the card.
-  // Only a genuinely backdated entry may read the last actual historical receipt.
+  // Current expense reads the card. Historical expense reads one saved
+  // period (start inclusive, next start exclusive). Neither computes pack prices.
   private async consumptionUnitCostInTx(tx: Tx, tenantId: string, item: AnyRecord, occurredAt: Date, historical: boolean) {
     if (historical) {
-      const receipt = await tx.inventoryMovementLine.findFirst({
-        where: { tenantId, inventoryItemId: item.id, direction: 'IN', costKnown: true,
-          quantity: { gt: 0 }, movement: { tenantId, kind: 'RECEIPT', occurredAt: { lte: occurredAt } } },
-        orderBy: [{ movement: { occurredAt: 'desc' } }, { createdAt: 'desc' }],
+      const day = new Date(occurredAt.toISOString().slice(0,10) + 'T00:00:00.000Z');
+      const period = await tx.inventoryUnitCostPeriod.findFirst({
+        where: { tenantId, inventoryItemId: item.id, effectiveFrom: { lte: day } },
+        orderBy: { effectiveFrom: 'desc' },
         select: { unitCost: true },
       });
-      if (receipt?.unitCost != null) return Number(receipt.unitCost);
+      if (period?.unitCost != null) return Number(period.unitCost);
     }
     const rate = item.baseUnitPrice == null ? null : Number(item.baseUnitPrice);
     return rate != null && Number.isFinite(rate) && rate >= 0 ? rate : null;
@@ -3030,7 +3041,7 @@ export class InventoryService {
   }
 
   private async createMovementInTx(tx: Tx, tenantId: string, raw: AnyRecord,
-    options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; historicalConsumption?: boolean } = {}) {
+    options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; historicalConsumption?: boolean; consumptionDay?: string } = {}) {
     // The generic movement endpoint cannot impersonate a purchase receipt.
     // The Purchase Order owner alone authorizes this source in its transaction.
     if (text(raw.sourceType) === 'inventory-purchase-order' && !options.allowPurchaseOrderReceipt) {
@@ -3273,7 +3284,7 @@ export class InventoryService {
       }
 
       const consumptionRate = pricedConsumption
-        ? await this.consumptionUnitCostInTx(tx, tenantId, item, movement.occurredAt, historicalConsumption)
+        ? (options.allowRecordConsumption && line.unitCost != null ? line.unitCost : await this.consumptionUnitCostInTx(tx, tenantId, item, options.consumptionDay ? new Date(options.consumptionDay + 'T00:00:00.000Z') : movement.occurredAt, historicalConsumption))
         : null;
       const outgoingRate = raw.historicalTransfer ? line.unitCost : consumptionRate;
       const out = await tx.inventoryMovementLine.create({

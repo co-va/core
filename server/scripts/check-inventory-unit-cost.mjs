@@ -22,6 +22,28 @@ try {
     assert.equal(Number((await load()).baseUnitPrice),15.6322);
     await tx.inventoryItem.update({where:{id:card.id},data:{grossWeight:100}});
     const old = new Date(Date.now()-86400000*5);
+    // Archived catalog prices are independent of current purchase/discount.
+    const supplier = await tx.inventoryCounterparty.create({data:{tenantId,name:'Catalog supplier'}});
+    const makeCatalog = async (date,revision,price,historicalOnly) => {
+      const list = await tx.inventoryCounterpartyPriceList.create({data:{tenantId,counterpartyId:supplier.id,
+        revision,filename:'catalog.xlsx',format:'xlsx',sha256:'catalog-'+revision,sourceFile:Buffer.from('test'),
+        effectiveFrom:new Date(date+'T00:00:00Z'),historicalOnly}});
+      const row = await tx.inventoryCounterpartyCatalogItem.create({data:{tenantId,priceListId:list.id,
+        position:1,name:'Tube',supplierSku:'same-article',actualPrice:price,unit:'г',packageQuantity:100}});
+      return {list,row};
+    };
+    const current=await makeCatalog(new Date().toISOString().slice(0,10),1,1360,false);
+    await tx.inventorySupplierOffer.update({where:{id:offer.id},data:{counterpartyId:supplier.id,catalogItemId:current.row.id,supplierSku:'same-article'}});
+    const archive=await makeCatalog('2012-01-01',2,740,true);
+    const archive2=await makeCatalog('2012-07-01',3,800,true);
+    for(const version of [archive,archive2])
+      await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_catalog_periods(${tenantId},${version.list.id})) AS periods`;
+    assert.equal(Number((await load()).baseUnitPrice),16,'Archived imports cannot overwrite current card');
+    const frozen=await tx.inventoryUnitCostPeriod.findMany({where:{tenantId,inventoryItemId:card.id,effectiveFrom:{lt:new Date('2013-01-01')}}});
+    assert.deepEqual(frozen.sort((a,b)=>a.effectiveFrom-b.effectiveFrom).map(x=>Number(x.unitCost)),[7.4,8]);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-06-30'),true),7.4);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-07-01'),true),8);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2011-12-31'),true),16);
     const now = new Date();
     await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',occurredAt:old.toISOString(),lines:[{itemId:'tube',quantity:85,unitCost:10}]});
     const expense = (quantity, date, historical=false) => service.createMovementInTx(tx,tenantId,{
@@ -34,11 +56,16 @@ try {
     assert.equal(Number((await tx.inventoryLot.findFirst({where:{tenantId,inventoryItemId:card.id}})).quantityRemaining),82);
     await tx.inventorySupplierOffer.update({where:{id:offer.id},data:{actualPrice:1020}});
     assert.equal(Number((await load()).baseUnitPrice),12);
+    const historicalImport=await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:'tube',quantity:3,occurredAt:'2012-03-01T12:00:00Z'},'',tx);
+    const importedMovement=await tx.inventoryMovement.findFirst({where:{tenantId,movementId:historicalImport}});
+    assert.equal(Number((await lineFor(importedMovement)).unitCost),7.4);
+    assert.equal(Number((await lineFor(importedMovement)).amount),22.2);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01'),true),7.4);
     const second=await expense(3,new Date(now.getTime()+1));
     assert.equal(Number((await lineFor(second)).amount),36);
     assert.equal(Number((await lineFor(first)).amount),48);
     const earlier=await expense(2,new Date(old.getTime()+1000),true);
-    assert.equal(Number((await lineFor(earlier)).amount),20);
+    assert.equal(Number((await lineFor(earlier)).amount),16,'The applicable saved 2012 catalog rate is 8 until superseded');
     assert.equal(Number((await lineFor(first)).amount),48,'Physical chronology rebuild must not change saved consumption');
     assert.equal(Number((await lineFor(second)).amount),36);
     assert.equal(Number((await tx.inventoryLot.findFirst({where:{tenantId,inventoryItemId:card.id}})).quantityRemaining),77);

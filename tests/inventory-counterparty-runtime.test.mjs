@@ -33,7 +33,9 @@ const findCompanies = async ({ where }) => companies.filter(row => row.tenantId 
     String(where.name.equals).toLocaleLowerCase('ru-RU')));
 const priceListRepository = {
   findFirst: async ({ where } = {}) => {
-    const scoped = lists.filter(row => !where?.counterpartyId || row.counterpartyId === where.counterpartyId);
+    const scoped = lists.filter(row => (!where?.counterpartyId || row.counterpartyId === where.counterpartyId)
+      && (where?.historicalOnly === undefined || Boolean(row.historicalOnly) === where.historicalOnly)
+      && (!where?.effectiveFrom || String(row.effectiveFrom) === String(where.effectiveFrom)));
     if (where?.sha256) return scoped.find(row => row.sha256 === where.sha256) || null;
     if (where?.parserStatus) return scoped.filter(row => row.parserStatus === where.parserStatus).at(-1) || null;
     return scoped.at(-1) || null;

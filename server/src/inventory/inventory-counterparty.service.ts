@@ -54,6 +54,15 @@ function plain(value: unknown): string {
   }
   return String(value).trim();
 }
+function catalogEffectiveDate(value: unknown): Date {
+  const today = new Date().toISOString().slice(0,10);
+  const day = plain(value) || today;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new BadRequestException('Укажите дату начала действия каталога.');
+  const result = new Date(day + 'T00:00:00.000Z');
+  if (!Number.isFinite(result.getTime()) || result.toISOString().slice(0,10)!==day || day>today)
+    throw new BadRequestException('Некорректная дата начала действия каталога.');
+  return result;
+}
 function normal(value: unknown) {
   return plain(value).toLocaleLowerCase('ru-RU').replace(/[.,:;()№*/\\-]/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -293,7 +302,7 @@ export class InventoryCounterpartyService {
 
   private async latestCatalogInTx(tx: any, tenantId: string, id: string) {
     const latest = await tx.inventoryCounterpartyPriceList.findFirst({
-      where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
+      where: { tenantId, counterpartyId: id, parserStatus: 'READY', historicalOnly: false },
       orderBy: { revision: 'desc' }, select: { id: true },
     });
     if (!latest) throw new NotFoundException('Ассортимент не найден.');
@@ -327,7 +336,7 @@ export class InventoryCounterpartyService {
     return this.prisma.inventoryCounterparty.findMany({
       where: { tenantId, archivedAt: null }, orderBy: { name: 'asc' },
       include: { priceLists: { select: { id: true, revision: true, filename: true, format: true,
-        parserStatus: true, createdAt: true, _count: { select: { rows: true } } }, orderBy: { revision: 'desc' } } },
+        parserStatus: true, createdAt: true, effectiveFrom: true, historicalOnly: true, _count: { select: { rows: true } } }, orderBy: [{ historicalOnly: 'asc' }, { revision: 'desc' }] } },
     });
   }
   async create(tenantId: string, input: Record<string, unknown>) {
@@ -368,7 +377,7 @@ export class InventoryCounterpartyService {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}),hashtext(${id}))) AS guard`;
       await tx.inventoryCounterparty.updateMany({ where: { tenantId, id, archivedAt: null }, data: changes });
       const latest = await tx.inventoryCounterpartyPriceList.findFirst({
-        where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
+        where: { tenantId, counterpartyId: id, parserStatus: 'READY', historicalOnly: false },
         orderBy: { revision: 'desc' }, select: { id: true },
       });
       if (!latest) return;
@@ -455,7 +464,7 @@ export class InventoryCounterpartyService {
       throw new BadRequestException('Не указано действие');
     return this.prisma.$transaction(async tx => {
       const latest = await tx.inventoryCounterpartyPriceList.findFirst({
-        where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
+        where: { tenantId, counterpartyId: id, parserStatus: 'READY', historicalOnly: false },
         orderBy: { revision: 'desc' }, select: { id: true },
       });
       if (!latest) throw new NotFoundException('Ассортимент не найден');
@@ -470,23 +479,25 @@ export class InventoryCounterpartyService {
   }
 
   private async saveParsedInTx(tx: any, tenantId: string, id: string,
-    file: SupplierFile, parsed: Parsed, company: { name: string; discountPercent?: unknown }) {
+    file: SupplierFile, parsed: Parsed, company: { name: string; discountPercent?: unknown }, effectiveFrom = catalogEffectiveDate(undefined)) {
     const hash = createHash('sha256').update(file.buffer).digest('hex');
+    // Backdated uploads add historical catalog evidence, never today's offer.
+    const historicalOnly = effectiveFrom.toISOString().slice(0,10) < new Date().toISOString().slice(0,10);
 
       const identityLock=`inventory-order:${tenantId}`;
       await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
       const duplicate = await tx.inventoryCounterpartyPriceList.findFirst({
-        where: { tenantId, counterpartyId: id, sha256: hash },
+        where: { tenantId, counterpartyId: id, sha256: hash, historicalOnly, ...(historicalOnly ? { effectiveFrom } : {}) },
         select: { id: true, revision: true, parserStatus: true },
       });
       if (duplicate) return { ...duplicate, duplicate: true };
       const last = await tx.inventoryCounterpartyPriceList.findFirst({
         where: { tenantId, counterpartyId: id }, orderBy: { revision: 'desc' }, select: { revision: true },
       });
-      const previousReady = parsed.status === 'READY'
+      const previousReady = parsed.status === 'READY' && !historicalOnly
         ? await tx.inventoryCounterpartyPriceList.findFirst({
-            where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
+            where: { tenantId, counterpartyId: id, parserStatus: 'READY', historicalOnly: false },
             orderBy: { revision: 'desc' }, select: { id: true },
           }) : null;
       const prior = previousReady ? await tx.inventoryCounterpartyCatalogItem.findMany({
@@ -497,7 +508,7 @@ export class InventoryCounterpartyService {
       const list = await tx.inventoryCounterpartyPriceList.create({
         data: { tenantId, counterpartyId: id, revision: (last?.revision || 0) + 1,
           filename: file.originalname.slice(0, 250), format: parsed.format, sha256: hash,
-          parserStatus: parsed.status, terms: parsed.terms || '', sourceFile: Uint8Array.from(file.buffer) },
+          parserStatus: parsed.status, terms: parsed.terms || '', sourceFile: Uint8Array.from(file.buffer), effectiveFrom, historicalOnly },
       });
       for (let i = 0; i < parsed.rows.length; i += 500) {
         await tx.inventoryCounterpartyCatalogItem.createMany({
@@ -507,7 +518,7 @@ export class InventoryCounterpartyService {
       }
       // Only a unique, compatible supplier article can inherit an existing
       // confirmed offer. Never overwrite an old offer on a barcode conflict.
-      if (parsed.status === 'READY') {
+      if (parsed.status === 'READY' && !historicalOnly) {
         const [catalogRows, linkedOffers] = await Promise.all([
           tx.inventoryCounterpartyCatalogItem.findMany({
             where: {tenantId,priceListId:list.id,excludedAt:null},
@@ -570,8 +581,10 @@ export class InventoryCounterpartyService {
           await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,undefined,true,true);
         }
       }
+      if (parsed.status === 'READY')
+        await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_catalog_periods(${tenantId}, ${list.id})) AS periods`;
       return { id: list.id, revision: list.revision, parserStatus: list.parserStatus,
-        count: parsed.rows.length, errors: parsed.errors };
+        effectiveFrom, historicalOnly, count: parsed.rows.length, errors: parsed.errors };
   }
 
   async previewGlobal(tenantId: string, file: SupplierFile) {
@@ -599,7 +612,7 @@ export class InventoryCounterpartyService {
   }
 
   async importGlobal(tenantId: string, file: SupplierFile,
-    options: { counterpartyId?: string; name?: string; confirmedPdf?: boolean } = {}) {
+    options: { counterpartyId?: string; name?: string; confirmedPdf?: boolean; effectiveFrom?: string } = {}) {
     await this.requireAccess(tenantId);
     const parsed = await this.parsed(file);
     const selectedId = plain(options.counterpartyId);
@@ -643,19 +656,19 @@ export class InventoryCounterpartyService {
       if (parsed.supplierName && normal(company.name) !== normal(parsed.supplierName))
         throw new BadRequestException('В файле указан другой поставщик: ' + parsed.supplierName +
           '. Выберите его или исправьте файл.');
-      const imported = await this.saveParsedInTx(tx, tenantId, company.id, file, parsed, company);
+      const imported = await this.saveParsedInTx(tx, tenantId, company.id, file, parsed, company, catalogEffectiveDate(options.effectiveFrom));
       return { ...imported, counterpartyId: company.id, counterpartyName: company.name, createdCompany };
     }, { timeout: 60000 });
   }
 
-  async import(tenantId: string, id: string, file: SupplierFile, confirmedPdf = false) {
+  async import(tenantId: string, id: string, file: SupplierFile, confirmedPdf = false, effectiveFrom?: string) {
     await this.requireAccess(tenantId);
     const company = await this.company(tenantId, id);
     const parsed = await this.parsed(file);
     if (parsed.format === 'pdf' && parsed.status === 'READY' && !confirmedPdf)
       throw new BadRequestException('Перед импортом PDF проверьте распознанные строки в предпросмотре');
     return this.prisma.$transaction(tx =>
-      this.saveParsedInTx(tx, tenantId, id, file, parsed, company), { timeout: 45000 });
+      this.saveParsedInTx(tx, tenantId, id, file, parsed, company, catalogEffectiveDate(effectiveFrom)), { timeout: 45000 });
   }
   async catalog(tenantId: string, id: string, search = '', skip = 0, excluded = false, requestedTake = 100) {
     await this.requireAccess(tenantId);
@@ -664,8 +677,8 @@ export class InventoryCounterpartyService {
     // keep their existing 100-row default and old endpoints stay compatible.
     const take = Math.max(1, Math.min(500, Math.trunc(Number(requestedTake) || 100)));
     const list = await this.prisma.inventoryCounterpartyPriceList.findFirst({
-      where: { tenantId, counterpartyId: id, parserStatus: 'READY' }, orderBy: { revision: 'desc' },
-      select: { id: true, revision: true, filename: true, createdAt: true },
+      where: { tenantId, counterpartyId: id, parserStatus: 'READY', historicalOnly: false }, orderBy: { revision: 'desc' },
+      select: { id: true, revision: true, filename: true, createdAt: true, effectiveFrom: true },
     });
     if (!list) return { priceList: null, count: 0, items: [], pageSize: take };
     const condition = { tenantId, priceListId: list.id,
@@ -823,7 +836,7 @@ export class InventoryCounterpartyService {
     await this.requireAccess(tenantId);
     await this.company(tenantId, id);
     const latest = await this.prisma.inventoryCounterpartyPriceList.findFirst({
-      where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
+      where: { tenantId, counterpartyId: id, parserStatus: 'READY', historicalOnly: false },
       orderBy: { revision: 'desc' }, select: { id: true },
     });
     if (!latest) return { count: 0, statuses: [] };
@@ -955,7 +968,7 @@ export class InventoryCounterpartyService {
       await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
       const latest = await tx.inventoryCounterpartyPriceList.findFirst({
-        where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
+        where: { tenantId, counterpartyId: id, parserStatus: 'READY', historicalOnly: false },
         orderBy: { revision: 'desc' }, select: { id: true },
       });
       if (!latest) throw new NotFoundException('Ассортимент не найден');
@@ -1112,6 +1125,7 @@ export class InventoryCounterpartyService {
       };
       await tx.inventoryItem.update({where:{id:item.id},data});
       Object.assign(item,data);
+      await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_item_catalog_periods(${tenantId}, ${item.id})) AS periods`;
       return {offerId,itemId:item.itemId,code:item.code};
   }
 }

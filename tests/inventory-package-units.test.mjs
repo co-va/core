@@ -56,25 +56,30 @@ const costingJs=costingSource.slice(startCost,endCost).replace('private async ',
 const CostOwner=new Function('return class { '+costingJs+' }')();
 const owner=new CostOwner();
 let historicalReads=0;
-const dbCost={inventoryMovementLine:{findFirst:async({where})=>{
+const periods=[{date:'2012-01-01',unitCost:7.4},{date:'2012-07-01',unitCost:8},{date:'2026-12-06',unitCost:12}];
+const dbCost={inventoryUnitCostPeriod:{findFirst:async({where,orderBy})=>{
   historicalReads++;
   assert.equal(where.tenantId,'test-tenant');
   assert.equal(where.inventoryItemId,'test-item');
-  assert.equal(where.movement.kind,'RECEIPT');
-  return {unitCost:10};
+  assert.equal(orderBy.effectiveFrom,'desc');
+  return periods.filter(x=>x.date<=where.effectiveFrom.lte.toISOString().slice(0,10)).at(-1)||null;
 }}};
-const rate=(value,historical=false,db=dbCost)=>owner.consumptionUnitCostInTx(db,'test-tenant',{id:'test-item',baseUnitPrice:value},new Date(),historical);
+const rate=(value,historical=false,date='2012-03-01')=>owner.consumptionUnitCostInTx(dbCost,'test-tenant',{id:'test-item',baseUnitPrice:value},new Date(date+'T00:00:00Z'),historical);
 assert.equal(await rate(12),12);
 assert.equal(3*await rate(12),36);
 assert.equal(30*await rate(16),480);
 assert.equal(await rate(null),null);
 assert.equal(await rate(0),0);
-assert.equal(historicalReads,0,'Current expense must never look up receipt history');
-assert.equal(await rate(12,true),10);
-assert.equal(await rate(12,true,{inventoryMovementLine:{findFirst:async()=>null}}),12);
+assert.equal(historicalReads,0,'Current expense must never look up historical periods');
+assert.equal(await rate(12,true),7.4);
+assert.equal(await rate(12,true,'2012-06-30'),7.4);
+assert.equal(await rate(12,true,'2012-07-01'),8);
+assert.equal(await rate(99,true,'2012-12-31'),8,'Current price does not change saved periods');
+assert.equal(await rate(12,true,'2011-12-31'),12,'No historical period: current rate');
+assert.equal(await rate(null,true,'2011-12-31'),null);
 assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
 assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
-console.log('PASS: one stored rate, current cost multiplication, historical receipt only on backdate, null distinct from zero');
+console.log('PASS: one stored rate, current cost multiplication, historical catalog period only on backdate, null distinct from zero');
 
 // Execute the actual historical recovery methods, including the saved 40800 -> 480 case.
 const repairJs=readFileSync('server/src/inventory/inventory-cost-repair.ts','utf8')
@@ -112,7 +117,7 @@ assert.equal(repair({},[{...pack,actualPrice:1355,unitsPerOffer:1000}],[],{...ba
 console.log('PASS: historical fallback recovery; 40800 -> 480, partial FIFO, existing valid cost, missing conversion, independent lot evidence, no blind rewrite');
 
 const recoveryStart=costingSource.indexOf('  private async historicalCostRepairPlan(');
-const recoveryEnd=costingSource.indexOf('  // Current consumption has one price:',recoveryStart);
+const recoveryEnd=costingSource.indexOf('  // Current expense reads the card.',recoveryStart);
 assert.ok(recoveryStart>=0&&recoveryEnd>recoveryStart);
 const recoveryJs=costingSource.slice(recoveryStart,recoveryEnd).replace('private async ','async ')
   .replace(/: \{ platformAccountId: string; role: string \}/g,'')

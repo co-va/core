@@ -1090,6 +1090,7 @@ model InventoryItem {
   lots           InventoryLot[]
   movementLines  InventoryMovementLine[]
   supplierOffers InventorySupplierOffer[]
+  unitCostPeriods InventoryUnitCostPeriod[]
   resourceProgress InventoryResourceProgress[]
   resourceEvents InventoryResourceEvent[]
   locationTargets InventoryLocationTarget[]
@@ -1220,6 +1221,17 @@ model InventoryCounterparty {
   priceLists InventoryCounterpartyPriceList[]
   @@index([tenantId, archivedAt, name])
 }
+model InventoryUnitCostPeriod {
+  id                String @id @default(cuid())
+  tenantId          String
+  inventoryItemId   String
+  effectiveFrom     DateTime @db.Date
+  unitCost          Decimal? @db.Decimal(14,4)
+  catalogId         String?
+  item InventoryItem @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
+  @@unique([tenantId, inventoryItemId, effectiveFrom], map: "InventoryUnitCostPeriod_item_date_key")
+}
+
 model InventoryCounterpartyPriceList {
   id String @id @default(cuid())
   tenantId String
@@ -1231,6 +1243,8 @@ model InventoryCounterpartyPriceList {
   parserStatus String @default("READY")
   terms String @default("")
   sourceFile Bytes @db.ByteA
+  effectiveFrom DateTime @default(dbgenerated("CURRENT_DATE")) @db.Date
+  historicalOnly Boolean @default(false)
   createdAt DateTime @default(now())
   counterparty InventoryCounterparty @relation(fields: [counterpartyId], references: [id], onDelete: Cascade)
   rows InventoryCounterpartyCatalogItem[]
