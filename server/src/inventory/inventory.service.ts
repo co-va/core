@@ -2292,9 +2292,6 @@ export class InventoryService {
     const day = text(record.date).slice(0,10), time = /^\d{2}:\d{2}$/.test(text(record.from)) ? text(record.from) : '12:00';
     const date = zonedDateTimeToDate(day + 'T' + time, workplace?.timeZone);
     if (!date || !Number.isFinite(date.getTime())) throw new BadRequestException('Дата записи не определена.');
-    const today = new Intl.DateTimeFormat('sv-SE', {
-      timeZone: workplace?.timeZone || 'UTC', year: 'numeric', month: '2-digit', day: '2-digit',
-    }).format(new Date());
     const changes = new Map<string, { adds: AnyRecord[]; returns: AnyRecord[]; occurredAt: Date }>();
     for (const key of new Set([...desired.keys(), ...previous.keys()])) {
       const after = desired.get(key), old = previous.get(key), row = after || old!;
@@ -2313,7 +2310,7 @@ export class InventoryService {
       if (group.returns.length) await this.createMovementInTx(tx, tenantId, { ...metadata, kind: 'CORRECTION',
         note: 'Корректировка расхода по записи', lines: group.returns }, { allowRecordConsumption: true });
       if (group.adds.length) await this.createMovementInTx(tx, tenantId, { ...metadata, kind: 'CONSUMPTION',
-        note: 'Расход по записи', lines: group.adds }, { allowRecordConsumption: true, historicalConsumption: day < today, consumptionDay: day });
+        note: 'Расход по записи', lines: group.adds }, { allowRecordConsumption: true, consumptionDay: day });
     }
     return templates;
   }
@@ -2816,7 +2813,7 @@ export class InventoryService {
       : input.kind === 'CONSUMPTION' && text(input.direction).toUpperCase() !== 'IN'
         ? oldLine && sameDay
           ? oldLine.costKnown === false ? null : Number(oldLine.unitCost)
-          : await this.consumptionUnitCostInTx(tx, tenantId, item, importedDate, true)
+          : await this.consumptionUnitCostInTx(tx, tenantId, item, importedDate)
         : null;
     const raw = { ...input, movementId, historicalTransfer: true, lines: [{ itemId: item.itemId, quantity,
       unitCost: importedRate, listPrice: input.listPrice, discountPercent: input.discountPercent, supplier: input.supplier, direction:input.direction, expectedQuantity:input.expectedQuantity,actualQuantity:input.actualQuantity, containerDelta:input.containerDelta, expectedContainerCount:input.expectedContainerCount, actualContainerCount:input.actualContainerCount }] };
@@ -2861,7 +2858,7 @@ export class InventoryService {
   }
 
   // Every expense uses one known rate on its effective date.
-  private async consumptionUnitCostInTx(tx: Tx, tenantId: string, item: AnyRecord, occurredAt: Date, _historical: boolean) {
+  private async consumptionUnitCostInTx(tx: Tx, tenantId: string, item: AnyRecord, occurredAt: Date) {
     const day=occurredAt.toISOString().slice(0,10);
     const rows=await tx.$queryRaw`SELECT inventory_cost_rate_at(${tenantId},${item.id},${day}::date) AS rate`;
     const value=rows[0]?.rate;
@@ -2939,7 +2936,7 @@ export class InventoryService {
 
     // Unallocated physical stock uses the one saved rate, never a maximum
     // of unrelated supplier pack quotes or a scan of historical prices.
-    const currentUnitCost = (await this.consumptionUnitCostInTx(tx,tenantId,item,new Date(),false))??0;
+    const currentUnitCost = (await this.consumptionUnitCostInTx(tx,tenantId,item,new Date()))??0;
 
     const chronological = [...(lines as AnyRecord[])].sort((left, right) => {
       const leftMovement = movementById.get(left.inventoryMovementId) as AnyRecord;
@@ -3031,7 +3028,7 @@ export class InventoryService {
   }
 
   private async createMovementInTx(tx: Tx, tenantId: string, raw: AnyRecord,
-    options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; historicalConsumption?: boolean; consumptionDay?: string } = {}) {
+    options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; consumptionDay?: string } = {}) {
     // The generic movement endpoint cannot impersonate a purchase receipt.
     // The Purchase Order owner alone authorizes this source in its transaction.
     if (text(raw.sourceType) === 'inventory-purchase-order' && !options.allowPurchaseOrderReceipt) {
@@ -3133,9 +3130,6 @@ export class InventoryService {
     });
 
     const affectedInternalIds = new Set<string>();
-    const historicalConsumption = options.historicalConsumption ?? (
-      new Date(movement.occurredAt).toISOString().slice(0, 10) < new Date().toISOString().slice(0, 10)
-    );
     for (let position = 0; position < lines.length; position += 1) {
       const line = lines[position];
       const item = itemById.get(line.itemId) as AnyRecord;
@@ -3274,7 +3268,7 @@ export class InventoryService {
       }
 
       const consumptionRate = pricedConsumption
-        ? (options.allowRecordConsumption && line.unitCost != null ? line.unitCost : await this.consumptionUnitCostInTx(tx, tenantId, item, options.consumptionDay ? new Date(options.consumptionDay + 'T00:00:00.000Z') : movement.occurredAt, historicalConsumption))
+        ? (options.allowRecordConsumption && line.unitCost != null ? line.unitCost : await this.consumptionUnitCostInTx(tx, tenantId, item, options.consumptionDay ? new Date(options.consumptionDay + 'T00:00:00.000Z') : movement.occurredAt))
         : null;
       const outgoingRate = raw.historicalTransfer ? line.unitCost : consumptionRate;
       const out = await tx.inventoryMovementLine.create({
