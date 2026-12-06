@@ -1,3 +1,5 @@
+import { canonicalInventoryUnit } from './inventory-usage';
+
 // Prices for supplier offers are for one purchasable pack; stock quantities are in item.unit.
 // This module deliberately has no Nest/Prisma dependency so price rules can be tested in isolation.
 type PriceValue = number | string | null | undefined;
@@ -14,6 +16,12 @@ type OfferPrice = {
 type ItemPrice = {
   referencePrice?: PriceValue;
   packageQuantity?: PriceValue;
+  unit?: string | null;
+  receiptUnit?: string | null;
+  nominalUnit?: string | null;
+  nominalQuantity?: PriceValue;
+  grossWeight?: PriceValue;
+  tareWeight?: PriceValue;
   primaryOfferId?: string | null;
 };
 
@@ -58,10 +66,21 @@ export function supplierOfferUnitPrice(offer: OfferPrice): number | null {
 // Base price is always comparable: price per nominal item package, not arbitrary supplier pack.
 // When the nominated primary offer has no price, the manually entered reference price remains the fallback.
 export function resolveInventoryBasePricing(item: ItemPrice, offers: OfferPrice[] = []) {
-  const nominalUnits = positiveNumber(item.packageQuantity);
+  // A single card already records its receipt contents. Use that documented
+  // stock quantity when a linked quote has no separate pack conversion.
+  // Never infer density or assume an unspecified commercial pack contains one.
+  const stockUnit = canonicalInventoryUnit(item.unit);
+  const gross = positiveNumber(item.grossWeight);
+  const tare = validNumber(item.tareWeight);
+  const net = stockUnit === 'г' && gross != null && tare != null && gross > tare
+    ? gross - tare : null;
+  const nominalUnits = positiveNumber(item.packageQuantity) ?? net
+    ?? (stockUnit && canonicalInventoryUnit(item.nominalUnit) === stockUnit
+      ? positiveNumber(item.nominalQuantity) : null)
+    ?? (stockUnit === 'шт.' && canonicalInventoryUnit(item.receiptUnit) === 'шт.' ? 1 : null);
   const primary = offers.find((offer) => offer.isActive !== false && offer.offerId === item.primaryOfferId);
   const primaryPackPrice = primary ? effectiveSupplierOfferPrice(primary) : null;
-  const primaryUnits = primary ? positiveNumber(primary.unitsPerOffer) : null;
+  const primaryUnits = primary ? positiveNumber(primary.unitsPerOffer) ?? nominalUnits : null;
   if (primary && primaryPackPrice !== null) {
     // The catalog article already identifies the product being purchased.
     // Show its actual supplier quote independently of stock-unit conversions.
