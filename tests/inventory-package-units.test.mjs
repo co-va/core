@@ -48,6 +48,14 @@ assert.equal(basePricing(card,[{...quote,actualPrice:9999}]).baseUnitPrice,12.35
 assert.equal(basePricing({...card,baseUnitPrice:null},[quote]).baseUnitPrice,null);
 assert.equal(basePricing({...card,baseUnitPrice:0},[quote]).baseUnitPrice,0);
 const costingSource=readFileSync('server/src/inventory/inventory.service.ts','utf8');
+// The stock card exposes current procurement, not a dated expense lookup.
+const snapshotStart=costingSource.indexOf('  async snapshot(');
+const snapshotEnd=costingSource.indexOf('  private ',snapshotStart);
+assert.ok(snapshotStart>=0&&snapshotEnd>snapshotStart);
+const stockSnapshot=costingSource.slice(snapshotStart,snapshotEnd);
+assert.match(stockSnapshot,/resolveInventoryBasePricing\(item, itemOffers\)/);
+assert.doesNotMatch(stockSnapshot,/unitCostPeriods|currentRates|consumptionUnitCostInTx|inventory_cost_rate_at/);
+
 const startCost=costingSource.indexOf('  private async consumptionUnitCostInTx(');
 const endCost=costingSource.indexOf('  // Allocate physical lots only.',startCost);
 assert.ok(startCost>=0&&endCost>startCost);
