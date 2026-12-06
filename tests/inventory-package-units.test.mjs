@@ -28,6 +28,40 @@ assert.throws(()=>stockQuantityForUnit({unit:'г'},1,'мл'),/нельзя пе�
 assert.match(readFileSync('server/src/inventory/inventory.service.ts','utf8'),/\['шт\.', 'уп\.'\]\.includes\(requestedUnit\)/);
 console.log('PASS: sale and consumption of whole packs, stock units and physical container counts');
 
+ // Known physical contents override a stale or missing conversion on a piece card.
+const actualTube={unit:'шт.',receiptUnit:'шт.',packageQuantity:1,netPackageWeight:87,nominalQuantity:87,nominalUnit:'г'};
+assert.equal(stockQuantityForUnit({...actualTube,conversionRules:[{unit:'г',stockPerUnit:1}]},1,'г',false),1/87);
+assert.equal(stockQuantityForUnit({...actualTube,conversionRules:[]},1,'г',false),1/87);
+assert.equal(stockQuantityForUnit({unit:'г',receiptUnit:'шт.',packageQuantity:1,netPackageWeight:87},2,'шт.'),174);
+assert.equal(stockQuantityForUnit({unit:'шт.',receiptUnit:'шт.',netPackageWeight:900},30,'г',false),30/900);
+assert.equal(stockQuantityForUnit({unit:'шт.',receiptUnit:'шт.',nominalUnit:'мл',nominalQuantity:100},5,'мл',false),0.05);
+assert.equal(stockQuantityForUnit({unit:'шт.',receiptUnit:'уп.',packageQuantity:100},2,'уп.'),200);
+assert.throws(()=>stockQuantityForUnit({unit:'г',receiptUnit:'шт.',packageQuantity:1},1,'шт.'),/содержимое/);
+assert.equal(Math.round(1075.25*stockQuantityForUnit(actualTube,1,'г',false)*10000)/10000,12.3592);
+
+// Exercise the actual Core pooled-material implementation, not a second formula.
+const groupSource=readFileSync('server/src/inventory/inventory-consumption-groups.service.ts','utf8');
+const factorSource=groupSource.slice(groupSource.indexOf('const rounded ='),groupSource.indexOf('@Injectable()'))
+  .replace(/value: number/g,'value').replace(/value: unknown/g,'value')
+  .replace(/item: Record<string, any>, unit: string\): number \| null/g,'item, unit');
+const listSource=groupSource.slice(groupSource.indexOf('  async list(tenantId:'),groupSource.indexOf('  private validate('))
+  .replace(/tenantId: string/g,'tenantId').replace(/\(id\): id is string =>/g,'(id) =>');
+const GroupOwner=new Function('stockQuantityForUnit',factorSource+';return class {'+listSource+'}')(stockQuantityForUnit);
+const groupOwner=new GroupOwner();
+groupOwner.assertAccess=async()=>{};
+groupOwner.prisma={inventoryConsumptionGroup:{findMany:async()=>[{groupId:'pooled',name:'Общий материал',unit:'г',itemIds:['a','b']}]}};
+groupOwner.inventory={snapshot:async()=>({items:[
+  {itemId:'a',unit:'шт.',receiptUnit:'шт.',balance:1,grossWeight:1000,tareWeight:150,baseUnitPrice:8000,conversionRules:[{unit:'г',stockPerUnit:1}]},
+  {itemId:'b',unit:'шт.',receiptUnit:'шт.',balance:1,grossWeight:1000,tareWeight:150,baseUnitPrice:12000,conversionRules:[]}
+]})};
+const pooled=(await groupOwner.list('tenant')).groups[0];
+assert.equal(pooled.physicalBalance,1700);
+assert.equal(pooled.knownStockValue,20000);
+assert.equal(pooled.averageUnitCost,11.7647);
+assert.equal(pooled.costComplete,true);
+console.log('PASS: pooled material 20000 / (2000 - 300) = 11.7647 per gram');
+
+
 
 // Exercise the actual Core fallback and the shared supplier pricing function.
 // A quote for one pack must never be treated as a quote for a gram or ml.
