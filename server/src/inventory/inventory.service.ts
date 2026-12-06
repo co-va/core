@@ -407,34 +407,31 @@ export class InventoryService {
     return this.listClassificationGroups(tenantId);
   }
 
-  // Record quantities are physical facts. Expense valuation is a separate
-  // read of the same price timeline used for draft quotes and posting.
+  // Fast read of materialized consumption amounts. Price-period changes
+  // update affected lines at write time; reads never consult the timeline.
   async recordConsumptionCosts(tenantId: string, recordId: string) {
-    const [record, lines] = await Promise.all([
-      this.prisma.record.findUnique({where:{tenantId_recordId:{tenantId,recordId}},select:{data:true}}),
-      this.prisma.inventoryMovementLine.findMany({
-        where:{tenantId,movement:{tenantId,recordId,status:'completed',
-          OR:[{kind:'CONSUMPTION'},{kind:'CORRECTION',sourceType:'record-consumption'}]}},
-        include:{movement:{select:{procedureKey:true,occurredAt:true}},item:{include:{unitCostPeriods:{where:{unitCost:{not:null}},orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true}}}}},
-        orderBy:{createdAt:'asc'},
-      }),
-    ]);
-    const day = text(objectValue(record?.data).date).slice(0,10);
-    const grouped = new Map<string, AnyRecord>();
+    const lines=await this.prisma.inventoryMovementLine.findMany({
+      where:{tenantId,movement:{tenantId,recordId,status:'completed',
+        OR:[{kind:'CONSUMPTION'},{kind:'CORRECTION',sourceType:'record-consumption'}]}},
+      include:{movement:{select:{procedureKey:true}},item:{select:{itemId:true,name:true,unit:true}}},
+      orderBy:{createdAt:'asc'},
+    });
+    const grouped=new Map<string,AnyRecord>();
     for(const line of lines){
       const procedureId=line.movement.procedureKey,itemId=line.item.itemId;
-      const key=JSON.stringify([procedureId,itemId]);
-      const row=grouped.get(key)||{procedureId,itemId,name:line.item.name,unit:line.item.unit,quantity:0,item:line.item,
-        occurredAt:line.movement.occurredAt};
-      row.quantity+=(line.direction==='OUT'?1:-1)*decimalNumber(line.quantity);
+      const key=JSON.stringify([procedureId,itemId]),known=line.costKnown!==false;
+      const rate=known?decimalNumber(line.unitCost):null;
+      const row=grouped.get(key)||{procedureId,itemId,name:line.item.name,unit:line.item.unit,quantity:0,amount:0,known:true,rate,mixed:false};
+      const sign=line.direction==='OUT'?1:-1;
+      row.quantity+=sign*decimalNumber(line.quantity);
+      row.amount+=sign*decimalNumber(line.amount);
+      row.known=row.known&&known;row.mixed=row.mixed||row.rate!==rate;
       grouped.set(key,row);
     }
-    const rows=await Promise.all([...grouped.values()].filter(row=>Math.abs(row.quantity)>EPSILON).map(async row=>{
-      const quantity=Math.round(row.quantity*1000)/1000;
-      const date=day?new Date(day+'T00:00:00Z'):row.occurredAt;
-      const unitCost=await this.consumptionUnitCostInTx(this.prisma,tenantId,row.item,date,true);
-      return {procedureId:row.procedureId,itemId:row.itemId,name:row.name,unit:row.unit,quantity,unitCost,
-        amount:unitCost==null?null:Math.round(quantity*unitCost*10000)/10000};
+    const rows=[...grouped.values()].filter(row=>Math.abs(row.quantity)>EPSILON).map(row=>({
+      procedureId:row.procedureId,itemId:row.itemId,name:row.name,unit:row.unit,
+      quantity:Math.round(row.quantity*1000)/1000,unitCost:row.known&&!row.mixed?row.rate:null,
+      amount:row.known?Math.round(row.amount*10000)/10000:null,
     }));
     return {recordId,rows,complete:rows.every(row=>row.amount!=null),
       total:rows.some(row=>row.amount!=null)?Math.round(rows.reduce((sum,row)=>sum+(row.amount??0),0)*10000)/10000:null};
@@ -453,9 +450,11 @@ export class InventoryService {
       throw new BadRequestException('Некорректная дата расхода.');
     const requested=input.map(objectValue);
     const ids=[...new Set(requested.map(row=>text(row.itemId)))].filter(Boolean);
-    const items=await this.prisma.inventoryItem.findMany({where:{tenantId,itemId:{in:ids}},include:{unitCostPeriods:{where:{unitCost:{not:null}},orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true}}}});
-    const rates=new Map(await Promise.all(items.map(async item=>[item.itemId,
-      await this.consumptionUnitCostInTx(this.prisma,tenantId,item,date,true)] as const)));
+    const items=await this.prisma.inventoryItem.findMany({where:{tenantId,itemId:{in:ids}}});
+    const rateRows=await this.prisma.$queryRaw<{itemId:string;rate:Prisma.Decimal|null}[]>`
+      SELECT card."itemId",inventory_cost_rate_at(card."tenantId",card."id",${date.toISOString().slice(0,10)}::date) AS rate
+      FROM "InventoryItem" card WHERE card."tenantId"=${tenantId} AND card."itemId"=ANY(${ids}::text[])`;
+    const rates=new Map(rateRows.map(row=>[row.itemId,row.rate==null?null:Number(row.rate)]));
     const byId=new Map(items.map(item=>[item.itemId,item]));
     const rows=requested.map(row=>{
       const itemId=text(row.itemId),item=byId.get(itemId),unit=text(row.unit)||item?.unit||'';
@@ -2867,20 +2866,8 @@ export class InventoryService {
   // Every expense uses one known rate on its effective date.
   private async consumptionUnitCostInTx(tx: Tx, tenantId: string, item: AnyRecord, occurredAt: Date, _historical: boolean) {
     const day=occurredAt.toISOString().slice(0,10);
-    // Bulk read callers preload the same ordered timeline; posting loads it
-    // for the single affected stock item. No scan of historical movements.
-    const periods=Array.isArray(item.unitCostPeriods)?item.unitCostPeriods:
-      await tx.inventoryUnitCostPeriod.findMany({
-        where:{tenantId,inventoryItemId:item.id,unitCost:{not:null}},
-        orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true},
-      });
-    const known=periods.filter(period=>period.unitCost!=null);
-    let selected=known[0];
-    for(const period of known){
-      if(new Date(period.effectiveFrom).toISOString().slice(0,10)>day)break;
-      selected=period;
-    }
-    const value=selected?.unitCost;
+    const rows=await tx.$queryRaw`SELECT inventory_cost_rate_at(${tenantId},${item.id},${day}::date) AS rate`;
+    const value=rows[0]?.rate;
     const rate=value==null?null:Number(value);
     return rate!=null&&Number.isFinite(rate)&&rate>=0?rate:null;
   }
