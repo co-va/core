@@ -43,7 +43,7 @@ assert.equal(Math.round(1075.25*stockQuantityForUnit(actualTube,1,'г',false)*10
 const groupSource=readFileSync('server/src/inventory/inventory-consumption-groups.service.ts','utf8');
 const factorSource=groupSource.slice(groupSource.indexOf('const rounded ='),groupSource.indexOf('@Injectable()'))
   .replace(/value: number/g,'value').replace(/value: unknown/g,'value')
-  .replace(/item: Record<string, any>, unit: string\): number \| null/g,'item, unit');
+  .replace(/item: Record<string, any>, unit: string\): number \| null/g,'item, unit)');
 const listSource=groupSource.slice(groupSource.indexOf('  async list(tenantId:'),groupSource.indexOf('  private validate('))
   .replace(/tenantId: string/g,'tenantId').replace(/\(id\): id is string =>/g,'(id) =>');
 const GroupOwner=new Function('stockQuantityForUnit',factorSource+';return class {'+listSource+'}')(stockQuantityForUnit);
