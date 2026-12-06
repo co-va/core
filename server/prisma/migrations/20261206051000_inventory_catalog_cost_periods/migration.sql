@@ -98,6 +98,14 @@ BEGIN
   JOIN "InventoryItem" card ON card."id"=matched.item_id
   JOIN "InventoryCounterpartyCatalogItem" oldrow ON oldrow."id"=matched.row_id
   WHERE matches=1 AND item_matches=1 AND (target_item_id IS NULL OR card."id"=target_item_id)
+    -- Skip already materialized periods BEFORE invoking the normalization formula.
+    AND NOT EXISTS (SELECT 1 FROM "InventoryUnitCostPeriod" saved
+      LEFT JOIN "InventoryCounterpartyPriceList" previous ON previous."id"=saved."catalogId"
+        AND previous."tenantId"=account_id
+      WHERE saved."tenantId"=account_id AND saved."inventoryItemId"=card."id"
+        AND saved."effectiveFrom"=catalog."effectiveFrom"
+        AND NOT coalesce(previous."counterpartyId"=catalog."counterpartyId"
+          AND previous."revision"<catalog."revision",FALSE))
   ON CONFLICT ("tenantId","inventoryItemId","effectiveFrom") DO UPDATE
     SET "unitCost"=EXCLUDED."unitCost","catalogId"=EXCLUDED."catalogId"
     WHERE "InventoryUnitCostPeriod"."catalogId" IS NOT NULL
@@ -118,6 +126,13 @@ BEGIN
       AND card."primaryOfferId"=offer."offerId"
     WHERE version."tenantId"=account_id AND version."parserStatus"='READY'
       AND version."effectiveFrom"<CURRENT_DATE
+      AND NOT EXISTS (SELECT 1 FROM "InventoryUnitCostPeriod" saved
+        LEFT JOIN "InventoryCounterpartyPriceList" previous ON previous."id"=saved."catalogId"
+          AND previous."tenantId"=account_id
+        WHERE saved."tenantId"=account_id AND saved."inventoryItemId"=item_id
+          AND saved."effectiveFrom"=version."effectiveFrom"
+          AND NOT coalesce(previous."counterpartyId"=version."counterpartyId"
+            AND previous."revision"<version."revision",FALSE))
     ORDER BY version."effectiveFrom", version."revision"
   LOOP
     PERFORM inventory_capture_catalog_periods(account_id,version_id,item_id);

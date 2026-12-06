@@ -60,7 +60,14 @@ try {
     const importedMovement=await tx.inventoryMovement.findFirst({where:{tenantId,movementId:historicalImport}});
     assert.equal(Number((await lineFor(importedMovement)).unitCost),7.4);
     assert.equal(Number((await lineFor(importedMovement)).amount),22.2);
-    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01'),true),7.4);
+    // New catalog evidence never rewrites an already posted historical expense.
+    const revised=await makeCatalog('2012-01-01',4,900,true);
+    await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_catalog_periods(${tenantId},${revised.list.id})) AS periods`;
+    assert.equal(Number((await lineFor(importedMovement)).amount),22.2);
+    await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:'tube',quantity:3,occurredAt:'2012-03-01T12:00:00Z'},historicalImport,tx);
+    assert.equal(Number((await lineFor(importedMovement)).amount),22.2,'Repeat import preserves the frozen amount');
+    assert.equal(Number((await load()).baseUnitPrice),12);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01'),true),9);
     const second=await expense(3,new Date(now.getTime()+1));
     assert.equal(Number((await lineFor(second)).amount),36);
     assert.equal(Number((await lineFor(first)).amount),48);
