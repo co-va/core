@@ -412,14 +412,20 @@ export class InventoryService {
   private async pricePeriods(tx: Tx, tenantId: string, ids: string[], day: string) {
     if (!ids.length) return new Map<string, AnyRecord>();
     const rows = await tx.$queryRaw`
-      SELECT card."itemId", period."unitCost",period."catalogId",
-        period."effectiveFrom"::text AS "effectiveFrom",period."effectiveTo"::text AS "effectiveTo"
+      SELECT card."itemId",card."unit" AS "stockUnit",period."unitCost",period."catalogId",
+        period."effectiveFrom"::text AS "effectiveFrom",period."effectiveTo"::text AS "effectiveTo",
+        catalog."filename" AS "catalogFilename",catalog."counterpartyId",company."name" AS "counterpartyName"
       FROM "InventoryItem" card
       CROSS JOIN LATERAL inventory_cost_period_at(card."tenantId",card."id",${day}::date) period
+      LEFT JOIN "InventoryCounterpartyPriceList" catalog
+        ON catalog."tenantId"=card."tenantId" AND catalog."id"=period."catalogId"
+      LEFT JOIN "InventoryCounterparty" company
+        ON company."tenantId"=card."tenantId" AND company."id"=catalog."counterpartyId"
       WHERE card."tenantId"=${tenantId} AND card."itemId"=ANY(${ids}::text[])`;
     return new Map<string, AnyRecord>(rows.map((row: AnyRecord) => [
       row.itemId, { unitCost: Number(row.unitCost), catalogId: row.catalogId,
-        effectiveFrom: row.effectiveFrom, effectiveTo: row.effectiveTo },
+        effectiveFrom: row.effectiveFrom, effectiveTo: row.effectiveTo,stockUnit:row.stockUnit,
+        counterpartyId:row.counterpartyId,counterpartyName:row.counterpartyName,catalogFilename:row.catalogFilename },
     ]));
   }
 
