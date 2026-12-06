@@ -8,7 +8,6 @@ import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
 import { effectiveSupplierOfferPrice, resolveInventoryBasePricing, supplierOfferUnitPrice } from './inventory-pricing';
 import { canonicalInventoryUnit, stockQuantityForUnit } from './inventory-usage';
-import { historicalFallbackCostRepair } from './inventory-cost-repair';
 import { assertStockBarcodeAvailable, selectStockIdentifiers, stockIdentifierPairs } from './inventory-identity';
 
 type AnyRecord = Record<string, any>;
@@ -2848,104 +2847,23 @@ export class InventoryService {
 
   // A read-only recovery plan for the legacy pack-price fallback. All money
   // changes remain scoped to posted record consumption and are user-confirmed.
-  private async historicalCostRepairPlan(tx: Tx, tenantId: string, recordId: string) {
-    const lines: AnyRecord[] = await tx.inventoryMovementLine.findMany({
-      where: { tenantId, movement: { tenantId, sourceType: 'record-consumption',
-        ...(recordId ? { sourceId: recordId } : {}) } },
-      include: { movement: { select: { movementId: true, sourceId: true, procedureKey: true, kind: true, status: true } },
-        allocations: { select: { quantity: true, unitCost: true, amount: true }, orderBy: { id: 'asc' } } },
-      orderBy: { id: 'asc' },
-      take: 10001,
-    });
-    if(lines.length>10000) throw new BadRequestException('Слишком много строк для одного восстановления. Выберите конкретную запись.');
-    const ids=[...new Set(lines.map(line=>String(line.inventoryItemId)))].sort();
-    const [items,offers,lots]: AnyRecord[][]=await Promise.all([
-      tx.inventoryItem.findMany({where:{tenantId,id:{in:ids}}}),
-      tx.inventorySupplierOffer.findMany({where:{tenantId,inventoryItemId:{in:ids},isActive:true},orderBy:{id:'asc'}}),
-      tx.inventoryLot.findMany({where:{tenantId,inventoryItemId:{in:ids}},select:{inventoryItemId:true,unitCost:true,costKnown:true},orderBy:{id:'asc'}}),
-    ]);
-    const itemById=new Map(items.map(item=>[item.id,item]));
-    const group=(rows: AnyRecord[])=>{
-      const result=new Map<string,AnyRecord[]>();
-      for(const row of rows){const key=String(row.inventoryItemId);const list=result.get(key)||[];list.push(row);result.set(key,list);}
-      return result;
-    };
-    const byOffer=group(offers),byLot=group(lots);
-    const recordKey=(line:AnyRecord)=>JSON.stringify([line.movement.sourceId,line.movement.procedureKey,line.inventoryItemId]);
-    // Never repair one half of a historical reversal. Its inbound price is
-    // also a lot fact; resolving that ambiguity requires independent evidence.
-    const reversed=new Set(lines.filter(line=>line.direction==='IN').map(recordKey));
-    const changes: AnyRecord[]=[],unresolved: AnyRecord[]=[];
-    for(const line of lines){
-      if(line.direction!=='OUT'||line.movement.kind!=='CONSUMPTION'||line.movement.status!=='completed')continue;
-      const item=itemById.get(line.inventoryItemId);
-      if(!item)continue;
-      const identity={lineId:line.lineId,recordId:line.movement.sourceId,movementId:line.movement.movementId,
-        itemId:item.itemId,name:item.name,unit:item.unit};
-      const result=historicalFallbackCostRepair(item,byOffer.get(item.id)||[],byLot.get(item.id)||[],line);
-      if(result.reason==='candidate'&&!reversed.has(recordKey(line))){
-        changes.push({...identity,...result});
-      }else if(result.reason==='candidate'||['allocated-pack-price','ambiguous-pack-conversion','ambiguous-historical-source','inconsistent-saved-cost','allocation-evidence','unknown-cost'].includes(result.reason)){
-        unresolved.push({...identity,reason:result.reason==='candidate'?'record-reversal':result.reason,
-          amount:line.costKnown===false?null:decimalNumber(line.amount)});
-      }
-    }
-    const beforeAmount=changes.reduce((sum,row)=>sum+row.beforeAmount,0);
-    const afterAmount=changes.reduce((sum,row)=>sum+row.afterAmount,0);
-    const token=createHash('sha256').update(JSON.stringify({tenantId,recordId,changes,unresolved})).digest('hex');
-    return {recordId,token,changes,unresolved,scannedCount:lines.length,beforeAmount,afterAmount};
-  }
-
+  // Compatibility for the deployed pre-timeline client only. No competing
+  // historical recovery calculation or write remains. Remove these routes
+  // after older clients are retired.
   async previewHistoricalCostRepair(tenantId: string, body: unknown, actor: { platformAccountId: string; role: string }) {
-    const request=objectValue(body),recordId=text(request.recordId);
-    return this.prisma.$transaction(async tx=>{
-      const membership=await tx.membership.findUnique({where:{tenantId_platformAccountId:{tenantId,platformAccountId:actor.platformAccountId}}});
-      if(membership?.role!=='OWNER')throw new ForbiddenException('Восстановление себестоимости доступно владельцу.');
-      // Old Professional versions ask for a repair preview on every record
-      // open. Preserve the wire contract without scanning or repricing history.
-      // An explicit repair is separate from the ordinary record read.
-      if(recordId && request.explicit !== true) {
-        const changes: AnyRecord[] = [], unresolved: AnyRecord[] = [];
-        const token=createHash('sha256').update(JSON.stringify({tenantId,recordId,changes,unresolved})).digest('hex');
-        return {recordId,token,changes,unresolved,scannedCount:0,beforeAmount:0,afterAmount:0};
-      }
-      return this.historicalCostRepairPlan(tx,tenantId,recordId);
-    },{isolationLevel:Prisma.TransactionIsolationLevel.RepeatableRead,timeout:60000});
+    const recordId=text(objectValue(body).recordId);
+    const membership=await this.prisma.membership.findUnique({where:{tenantId_platformAccountId:{tenantId,platformAccountId:actor.platformAccountId}}});
+    if(membership?.role!=='OWNER')throw new ForbiddenException('Восстановление себестоимости доступно владельцу.');
+    const changes: AnyRecord[]=[],unresolved: AnyRecord[]=[];
+    const token=createHash('sha256').update(JSON.stringify({tenantId,recordId,changes,unresolved})).digest('hex');
+    return {recordId,token,changes,unresolved,scannedCount:0,beforeAmount:0,afterAmount:0};
   }
 
-  async applyHistoricalCostRepair(tenantId: string, body: unknown, actor: { platformAccountId: string; role: string }) {
-    const request=objectValue(body),recordId=text(request.recordId),token=text(request.token);
-    if(!/^[a-f0-9]{64}$/.test(token))throw new BadRequestException('Сначала проверьте предложенный пересчёт.');
-    return this.prisma.$transaction(async tx=>{
-      // Repeat the exact reviewed plan in a serializable transaction.
-      // No stock movements, quantities, allocations, lot prices, purchase
-      // documents or cash operations are created or changed by this repair.
-      const membership=await tx.membership.findUnique({where:{tenantId_platformAccountId:{tenantId,platformAccountId:actor.platformAccountId}}});
-      if(membership?.role!=='OWNER')throw new ForbiddenException('Восстановление себестоимости доступно владельцу.');
-      const plan=await this.historicalCostRepairPlan(tx,tenantId,recordId);
-      if(plan.token!==token||!plan.changes.length)
-        throw new BadRequestException('Данные изменились после проверки. Повторите сравнение.');
-      const correlationId=randomUUID();
-      await tx.$queryRaw`SELECT set_config('co_va.history_actor_id', ${actor.platformAccountId}, true),
-        set_config('co_va.history_actor_role', ${membership.role}, true),
-        set_config('co_va.history_reason', 'Восстановление ошибочной цены упаковки в себестоимости расхода', true),
-        set_config('co_va.history_correlation_id', ${correlationId}, true)`;
-      for(const row of plan.changes){
-        const result=await tx.inventoryMovementLine.updateMany({
-          where:{tenantId,lineId:row.lineId,direction:'OUT',costKnown:true,
-            amount:row.beforeAmount,unitCost:row.beforeUnitCost,quantity:row.quantity,
-            movement:{tenantId,sourceType:'record-consumption',sourceId:row.recordId,kind:'CONSUMPTION'}},
-          data:{amount:row.afterAmount,unitCost:row.afterUnitCost},
-        });
-        if(result.count!==1)throw new BadRequestException('Складское движение изменилось. Восстановление отменено.');
-      }
-      return {updatedCount:plan.changes.length,beforeAmount:plan.beforeAmount,afterAmount:plan.afterAmount,
-        unresolved:plan.unresolved,token,correlationId};
-    },{isolationLevel:Prisma.TransactionIsolationLevel.Serializable,maxWait:10000,timeout:120000});
+  async applyHistoricalCostRepair(_tenantId: string, _body: unknown, _actor: { platformAccountId: string; role: string }) {
+    throw new BadRequestException('Себестоимость определяется по прайсу на дату расхода.');
   }
 
-  // Current expense reads the card. Historical expense reads one saved
-  // period (start inclusive, next start exclusive). Neither computes pack prices.
+  // Every expense uses one known rate on its effective date.
   private async consumptionUnitCostInTx(tx: Tx, tenantId: string, item: AnyRecord, occurredAt: Date, _historical: boolean) {
     const day=new Date(occurredAt.toISOString().slice(0,10)+'T00:00:00.000Z');
     const known={tenantId,inventoryItemId:item.id,unitCost:{not:null}};
