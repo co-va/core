@@ -57,13 +57,13 @@ const CostOwner=new Function('return class { '+costingJs+' }')();
 const owner=new CostOwner();
 let historicalReads=0;
 let periods=[{date:'2012-01-01',unitCost:7.4},{date:'2012-07-01',unitCost:8},{date:'2026-12-06',unitCost:12}];
-const dbCost={inventoryUnitCostPeriod:{findFirst:async({where,orderBy})=>{
+const dbCost={inventoryUnitCostPeriod:{findMany:async({where,orderBy})=>{
   historicalReads++;
   assert.equal(where.tenantId,'test-tenant');
   assert.equal(where.inventoryItemId,'test-item');
   assert.deepEqual(where.unitCost,{not:null});
-  const valid=periods.filter(x=>x.unitCost!=null&&(!where.effectiveFrom||x.date<=where.effectiveFrom.lte.toISOString().slice(0,10)));
-  return (orderBy.effectiveFrom==='desc'?valid.at(-1):valid[0])||null;
+  assert.equal(orderBy.effectiveFrom,'asc');
+  return periods.filter(x=>x.unitCost!=null).map(x=>({effectiveFrom:new Date(x.date+'T00:00:00Z'),unitCost:x.unitCost}));
 }}};
 const rate=(value,historical=false,date='2012-03-01')=>owner.consumptionUnitCostInTx(dbCost,'test-tenant',{id:'test-item',baseUnitPrice:value},new Date(date+'T00:00:00Z'),historical);
 assert.equal(await rate(99,false,'2026-12-07'),12);
@@ -80,7 +80,9 @@ periods.push({date:'2026-12-07',unitCost:null});
 assert.equal(await rate(1360,false,'2026-12-08'),16,'Missing price does not end a known period');
 periods=[];
 assert.equal(await rate(null),null);
-assert.equal(await rate(0),0);
+assert.equal(await rate(99),null,'No second pricing source without a stored period');
+periods=[{date:'2026-12-06',unitCost:0}];
+assert.equal(await rate(99),0);
 assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
 assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
 console.log('PASS: one price timeline for every date, earliest and latest extension, missing and zero rates');
