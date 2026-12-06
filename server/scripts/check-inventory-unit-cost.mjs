@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { PrismaClient } = require('@prisma/client');
 const { InventoryService } = require('../dist/inventory/inventory.service.js');
@@ -42,6 +43,17 @@ try {
     assert.equal(packagedQuote.rows[0].unitCost,16);
     assert.equal(packagedQuote.rows[0].amount,256);
     assert.equal(packagedQuote.rows[1].amount,null);
+    // Simulate pre-release persisted data, and execute the actual migration's repair statements.
+    await tx.inventoryUnitCostPeriod.updateMany({where:{tenantId,inventoryItemId:packaged.id},data:{unitCost:1360}});
+    await tx.$executeRaw`UPDATE "InventoryItem" SET "baseUnitPrice"=NULL WHERE "id"=${bottle.id}`;
+    await tx.inventoryUnitCostPeriod.deleteMany({where:{tenantId,inventoryItemId:bottle.id}});
+    const repair=readFileSync(new URL('../prisma/migrations/20261206200000_inventory_restore_known_unit_rates/migration.sql',import.meta.url),'utf8');
+    const repairs=repair.slice(repair.indexOf('WITH facts AS MATERIALIZED'),repair.lastIndexOf('COMMIT;')).trim().split(/;\s*(?=\n|$)/).filter(part=>part.trim());
+    assert.equal(repairs.length,3);
+    for(const statement of repairs)await tx.$executeRawUnsafe(statement);
+    const repairedQuote=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'documented-pack',quantity:16,unit:'г'},{itemId:'receipt-piece-bottle',quantity:10,unit:'мл'}]});
+    assert.deepEqual(repairedQuote.rows.map(({unitCost,amount})=>({unitCost,amount})),[{unitCost:16,amount:256},{unitCost:4,amount:40}]);
+    assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:packaged.id}})).baseUnitPrice),16,'A correct purchase rate is not modified by repair');
     // Explicit, documented supplier quantity still takes precedence.
     await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:170}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),8.175);
