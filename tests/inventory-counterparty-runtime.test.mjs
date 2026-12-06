@@ -33,7 +33,9 @@ const findCompanies = async ({ where }) => companies.filter(row => row.tenantId 
     String(where.name.equals).toLocaleLowerCase('ru-RU')));
 const priceListRepository = {
   findFirst: async ({ where } = {}) => {
-    const scoped = lists.filter(row => !where?.counterpartyId || row.counterpartyId === where.counterpartyId);
+    const scoped = lists.filter(row => (!where?.counterpartyId || row.counterpartyId === where.counterpartyId)
+      && (where?.historicalOnly === undefined || Boolean(row.historicalOnly) === where.historicalOnly)
+      && (!where?.effectiveFrom || String(row.effectiveFrom) === String(where.effectiveFrom)));
     if (where?.sha256) return scoped.find(row => row.sha256 === where.sha256) || null;
     if (where?.parserStatus) return scoped.filter(row => row.parserStatus === where.parserStatus).at(-1) || null;
     return scoped.at(-1) || null;
@@ -446,3 +448,14 @@ assert.equal(archivedOffer.isActive,false);
 assert.equal(archivedOffer.inventoryItemId,otherStock.id);
 assert.equal(freshStock.barcode,autoRow.barcode);
 console.log('PASS: archived offer cannot block new catalog linkage');
+
+// Uploading an old catalog cannot refresh any current offer or replace the active catalog.
+const activeBefore=(await service.catalog('tenant',company.id)).priceList.id;
+const offersBefore=JSON.stringify(offers);
+const archive=await service.import('tenant',company.id,await excelFile(740),false,'2012-01-01');
+assert.equal(archive.historicalOnly,true);
+assert.equal(archive.effectiveFrom.toISOString().slice(0,10),'2012-01-01');
+assert.equal((await service.catalog('tenant',company.id)).priceList.id,activeBefore);
+assert.equal(JSON.stringify(offers),offersBefore);
+await assert.rejects(()=>service.import('tenant',company.id,file,false,'2012-02-31'),/Некорректная дата/);
+console.log('PASS: historical catalog effective date and current catalog isolation');

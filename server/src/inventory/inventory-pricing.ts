@@ -13,7 +13,7 @@ type OfferPrice = {
 };
 type ItemPrice = {
   referencePrice?: PriceValue;
-  packageQuantity?: PriceValue;
+  baseUnitPrice?: PriceValue;
   primaryOfferId?: string | null;
 };
 
@@ -55,20 +55,18 @@ export function supplierOfferUnitPrice(offer: OfferPrice): number | null {
   return total == null || units == null ? null : money(total / units);
 }
 
-// Base price is always comparable: price per nominal item package, not arbitrary supplier pack.
-// When the nominated primary offer has no price, the manually entered reference price remains the fallback.
+// The current stock-unit rate is persisted by the InventoryItem write
+// contract. Reading a snapshot never divides a purchase price again.
 export function resolveInventoryBasePricing(item: ItemPrice, offers: OfferPrice[] = []) {
-  const nominalUnits = positiveNumber(item.packageQuantity);
   const primary = offers.find((offer) => offer.isActive !== false && offer.offerId === item.primaryOfferId);
   const primaryPackPrice = primary ? effectiveSupplierOfferPrice(primary) : null;
-  const primaryUnits = primary ? positiveNumber(primary.unitsPerOffer) : null;
   if (primary && primaryPackPrice !== null) {
     // The catalog article already identifies the product being purchased.
     // Show its actual supplier quote independently of stock-unit conversions.
     // A consumption-unit cost is calculated separately, only when verified.
     return {
       basePrice: primaryPackPrice,
-      baseUnitPrice: primaryUnits === null ? null : money(primaryPackPrice / primaryUnits),
+      baseUnitPrice: validNumber(item.baseUnitPrice),
       basePriceSource: 'primary-offer',
       primarySupplier: primary.supplier || '',
     };
@@ -76,7 +74,7 @@ export function resolveInventoryBasePricing(item: ItemPrice, offers: OfferPrice[
   const reference = validNumber(item.referencePrice);
   return {
     basePrice: reference == null ? null : money(reference),
-    baseUnitPrice: reference == null || nominalUnits == null ? null : money(reference / nominalUnits),
+    baseUnitPrice: validNumber(item.baseUnitPrice),
     basePriceSource: reference == null ? 'unset' : 'reference',
     primarySupplier: primary?.supplier || '',
   };
