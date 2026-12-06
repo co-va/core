@@ -45,7 +45,7 @@ const factorSource=groupSource.slice(groupSource.indexOf('const rounded ='),grou
   .replace(/value: number/g,'value').replace(/value: unknown/g,'value')
   .replace(/item: Record<string, any>, unit: string\): number \| null/g,'item, unit)');
 const listSource=groupSource.slice(groupSource.indexOf('  async list(tenantId:'),groupSource.indexOf('  private validate('))
-  .replace(/tenantId: string/g,'tenantId').replace(/\(id\): id is string =>/g,'(id) =>');
+  .replace(/tenantId: string/g,'tenantId').replace(/\(id\): id is string =>/g,'(id) =>').replace(/: string\[\]/g,'');
 const GroupOwner=new Function('stockQuantityForUnit',factorSource+';return class {'+listSource+'}')(stockQuantityForUnit);
 const groupOwner=new GroupOwner();
 groupOwner.assertAccess=async()=>{};
