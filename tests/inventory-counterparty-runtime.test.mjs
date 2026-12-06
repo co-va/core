@@ -32,19 +32,28 @@ const findCompanies = async ({ where }) => companies.filter(row => row.tenantId 
   && !row.archivedAt && (!where.name || row.name.toLocaleLowerCase('ru-RU') ===
     String(where.name.equals).toLocaleLowerCase('ru-RU')));
 const priceListRepository = {
-  findFirst: async ({ where } = {}) => {
-    const scoped = lists.filter(row => (!where?.counterpartyId || row.counterpartyId === where.counterpartyId)
-      && (where?.historicalOnly === undefined || Boolean(row.historicalOnly) === where.historicalOnly)
-      && (!where?.effectiveFrom || String(row.effectiveFrom) === String(where.effectiveFrom)));
-    if (where?.sha256) return scoped.find(row => row.sha256 === where.sha256) || null;
-    if (where?.parserStatus) return scoped.filter(row => row.parserStatus === where.parserStatus).at(-1) || null;
-    return scoped.at(-1) || null;
+  findFirst: async ({ where={},orderBy={revision:'desc'} } = {}) => {
+    const scoped=lists.filter(row=>(!where.tenantId||row.tenantId===where.tenantId)
+      &&(!where.counterpartyId||row.counterpartyId===where.counterpartyId)
+      &&(!where.id||row.id===where.id)
+      &&(!where.parserStatus||row.parserStatus===where.parserStatus)
+      &&(!where.sha256||row.sha256===where.sha256)
+      &&(where.historicalOnly===undefined||Boolean(row.historicalOnly)===where.historicalOnly)
+      &&(!where.effectiveFrom||(where.effectiveFrom.lte
+        ? row.effectiveFrom<=where.effectiveFrom.lte
+        : String(row.effectiveFrom)===String(where.effectiveFrom))));
+    const order=Array.isArray(orderBy)?orderBy:[orderBy];
+    scoped.sort((left,right)=>{
+      for(const field of order)for(const [key,direction] of Object.entries(field)){
+        const sign=left[key]<right[key]?-1:left[key]>right[key]?1:0;
+        if(sign)return direction==='desc'?-sign:sign;
+      }
+      return 0;
+    });
+    return scoped[0]||null;
   },
-  create: async ({ data }) => {
-    const value = { id: 'list-' + ++counter, ...data };
-    lists.push(value);
-    return value;
-  },
+  create:async ({data})=>{const value={id:'list-'+ ++counter,...data};lists.push(value);return value;},
+  update:async ({where,data})=>{const value=lists.find(row=>row.id===where.id);assert.ok(value);Object.assign(value,data);return value;},
 };
 const matchingCatalogRows = (where = {}) => rows.filter(row =>
   (!where.priceListId || row.priceListId === where.priceListId)
@@ -155,12 +164,14 @@ assert.equal((await service.create('tenant', { name: 'No discount' })).discountP
   'Unset agreement remains nullable');
 await assert.rejects(() => service.create('tenant', { name: 'Bad agreement', discountPercent: 120 }),
   /0 до 100/, 'Create must reject an invalid agreement instead of silently ignoring it');
-const excelFile = async price => {
+const firstDate='2024-11-01', secondDate='2025-11-01', currentDate=new Date().toISOString().slice(0,10);
+const excelFile = async (price,availability=null,third=false) => {
   const workbook = new ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('Supplier');
-  sheet.addRow(['Артикул', 'Наименование', 'Производитель', 'Цена', 'Единица', 'В упаковке']);
-  sheet.addRow(['001', 'Dye 7.1', 'Dye Co', price, 'шт.', 1]);
-  sheet.addRow(['002', 'Dye 7.2', 'Dye Co', price + 20, 'шт.', 1]);
+  sheet.addRow(['Артикул', 'Наименование', 'Производитель', 'Цена', 'Единица', 'В упаковке','Наличие']);
+  sheet.addRow(['001', 'Dye 7.1', 'Dye Co', price, 'шт.', 1,availability]);
+  sheet.addRow(['002', 'Dye 7.2', 'Dye Co', price + 20, 'шт.', 1,availability]);
+  if(third)sheet.addRow(['003','Dye 7.3','Dye Co',price+40,'шт.',1,availability]);
   const buf = Buffer.from(await workbook.xlsx.writeBuffer());
   return { originalname: 'supply.xlsx', buffer: buf, size: buf.length };
 };
@@ -198,16 +209,23 @@ assert.equal(preview.status, 'READY');
 assert.equal(preview.count, 2);
 assert.equal(preview.sample[0].supplierSku, '001');
 assert.equal(preview.sample[0].listPrice, 320);
-const first = await service.import('tenant', company.id, file);
+await assert.rejects(()=>service.import('tenant',company.id,file),/дату начала действия/,'A price list cannot activate without an exact date');
+const first = await service.import('tenant', company.id, file,false,firstDate);
 assert.equal(first.revision, 1);
 assert.equal(first.count, 2);
 assert.equal(lists[0].sourceFile.length, file.buffer.length);
 assert.equal(rows.length, 2);
 assert.equal(rows[0].name, 'Dye 7.1');
 assert.equal(offers.length, 0, 'Uploading a price list must not create working stock offers');
-const duplicate = await service.import('tenant', company.id, file);
+const duplicate = await service.import('tenant', company.id, file,false,firstDate);
 assert.equal(duplicate.duplicate, true);
 assert.equal(lists.length, 1);
+const updatedAvailability=await service.import('tenant',company.id,await excelFile(320,'нет'),false,'2024-11-02');
+assert.equal(updatedAvailability.id,first.id);
+assert.equal(updatedAvailability.updatedExisting,true);
+assert.equal(lists.length,1,'Availability alone must not create another price list');
+assert.equal(rows[0].supplierAvailable,false);
+assert.equal(updatedAvailability.effectiveFrom.toISOString().slice(0,10),firstDate);
 
 const hiddenRow = rows[1];
 assert.deepEqual((await service.linkStatuses('tenant', company.id)).statuses
@@ -248,9 +266,14 @@ assert.equal(savedHistory[0].price, 150);
 // The price on a real invoice and the personal discount are entered separately.
 offers[0].actualPrice = 278;
 offers[0].discountPercent = 7;
-const second = await service.import('tenant', company.id, await excelFile(390));
+const second = await service.import('tenant', company.id, await excelFile(390),false,secondDate);
+assert.equal(second.historicalOnly,false,'A backdated but latest effective date is the active catalog');
 assert.equal(second.revision, 2);
 assert.equal(lists.length, 2);
+const correctedDate=await service.changeCatalogDate('tenant',company.id,second.id,'2025-10-15');
+assert.equal(correctedDate.effectiveFrom.toISOString().slice(0,10),'2025-10-15');
+assert.equal((await service.catalog('tenant',company.id)).priceList.id,second.id);
+assert.equal((await service.catalog('tenant',company.id,'',0,false,100,first.id)).priceList.id,first.id);
 assert.equal((await service.catalog('tenant', company.id)).count, 1,
   'Unambiguously excluded supplier SKU stays hidden across revisions');
 const restored = await service.catalog('tenant', company.id, '', 0, true);
@@ -322,7 +345,7 @@ const pdfPreview = await service.preview('tenant', company.id, pdfFile);
 assert.equal(pdfPreview.format, 'pdf');
 assert.equal(pdfPreview.status, 'NEEDS_TEMPLATE');
 assert.equal(pdfPreview.count, 0);
-const savedPdf = await service.import('tenant', company.id, pdfFile);
+const savedPdf = await service.import('tenant', company.id, pdfFile,false,currentDate);
 assert.equal(savedPdf.parserStatus, 'NEEDS_TEMPLATE');
 assert.equal(lists.at(-1).sourceFile.length, pdfBuffer.length);
 assert.equal(offers[0].listPrice, 500, 'Unrecognized PDF never corrupts the latest manually corrected linked price');
@@ -341,7 +364,7 @@ assert.equal(globalPreview.status, 'READY', JSON.stringify(globalPreview.errors)
 assert.equal(globalPreview.supplierName, 'Вася Пупкин');
 assert.equal(globalPreview.count, 2);
 assert.equal(globalPreview.matchedCounterpartyId, null);
-const globalFirst = await service.importGlobal('tenant', globalFile);
+const globalFirst = await service.importGlobal('tenant', globalFile,{effectiveFrom:firstDate});
 assert.equal(globalFirst.createdCompany, true);
 assert.equal(globalFirst.counterpartyName, 'Вася Пупкин');
 assert.equal(globalFirst.count, 2);
@@ -351,7 +374,7 @@ assert.equal((await service.catalog('tenant', company.id)).count, 2,
   'Global import must not overwrite another supplier');
 const afterPreview = await service.previewGlobal('tenant', globalFile);
 assert.equal(afterPreview.matchedCounterpartyId, globalFirst.counterpartyId);
-const repeated = await service.importGlobal('tenant', globalFile);
+const repeated = await service.importGlobal('tenant', globalFile,{effectiveFrom:firstDate});
 assert.equal(repeated.duplicate, true, 'Repeat Excel upload must preserve the original revision');
 assert.equal(repeated.createdCompany, false);
 assert.equal(companies.filter(x => x.name === 'Вася Пупкин').length, 1);
@@ -368,7 +391,7 @@ await assert.rejects(() => service.importGlobal('tenant', globalFile,
   { counterpartyId: company.id }), /другой поставщик/,
   'File identity must not be silently assigned to a different supplier');
 const manualExisting = await service.importGlobal('tenant', await excelFile(555),
-  { counterpartyId: globalFirst.counterpartyId });
+  { counterpartyId: globalFirst.counterpartyId,effectiveFrom:secondDate });
 assert.equal(manualExisting.counterpartyId, globalFirst.counterpartyId);
 assert.equal(manualExisting.createdCompany, false);
 assert.equal(companies.filter(x => x.name === 'Вася Пупкин').length, 1);
@@ -393,7 +416,7 @@ console.log('PASS: actual XLSX/PDF ingestion, template, revisions, price refresh
 // but a conflicting SKU is never silently reassigned.
 stock.barcode='633911000111';
 stock.identifierPairs=[{sku:'001',barcode:'633911000111'}];
-const confirmedImport=await service.import('tenant',company.id,{originalname:'supplier-form.xlsx',buffer:faroukData,size:faroukData.length});
+const confirmedImport=await service.import('tenant',company.id,{originalname:'supplier-form.xlsx',buffer:faroukData,size:faroukData.length},false,currentDate);
 assert.equal(confirmedImport.parserStatus,'READY');
 const currentRows=(await service.catalog('tenant',company.id)).items;
 const autoRow=currentRows.find(row=>row.barcode==='633911000111');
@@ -459,3 +482,17 @@ assert.equal((await service.catalog('tenant',company.id)).priceList.id,activeBef
 assert.equal(JSON.stringify(offers),offersBefore);
 await assert.rejects(()=>service.import('tenant',company.id,file,false,'2012-02-31'),/Некорректная дата/);
 console.log('PASS: historical catalog effective date and current catalog isolation');
+
+// A different product alone appends to the active assortment. Its price
+// is a new product fact, not a duplicate price version for existing goods.
+const newSupplier=await service.create('tenant',{name:'Catalog growth fixture'});
+const growthFirst=await service.import('tenant',newSupplier.id,await excelFile(200,'да'),false,firstDate);
+const growthSecond=await service.import('tenant',newSupplier.id,await excelFile(200,'нет',true),false,secondDate);
+assert.equal(growthSecond.id,growthFirst.id);
+assert.equal(lists.filter(row=>row.counterpartyId===newSupplier.id).length,1);
+assert.equal((await service.catalog('tenant',newSupplier.id)).count,3);
+const changedPrice=await service.import('tenant',newSupplier.id,await excelFile(210,'да',true),false,secondDate);
+assert.notEqual(changedPrice.id,growthFirst.id);
+assert.equal(lists.filter(row=>row.counterpartyId===newSupplier.id).length,2);
+assert.equal((await service.catalog('tenant',newSupplier.id)).priceList.id,changedPrice.id);
+console.log('PASS: availability and assortment growth are not price revisions; actual price change is');
