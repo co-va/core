@@ -23,6 +23,11 @@ try {
     const tubeQuote=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
     assert.equal(tubeQuote.rows[0].unitCost,16.35);
     assert.equal(tubeQuote.rows[0].amount,523.2);
+    const stockView = await new InventoryService(tx,null,new InventoryCriteriaService(tx)).snapshot(tenantId);
+    const displayedTube = stockView.items.find(item => item.itemId === 'receipt-piece-tube');
+    assert.ok(displayedTube);
+    assert.equal(displayedTube.consumeUnitPrice, tubeQuote.rows[0].unitCost, 'Card and current expenses use the same rate');
+    assert.equal(displayedTube.consumeUnitPrice, 16.35, 'One tube is not one gram');
     await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:1}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),16.35,'Legacy one piece is not one gram');
     const onePrice=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
