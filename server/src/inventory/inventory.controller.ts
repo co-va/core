@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, GatewayTimeoutException, HttpException, Body, Controller, Delete, Get, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { InventoryService } from './inventory.service';
@@ -231,7 +231,14 @@ export class InventoryController {
     return this.inventory.deletePurchaseOrder(request.auth!.tenantId, orderId);
   }
 
-  // Download/share only a saved, tenant-owned supplier document.
+  // Core owns the persisted, tenant-scoped facts; Professional owns rendering.
+  @Get('orders/:orderId/export-data')
+  orderExportData(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string) {
+    return this.documents.supplierDocument(request.auth!.tenantId, orderId);
+  }
+
+  // Preserve the published API contract for existing Professional clients.
+  // This route is transport only; there is no second PDF/XLSX renderer in Core.
   @Get('orders/:orderId/export/:format')
   async exportOrder(
     @Req() request: AuthenticatedRequest,
@@ -242,13 +249,39 @@ export class InventoryController {
     if (format !== 'pdf' && format !== 'xlsx') {
       throw new BadRequestException('Формат: PDF или Excel');
     }
-    const order = await this.documents.supplierDocument(request.auth!.tenantId, orderId);
-    const bytes = format === 'pdf'
-      ? await this.documents.pdf(order)
-      : await this.documents.excel(order);
-    const label = String(orderId).replaceAll('-', '').slice(0, 12).toUpperCase();
-    response.setHeader('Content-Type', format === 'pdf' ? 'application/pdf'
-      : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    const origin = new URL(process.env.PROFESSIONAL_SERVER_ORIGIN || 'https://prof.va-tools.ru');
+    if (origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash ||
+        (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['localhost','127.0.0.1'].includes(origin.hostname)))) {
+      throw new BadGatewayException('Сервер Professional недоступен.');
+    }
+    const url = new URL('/api/professional/inventory/orders/' + encodeURIComponent(orderId) + '/export/' + format, origin);
+    const contentType = format === 'pdf' ? 'application/pdf'
+      : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+    let bytes: Buffer;
+    try {
+      const upstream = await fetch(url, {
+        method: 'GET', headers: { authorization: String(request.headers.authorization || ''), accept: contentType },
+        redirect: 'error', signal: AbortSignal.timeout(50000), cache: 'no-store',
+      });
+      if (!upstream.ok) {
+        if (upstream.body) await upstream.body.cancel().catch(() => {});
+        if ([401,403,404].includes(upstream.status)) throw new HttpException('Заказ недоступен.', upstream.status);
+        if (upstream.status === 504) throw new GatewayTimeoutException('Сервер Professional не ответил.');
+        throw new BadGatewayException('Не удалось подготовить файл заказа.');
+      }
+      if (upstream.headers.get('content-type')?.split(';')[0].trim() !== contentType) {
+        if (upstream.body) await upstream.body.cancel().catch(() => {});
+        throw new BadGatewayException('Получен неверный формат заказа.');
+      }
+      bytes = Buffer.from(await upstream.arrayBuffer());
+      if (!bytes.length) throw new BadGatewayException('Получен пустой файл заказа.');
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      if (error instanceof Error && error.name === 'TimeoutError') throw new GatewayTimeoutException('Сервер Professional не ответил.');
+      throw new BadGatewayException('Сервер Professional недоступен.');
+    }
+    const label = String(orderId).replaceAll('-', '').slice(0, 12).toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+    response.setHeader('Content-Type', contentType);
     response.setHeader('Content-Disposition', `attachment; filename="zakaz_${label}.${format}"`);
     response.setHeader('Cache-Control', 'private, no-store');
     response.send(bytes);
