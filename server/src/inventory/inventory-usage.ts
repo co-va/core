@@ -24,7 +24,8 @@ export function canonicalInventoryUnit(value: unknown): InventoryAmountUnit | nu
 export function stockQuantityForUnit(item: {
   unit?: unknown; packageQuantity?: unknown; netPackageWeight?: unknown;
   nominalQuantity?: unknown; nominalUnit?: unknown; conversionRules?: unknown;
-}, quantity: number, enteredUnit: unknown): number {
+}, quantity: number, enteredUnit: unknown, roundToStockPrecision = true): number {
+  const finish = (value: number) => roundToStockPrecision ? Math.round(value * 1000) / 1000 : value;
   const stock = canonicalInventoryUnit(item.unit);
   const requested = canonicalInventoryUnit(enteredUnit);
   if (!stock || !requested) throw new Error('Неизвестная единица списания');
@@ -33,13 +34,13 @@ export function stockQuantityForUnit(item: {
   // Intrinsic metric conversions never require a new stock unit.
   const metric = Object.fromEntries([['кг>г', 1000], ['г>кг', 0.001], ['л>мл', 1000], ['мл>л', 0.001], ['м>см', 100], ['см>м', 0.01]]);
   const intrinsic = metric[requested + '>' + stock];
-  if (intrinsic) return Math.round(quantity * intrinsic * 1000) / 1000;
+  if (intrinsic) return finish(quantity * intrinsic);
   const rules = Array.isArray(item.conversionRules) ? item.conversionRules : [];
   const explicit = rules.find((entry) => canonicalInventoryUnit(entry?.unit) === requested);
   if (explicit) {
     const factor = Number(explicit.stockPerUnit);
     if (!(factor > 0) || !Number.isFinite(factor)) throw new Error('Неверный коэффициент пересчёта');
-    return Math.round(quantity * factor * 1000) / 1000;
+    return finish(quantity * factor);
   }
   // A commercial nominal (100 ml) never implies a weight. A distinct,
   // explicitly saved stock quantity (85 g) is required for this conversion.
@@ -47,7 +48,7 @@ export function stockQuantityForUnit(item: {
   const nominal = Number(item.nominalQuantity);
   const stockPack = Number(item.packageQuantity);
   if (nominalUnit === requested && nominal > 0 && stockPack > 0 && Number.isFinite(nominal) && Number.isFinite(stockPack)) {
-    return Math.round(quantity * stockPack / nominal * 1000) / 1000;
+    return finish(quantity * stockPack / nominal);
   }
   if (requested === 'уп.' || (requested === 'шт.' && (stock === 'г' || stock === 'мл'))) {
     if (!Number.isSafeInteger(quantity)) throw new Error('Количество упаковок и штук должно быть целым');
@@ -60,7 +61,7 @@ export function stockQuantityForUnit(item: {
     if (capacity === null) throw new Error(
       requested === 'уп.' ? 'Укажите количество внутри упаковки' : 'Сначала укажите содержимое одной штуки',
     );
-    return Math.round(quantity * capacity * 1000) / 1000;
+    return finish(quantity * capacity);
   }
   throw new Error('Нельзя пересчитать единицу списания в единицу складского учёта');
 }

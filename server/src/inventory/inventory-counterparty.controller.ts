@@ -102,6 +102,17 @@ export class InventoryCounterpartyController {
     return this.companies.import(request.auth!.tenantId, id, file, confirmedPdf === 'true', effectiveFrom);
   }
 
+  @Get(':id/pricelists/:listId')
+  datedCatalog(@Req() request:Authorized,@Param('id') id:string,@Param('listId') listId:string,
+    @Query('search') search='',@Query('skip') skip='0',@Query('excluded') excluded='false',@Query('take') take='100') {
+    return this.companies.catalog(request.auth!.tenantId,id,search,Number(skip),excluded==='true',Number(take),listId);
+  }
+
+  @Put(':id/pricelists/:listId')
+  changeDate(@Req() request:Authorized,@Param('id') id:string,@Param('listId') listId:string,@Body('effectiveFrom') effectiveFrom:unknown) {
+    return this.companies.changeCatalogDate(request.auth!.tenantId,id,listId,effectiveFrom);
+  }
+
   @Get(':id/pricelists/:listId/download')
   async download(@Req() request: Authorized, @Param('id') id: string, @Param('listId') listId: string,
     @Res() response: Response) {

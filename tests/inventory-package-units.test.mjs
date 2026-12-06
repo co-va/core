@@ -5,10 +5,10 @@ import { createHash as createHashForTest } from 'node:crypto';
 let code=readFileSync('server/src/inventory/inventory-usage.ts','utf8');
 code=code.replace(/^export type InventoryAmountUnit = .*;\n/m,'')
   .replace(/export function /g,'function ')
-  .replace(/value: unknown/g,'value')
+  .replace(/value: unknown/g,'value').replace(/value: number/g,'value')
   .replace(/\): InventoryAmountUnit \| null/g,')')
-  .replace(/item: \{[\s\S]*?\}, quantity: number, enteredUnit: unknown\): number/g,
-    'item, quantity, enteredUnit)');
+  .replace(/item: \{[\s\S]*?\}, quantity: number, enteredUnit: unknown, roundToStockPrecision = true\): number/g,
+    'item, quantity, enteredUnit, roundToStockPrecision = true)');
 const { canonicalInventoryUnit, stockQuantityForUnit } =
   new Function(code+';return {canonicalInventoryUnit,stockQuantityForUnit};')();
 
@@ -20,6 +20,8 @@ assert.equal(stockQuantityForUnit({unit:'г',netPackageWeight:75},1,'уп.'),75)
 assert.equal(stockQuantityForUnit({unit:'мл',packageQuantity:250},2,'уп.'),500);
 assert.equal(stockQuantityForUnit({unit:'г',netPackageWeight:75},2,'шт.'),150);
 assert.equal(stockQuantityForUnit({unit:'шт.',packageQuantity:100},3,'шт.'),3);
+assert.equal(stockQuantityForUnit({unit:'шт.',conversionRules:[{unit:'г',stockPerUnit:1/85}]},1,'г',false),1/85);
+assert.equal(stockQuantityForUnit({unit:'шт.',conversionRules:[{unit:'г',stockPerUnit:1/85}]},1,'г'),0.012);
 assert.throws(()=>stockQuantityForUnit({unit:'шт.',packageQuantity:null},1,'уп.'),/количество внутри упаковки/i);
 assert.throws(()=>stockQuantityForUnit({unit:'шт.',packageQuantity:100},1.5,'уп.'),/целым/i);
 assert.throws(()=>stockQuantityForUnit({unit:'г'},1,'мл'),/нельзя пересчитать/i);
@@ -48,31 +50,13 @@ assert.equal(basePricing(card,[{...quote,actualPrice:9999}]).baseUnitPrice,12.35
 assert.equal(basePricing({...card,baseUnitPrice:null},[quote]).baseUnitPrice,null);
 assert.equal(basePricing({...card,baseUnitPrice:0},[quote]).baseUnitPrice,0);
 const costingSource=readFileSync('server/src/inventory/inventory.service.ts','utf8');
-// The stock card exposes current procurement, not a dated expense lookup.
-const snapshotStart=costingSource.indexOf('  async snapshot(');
-const snapshotEnd=costingSource.indexOf('  private ',snapshotStart);
-assert.ok(snapshotStart>=0&&snapshotEnd>snapshotStart);
-const stockSnapshot=costingSource.slice(snapshotStart,snapshotEnd);
-assert.match(stockSnapshot,/resolveInventoryBasePricing\(item, itemOffers\)/);
-assert.doesNotMatch(stockSnapshot,/unitCostPeriods|currentRates|consumptionUnitCostInTx|inventory_cost_rate_at/);
-
-const startCost=costingSource.indexOf('  private async consumptionUnitCostInTx(');
-const endCost=costingSource.indexOf('  // Allocate physical lots only.',startCost);
-assert.ok(startCost>=0&&endCost>startCost);
-const resolver=costingSource.slice(startCost,endCost);
-assert.match(resolver,/inventory_cost_rate_at/);
-assert.doesNotMatch(resolver,/findMany|findFirst|baseUnitPrice/);
-const materialization=readFileSync('server/prisma/migrations/20261206074000_inventory_materialized_record_cost/migration.sql','utf8');
-assert.match(materialization,/ORDER BY p\."effectiveFrom" DESC LIMIT 1/);
-assert.match(materialization,/ORDER BY p\."effectiveFrom" ASC LIMIT 1/);
-assert.match(materialization,/AFTER INSERT OR UPDATE OR DELETE ON "InventoryUnitCostPeriod"/);
-const readStart=costingSource.indexOf('  async recordConsumptionCosts(');
-const readEnd=costingSource.indexOf('  // All quotes use the same timeline;',readStart);
-assert.ok(readStart>=0&&readEnd>readStart);
-assert.doesNotMatch(costingSource.slice(readStart,readEnd),/inventory_cost_rate_at|consumptionUnitCostInTx|unitCostPeriods|quoteConsumptionCosts/);
+// The contract is numerical, not a particular query, cache or trigger.
+ // Card/dated expense parity and historical boundaries are exercised against
+ // actual PostgreSQL by server/scripts/check-inventory-unit-cost.mjs.
+ // Do not prohibit sharing a resolver or pin the read/write implementation.
 assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
 assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
-console.log('PASS: single database timeline resolver, materialization at write time, saved-money-only reads');
+console.log('PASS: inventory price and quantity invariants; dated amounts covered by PostgreSQL smoke');
 
 // Old deployed clients may still ask for a recovery preview. It must not
 // scan, calculate or mutate expense history after timeline unification.

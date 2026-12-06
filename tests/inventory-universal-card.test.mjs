@@ -22,9 +22,9 @@ for(const route of ["@Post('storage-locations')","@Put('storage-locations/:locat
 let code=readFileSync('server/src/inventory/inventory-usage.ts','utf8');
 code=code.replace(/^export type InventoryAmountUnit = .*;\n/m,'')
   .replace(/export function /g,'function ')
-  .replace(/value: unknown/g,'value')
+  .replace(/value: unknown/g,'value').replace(/value: number/g,'value')
   .replace(/\): InventoryAmountUnit \| null/g,')')
-  .replace(/item: \{[\s\S]*?\}, quantity: number, enteredUnit: unknown\): number/g,'item, quantity, enteredUnit)');
+  .replace(/item: \{[\s\S]*?\}, quantity: number, enteredUnit: unknown, roundToStockPrecision = true\): number/g,'item, quantity, enteredUnit, roundToStockPrecision = true)');
 const {stockQuantityForUnit} = new Function(code+';return {stockQuantityForUnit};')();
 assert.equal(stockQuantityForUnit({unit:'г',nominalUnit:'мл',nominalQuantity:100,packageQuantity:85},100,'мл'),85);
 assert.equal(stockQuantityForUnit({unit:'г',nominalUnit:'мл',nominalQuantity:100,packageQuantity:85},1,'шт.'),85);
