@@ -916,16 +916,16 @@ jobs:
         run: docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-inventory-positions.mjs
       - name: Verify persisted inventory unit cost with real PostgreSQL
         run: docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-inventory-unit-cost.mjs
-      - name: Verify transferred order export with both real backends and isolated PostgreSQL
+      - name: Verify Professional stock facts, analytics and export with both backends and PostgreSQL
         shell: bash
         run: |
           set -euo pipefail
           candidate="$(mktemp -d)"
           trap 'rm -rf "$candidate"' EXIT
           git -C "$candidate" init -q
-          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 798f3634bb05542c400ee4f785fd44ba35d5675d
+          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 1ada625cfb695be4d64fc322f857819a9d2b31a7
           git -C "$candidate" checkout --detach -q FETCH_HEAD
-          test "$(git -C "$candidate" rev-parse HEAD)" = "798f3634bb05542c400ee4f785fd44ba35d5675d"
+          test "$(git -C "$candidate" rev-parse HEAD)" = "1ada625cfb695be4d64fc322f857819a9d2b31a7"
           cid="$(docker compose -f docker-compose.staging.yml ps -q backend)"
           docker exec "$cid" mkdir -p /app/server/professional-candidate
           docker cp "$candidate/backend" "$cid:/app/server/professional-candidate/backend"

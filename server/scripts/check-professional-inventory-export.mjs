@@ -35,7 +35,7 @@ Module({
     { provide: PrismaService, useValue: prisma },
     { provide: JwtService, useValue: jwt },
     JwtAuthGuard,
-    { provide: InventoryService, useValue: {} },
+    { provide: InventoryService, useValue: new InventoryService(prisma, null, new InventoryCriteriaService(prisma)) },
     { provide: InventoryCriteriaService, useValue: {} },
     { provide: InventoryCriteriaRecoveryService, useValue: {} },
     { provide: InventoryOrderExportService, useValue: new InventoryOrderExportService(prisma) },
@@ -48,6 +48,16 @@ try {
   otherAccount = await prisma.platformAccount.create({data:{email:otherTenantId+'@fixture.invalid',passwordHash:'unused'}});
   await prisma.membership.createMany({data:[{tenantId,platformAccountId:account.id,role:'OWNER'},{tenantId:otherTenantId,platformAccountId:otherAccount.id,role:'OWNER'}]});
   await prisma.inventoryItem.create({data:{tenantId,itemId:'item',name:'Current name',sku:'CURRENT',unit:'шт.',position:1}});
+  const tube=await prisma.inventoryItem.create({data:{
+    tenantId,itemId:'11N',name:'Fixture tube',unit:'г',receiptUnit:'шт.',consumeUnit:'г',
+    grossWeight:107,tareWeight:20,packageQuantity:87,nominalUnit:'г',nominalQuantity:87,
+    referencePrice:1075.25,conversionRules:[{unit:'шт.',stockPerUnit:87}],position:2,
+  }});
+  await prisma.inventoryUnitCostPeriod.upsert({
+    where:{tenantId_inventoryItemId_effectiveFrom:{tenantId,inventoryItemId:tube.id,effectiveFrom:new Date('2012-01-01T00:00:00Z')}},
+    create:{tenantId,inventoryItemId:tube.id,effectiveFrom:new Date('2012-01-01T00:00:00Z'),unitCost:8},
+    update:{unitCost:8},
+  });
   await prisma.inventoryPurchaseOrder.create({data:{
     tenantId, orderId, createdAt:new Date('2026-12-06T00:00:00Z'),
     lines:{create:[
@@ -73,6 +83,31 @@ try {
   process.env.PROFESSIONAL_SERVER_ORIGIN = 'http://127.0.0.1:' + professional.address().port;
   const auth = {headers:{Authorization:'Bearer '+await jwt.signAsync({sub:account.id,tenantId,role:'OWNER'})}};
   const foreign = {headers:{Authorization:'Bearer '+await jwt.signAsync({sub:otherAccount.id,tenantId:otherTenantId,role:'OWNER'})}};
+  const rawUrl=coreOrigin+'/inventory/items/11N/stock-facts';
+  const analyticsUrl=process.env.PROFESSIONAL_SERVER_ORIGIN+'/api/professional/inventory/items/11N/cost-history';
+  assert.equal((await fetch(rawUrl)).status,401);
+  assert.equal((await fetch(rawUrl,foreign)).status,404);
+  assert.equal((await fetch(analyticsUrl,foreign)).status,404);
+  const rawResponse=await fetch(rawUrl,auth);
+  assert.equal(rawResponse.status,200);
+  const stockFacts=await rawResponse.json();
+  assert.equal(stockFacts.item.unit,'г');
+  assert.equal(stockFacts.item.receiptUnit,'шт.');
+  assert.equal(Number(stockFacts.item.grossWeight),107);
+  assert.equal(Number(stockFacts.item.tareWeight),20);
+  assert.ok(stockFacts.periods.some(p=>Number(p.unitCost)===12.3592),'Expected stored current rate from existing pricing writer');
+  assert.equal(Object.hasOwn(stockFacts,'unitCost'),false,'Core returns facts, not an analytical rate');
+  const analytical=await fetch(analyticsUrl,auth);
+  assert.equal(analytical.status,200,analytical.ok?undefined:await analytical.text());
+  const view=await analytical.json();
+  assert.equal(view.unit,'г');
+  assert.equal(view.net,87);
+  assert.equal(view.unitCost,12.3592);
+  assert.equal(view.facts.receiptUnit,'шт.');
+  assert.equal(view.periods[0].unitCost,8);
+  assert.equal(view.periods.at(-1).unitCost,12.3592);
+  assert.equal((await fetch(analyticsUrl,{...auth,method:'POST'})).status,405);
+  console.log('PASS: Core storage facts + Professional stock analytics, 1075.25/87 -> persisted 12.3592, history and tenant isolation');
   const base = coreOrigin+'/inventory/orders/'+orderId;
   assert.equal((await fetch(base+'/export-data')).status,401);
   assert.equal((await fetch(base+'/export/pdf')).status,401);

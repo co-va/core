@@ -23,6 +23,12 @@ export class InventoryController {
     return this.inventory.snapshot(request.auth!.tenantId);
   }
 
+  // Storage facts only. Professional owns warehouse analytics and unit presentation.
+  @Get('items/:itemId/stock-facts')
+  itemStockFacts(@Req() request: AuthenticatedRequest, @Param('itemId') itemId: string) {
+    return this.inventory.itemStockFacts(request.auth!.tenantId, itemId);
+  }
+
   @Get('records/:recordId/consumption-costs')
   recordConsumptionCosts(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string) {
     return this.inventory.recordConsumptionCosts(request.auth!.tenantId, recordId);

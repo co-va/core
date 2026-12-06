@@ -275,6 +275,37 @@ export class InventoryService {
   constructor(private readonly prisma: PrismaService, private readonly finance: FinanceService,
     private readonly criteria: InventoryCriteriaService) {}
 
+  // Tenant-scoped storage boundary: no selection of effective rates, unit
+  // conversion, purchase calculation, or analytical projection here.
+  async itemStockFacts(tenantId: string, itemId: string) {
+    const item = await this.prisma.inventoryItem.findFirst({
+      where: { tenantId, itemId, archivedAt: null },
+      select: { id: true, itemId: true, unit: true, receiptUnit: true,
+        consumeUnit: true, saleUnit: true, canSell: true, nominalQuantity: true,
+        nominalUnit: true, packageQuantity: true, grossWeight: true, tareWeight: true,
+        conversionRules: true, referencePrice: true, baseUnitPrice: true, primaryOfferId: true },
+    });
+    if (!item) throw new NotFoundException('Складская позиция не найдена.');
+    const [periods, primaryOffer] = await Promise.all([
+      this.prisma.inventoryUnitCostPeriod.findMany({
+        where: { tenantId, inventoryItemId: item.id },
+        select: { effectiveFrom: true, unitCost: true, catalogId: true },
+        orderBy: { effectiveFrom: 'asc' },
+      }),
+      item.primaryOfferId ? this.prisma.inventorySupplierOffer.findFirst({
+        where: { tenantId, inventoryItemId: item.id, offerId: item.primaryOfferId, isActive: true },
+        select: { supplier: true, listPrice: true, actualPrice: true, discountPercent: true, agreementPriced: true },
+      }) : Promise.resolve(null),
+    ]);
+    const ids = [...new Set(periods.map(row => row.catalogId).filter((id): id is string => !!id))];
+    const catalogs = ids.length ? await this.prisma.inventoryCounterpartyPriceList.findMany({
+      where: { tenantId, id: { in: ids } },
+      select: { id: true, filename: true, counterparty: { select: { name: true } } },
+    }) : [];
+    const { id, ...facts } = item;
+    return { item: facts, primaryOffer, periods, catalogs };
+  }
+
   private groupName(value: unknown) {
     const name = text(value);
     if (!name || name.length > 120) throw new BadRequestException('Название группы: 1–120 символов.');
