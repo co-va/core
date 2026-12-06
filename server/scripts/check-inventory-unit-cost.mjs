@@ -64,14 +64,14 @@ try {
     assert.equal(Number((await load()).baseUnitPrice),16,'Archived imports cannot overwrite current card');
     const frozen=await tx.inventoryUnitCostPeriod.findMany({where:{tenantId,inventoryItemId:card.id,effectiveFrom:{lt:new Date('2013-01-01')}}});
     assert.deepEqual(frozen.sort((a,b)=>a.effectiveFrom-b.effectiveFrom).map(x=>Number(x.unitCost)),[7.4,8]);
-    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-06-30'),true),7.4);
-    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-07-01'),true),8);
-    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2011-12-31'),true),7.4);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-06-30')),7.4);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-07-01')),8);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2011-12-31')),7.4);
     const now = new Date();
     await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',occurredAt:old.toISOString(),lines:[{itemId:'tube',quantity:85,unitCost:10}]});
-    const expense = (quantity, date, historical=false) => service.createMovementInTx(tx,tenantId,{
+    const expense = (quantity, date) => service.createMovementInTx(tx,tenantId,{
       kind:'CONSUMPTION',occurredAt:date.toISOString(),lines:[{itemId:'tube',quantity}],
-    },{historicalConsumption:historical});
+    });
     const lineFor = async movement => tx.inventoryMovementLine.findFirst({where:{tenantId,inventoryMovementId:movement.id}});
     const first = await expense(3,now);
     assert.equal(Number((await lineFor(first)).amount),48);
@@ -101,7 +101,7 @@ try {
     await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:'tube',quantity:3,occurredAt:'2012-03-01T12:00:00Z',recordId:'old-visit',procedureKey:'dye'},historicalImport,tx);
     assert.equal(Number((await lineFor(importedMovement)).amount),27,'Repeat import preserves the materialized amount');
     assert.equal(Number((await load()).baseUnitPrice),12);
-    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01'),true),9);
+    assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01')),9);
     const revisedView=await transactionalService.recordConsumptionCosts(tenantId,'old-visit');
     assert.equal(revisedView.total,27,'Opening a visit reads the already materialized corrected amount');
     const datedQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2012-03-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
@@ -113,7 +113,7 @@ try {
     const second=await expense(3,new Date(now.getTime()+1));
     assert.equal(Number((await lineFor(second)).amount),36);
     assert.equal(Number((await lineFor(first)).amount),48);
-    const earlier=await expense(2,new Date(old.getTime()+1000),true);
+    const earlier=await expense(2,new Date(old.getTime()+1000));
     assert.equal(Number((await lineFor(earlier)).amount),16,'The applicable saved 2012 catalog rate is 8 until superseded');
     assert.equal(Number((await lineFor(first)).amount),48,'Physical chronology rebuild must not change saved movement ledger');
     assert.equal(Number((await lineFor(second)).amount),36);
