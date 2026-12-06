@@ -415,7 +415,7 @@ export class InventoryService {
       this.prisma.inventoryMovementLine.findMany({
         where:{tenantId,movement:{tenantId,recordId,status:'completed',
           OR:[{kind:'CONSUMPTION'},{kind:'CORRECTION',sourceType:'record-consumption'}]}},
-        include:{movement:{select:{procedureKey:true,occurredAt:true}},item:true},
+        include:{movement:{select:{procedureKey:true,occurredAt:true}},item:{include:{unitCostPeriods:{where:{unitCost:{not:null}},orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true}}}}},
         orderBy:{createdAt:'asc'},
       }),
     ]);
@@ -453,7 +453,7 @@ export class InventoryService {
       throw new BadRequestException('Некорректная дата расхода.');
     const requested=input.map(objectValue);
     const ids=[...new Set(requested.map(row=>text(row.itemId)))].filter(Boolean);
-    const items=await this.prisma.inventoryItem.findMany({where:{tenantId,itemId:{in:ids}}});
+    const items=await this.prisma.inventoryItem.findMany({where:{tenantId,itemId:{in:ids}},include:{unitCostPeriods:{where:{unitCost:{not:null}},orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true}}}});
     const rates=new Map(await Promise.all(items.map(async item=>[item.itemId,
       await this.consumptionUnitCostInTx(this.prisma,tenantId,item,date,true)] as const)));
     const byId=new Map(items.map(item=>[item.itemId,item]));
@@ -483,6 +483,7 @@ export class InventoryService {
     const [items, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements] = await Promise.all([
       this.prisma.inventoryItem.findMany({
         where: { tenantId, archivedAt: null },
+        include:{unitCostPeriods:{where:{unitCost:{not:null}},orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true}}},
         orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }, { name: 'asc' }],
       }),
       this.prisma.inventoryLot.findMany({
@@ -704,6 +705,8 @@ export class InventoryService {
       }
       return values;
     };
+    const currentRates=new Map(await Promise.all((orderedItems as AnyRecord[]).map(async item=>[item.id,
+      await this.consumptionUnitCostInTx(this.prisma,tenantId,{...item,unitCostPeriods:item.unitCostPeriods??[]},new Date(),false)] as const)));
     return {
       classificationGroups: (classificationGroups as AnyRecord[]).map(row => ({
         groupId: row.groupId, parentGroupId: row.parentGroupId,
@@ -713,7 +716,7 @@ export class InventoryService {
         const grossWeight = item.grossWeight == null ? null : decimalNumber(item.grossWeight);
         const tareWeight = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
         const itemOffers = offersByItem.get(item.id) || [];
-        const basePricing = resolveInventoryBasePricing(item, itemOffers);
+        const basePricing = resolveInventoryBasePricing({...item,baseUnitPrice:currentRates.get(item.id)??null}, itemOffers);
         const expenseUnit=item.consumeUnit||canonicalInventoryUnit(item.unit);
         let consumeUnitPrice:number|null=null;
         if(basePricing.baseUnitPrice!=null&&expenseUnit){
@@ -2845,8 +2848,6 @@ export class InventoryService {
     return movementId;
   }
 
-  // A read-only recovery plan for the legacy pack-price fallback. All money
-  // changes remain scoped to posted record consumption and are user-confirmed.
   // Compatibility for the deployed pre-timeline client only. No competing
   // historical recovery calculation or write remains. Remove these routes
   // after older clients are retired.
@@ -2865,16 +2866,21 @@ export class InventoryService {
 
   // Every expense uses one known rate on its effective date.
   private async consumptionUnitCostInTx(tx: Tx, tenantId: string, item: AnyRecord, occurredAt: Date, _historical: boolean) {
-    const day=new Date(occurredAt.toISOString().slice(0,10)+'T00:00:00.000Z');
-    const known={tenantId,inventoryItemId:item.id,unitCost:{not:null}};
-    const period=await tx.inventoryUnitCostPeriod.findFirst({
-      where:{...known,effectiveFrom:{lte:day}},orderBy:{effectiveFrom:'desc'},select:{unitCost:true},
-    })||await tx.inventoryUnitCostPeriod.findFirst({
-      where:known,orderBy:{effectiveFrom:'asc'},select:{unitCost:true},
-    });
-    // The earliest known price extends backwards. A missing later quote
-    // does not erase the preceding known rate. No purchase/pack calculation here.
-    const value=period?.unitCost??item.baseUnitPrice;
+    const day=occurredAt.toISOString().slice(0,10);
+    // Bulk read callers preload the same ordered timeline; posting loads it
+    // for the single affected stock item. No scan of historical movements.
+    const periods=Array.isArray(item.unitCostPeriods)?item.unitCostPeriods:
+      await tx.inventoryUnitCostPeriod.findMany({
+        where:{tenantId,inventoryItemId:item.id,unitCost:{not:null}},
+        orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true},
+      });
+    const known=periods.filter(period=>period.unitCost!=null);
+    let selected=known[0];
+    for(const period of known){
+      if(new Date(period.effectiveFrom).toISOString().slice(0,10)>day)break;
+      selected=period;
+    }
+    const value=selected?.unitCost;
     const rate=value==null?null:Number(value);
     return rate!=null&&Number.isFinite(rate)&&rate>=0?rate:null;
   }
@@ -2949,7 +2955,7 @@ export class InventoryService {
 
     // Unallocated physical stock uses the one saved rate, never a maximum
     // of unrelated supplier pack quotes or a scan of historical prices.
-    const currentUnitCost = decimalNumber(item.baseUnitPrice);
+    const currentUnitCost = (await this.consumptionUnitCostInTx(tx,tenantId,item,new Date(),false))??0;
 
     const chronological = [...(lines as AnyRecord[])].sort((left, right) => {
       const leftMovement = movementById.get(left.inventoryMovementId) as AnyRecord;
