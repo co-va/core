@@ -488,15 +488,27 @@ export class InventoryService {
       const receipt = this.expenseCost(item, { itemId, unit: receiptUnit, quantity: 1 }, period);
       const source = row.catalogId ? sources.get(row.catalogId) : undefined;
       return { effectiveFrom: dates[i], effectiveTo: dates[i+1] ?? null,
-        unitCost: quote.unitCost, receiptEquivalent: receipt.amount,
+        unitCost: quote.unitCost, stockUnitCost: period.unitCost, receiptEquivalent: receipt.amount,
         counterpartyName: source?.counterparty.name ?? null, catalogFilename: source?.filename ?? null,
         catalogId: row.catalogId };
     });
     const currentPeriod = (await this.pricePeriods(this.prisma, tenantId, [itemId], today)).get(itemId);
     const current = this.expenseCost(item, { itemId, unit, quantity: 1 }, currentPeriod);
+    const primary = item.supplierOffers.find((offer: AnyRecord) => offer.offerId === item.primaryOfferId);
     return { itemId, today, unit, receiptUnit, gross, tare, net, contents,
       purchasePrice: pricing.basePrice, purchaseSource: pricing.primarySupplier || null,
       unitCost: current.unitCost, periods,
+      facts: { stockUnit: item.unit, receiptUnit: item.receiptUnit, consumeUnit: item.consumeUnit,
+        consumeQuantity: item.consumeQuantity, nominalUnit: item.nominalUnit, nominalQuantity: item.nominalQuantity,
+        packageQuantity: item.packageQuantity, grossWeight: item.grossWeight, tareWeight: item.tareWeight,
+        conversionRules: item.conversionRules, referencePrice: item.referencePrice,
+        baseUnitPrice: item.baseUnitPrice, primaryOfferId: item.primaryOfferId,
+        purchasePriceSource: pricing.basePriceSource,
+        primaryOffer: primary ? { offerId: primary.offerId, counterpartyId: primary.counterpartyId,
+          catalogItemId: primary.catalogItemId, supplier: primary.supplier, listPrice: primary.listPrice,
+          actualPrice: primary.actualPrice, discountPercent: primary.discountPercent,
+          agreementPriced: primary.agreementPriced, unitsPerOffer: primary.unitsPerOffer } : null,
+        currentPeriod: currentPeriod ?? null, quote: current },
       status: !currentPeriod ? 'missing-period' : current.unitCost == null ? 'missing-conversion' : 'known' };
   }
 
