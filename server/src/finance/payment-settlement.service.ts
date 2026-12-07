@@ -426,6 +426,8 @@ export class PaymentSettlementService {
     const refunds = await tx.financeOperation.findMany({
       where: { tenantId, kind: 'refund', originalOperationId: operationId, status: 'completed' },
     });
+    // The existing deposit-discount reversal still consumes this ledger fact.
+    const refundedService = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).serviceAmount), 0));
     const input = objectValue(body);
     const { serviceAmount, tips, restoredDeposits, personalAccountRestored,
       cashServiceAmount, cashRefund } = await planProfessionalPaymentRefund(input, paymentData, refunds.map(row => objectValue(row.data)));
