@@ -66,8 +66,12 @@ test('narrow release after physical Core removal: native Journal, payment, stock
     const m=async p=>import(pathToFileURL(join(candidateRoot,p)).href);
     const {startProfessionalBackend}=await m('backend/server.mjs');
     const {createRecordStockStore}=await m('backend/inventory/record-stock-store.mjs');
-    professional=await startProfessionalBackend({port:0,recordStockStore:createRecordStockStore({origin:await api.getUrl(),key})});
+    professional=await startProfessionalBackend({port:0,stockCutover:true,recordStockStore:createRecordStockStore({origin:await api.getUrl(),key})});
     const professionalUrl='http://127.0.0.1:'+professional.address().port;
+    const mode=await fetch(professionalUrl+'/inventory/record-stock-mode.js');
+    assert.equal(mode.status,200);
+    assert.equal(await mode.text(),'globalThis.__PROFESSIONAL_RECORD_STOCK__ = true;\n');
+    assert.equal(mode.headers.get('cache-control'),'no-store');
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
       professionalUrl,token,record,item:{itemId,name:'Краситель',unit:'г',receiptUnit:'шт.',grossWeight:100,tareWeight:15}});
     const lineRows=()=>db.inventoryMovementLine.findMany({where:{tenantId:tenant.id,

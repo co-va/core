@@ -25,9 +25,9 @@ jobs:
           git fetch --no-tags --depth=1 origin b05c7775f992a1d5d8710914e54f9e90390532ce
           git worktree add --detach "$root/core" b05c7775f992a1d5d8710914e54f9e90390532ce
           git init -q "$root/professional"
-          git -C "$root/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 26e72516541c99db59a89cba95750440063cd976
+          git -C "$root/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 0d766dd8e35a92570922752f4b3facacb13c6a33
           git -C "$root/professional" checkout --detach -q FETCH_HEAD
-          test "$(git -C "$root/professional" rev-parse HEAD)" = "26e72516541c99db59a89cba95750440063cd976"
+          test "$(git -C "$root/professional" rev-parse HEAD)" = "0d766dd8e35a92570922752f4b3facacb13c6a33"
           echo "CORE_RECIPE_TEST_ROOT=$root/core" >> "$GITHUB_ENV"
           echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$root/professional" >> "$GITHUB_ENV"
           echo "PROFESSIONAL_BROWSER_TOOLS=$root/browser" >> "$GITHUB_ENV"
