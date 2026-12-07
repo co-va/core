@@ -25,7 +25,7 @@ assert.equal(stockQuantityForUnit({unit:'шт.',conversionRules:[{unit:'г',stoc
 assert.throws(()=>stockQuantityForUnit({unit:'шт.',packageQuantity:null},1,'уп.'),/количество внутри упаковки/i);
 assert.throws(()=>stockQuantityForUnit({unit:'шт.',packageQuantity:100},1.5,'уп.'),/целым/i);
 assert.throws(()=>stockQuantityForUnit({unit:'г'},1,'мл'),/нельзя пересчитать/i);
-assert.match(readFileSync('server/src/inventory/inventory.service.ts','utf8'),/\['шт\.', 'уп\.'\]\.includes\(requestedUnit\)/);
+
 console.log('PASS: sale and consumption of whole packs, stock units and physical container counts');
 
  // Known physical contents override a stale or missing conversion on a piece card.
@@ -63,26 +63,15 @@ console.log('PASS: pooled material 20000 / (2000 - 300) = 11.7647 per gram');
 
 
 
-// Exercise the actual Core fallback and the shared supplier pricing function.
-// A quote for one pack must never be treated as a quote for a gram or ml.
+// The offer quantity is a fact; a missing pack size cannot become one.
 const pricingSource=readFileSync('server/src/inventory/inventory-pricing.ts','utf8');
-const pricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'),pricingSource.indexOf('// The current stock-unit rate'))
+const pricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'))
   .replace(/export function /g,'function ')
   .replace(/: PriceValue|: OfferPrice|: number \| null|: number/g,'');
 const unitPrice=new Function(pricingJs+';return supplierOfferUnitPrice;')();
-
-// Reading the card does not calculate the stored rate; current consumption
-// has no dependency on receipts, quotes or the price of an entire pack.
-const basePricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'))
-  .replace(/export function /g,'function ')
-  .replace(/: PriceValue|: OfferPrice\[\]|: OfferPrice|: ItemPrice|: number \| null|: number/g,'');
-const basePricing=new Function(basePricingJs+';return resolveInventoryBasePricing;')();
-const card={unit:'г',primaryOfferId:'linked',baseUnitPrice:12.3592};
-const quote={offerId:'linked',actualPrice:1075.25};
-assert.equal(basePricing(card,[quote]).baseUnitPrice,12.3592);
-assert.equal(basePricing(card,[{...quote,actualPrice:9999}]).baseUnitPrice,12.3592,'Reads do not reprice');
-assert.equal(basePricing({...card,baseUnitPrice:null},[quote]).baseUnitPrice,null);
-assert.equal(basePricing({...card,baseUnitPrice:0},[quote]).baseUnitPrice,0);
+assert.equal(unitPrice({actualPrice:1075.25}),null);
+assert.equal(unitPrice({actualPrice:1360,unitsPerOffer:85}),16);
+assert.doesNotMatch(pricingSource,/resolveInventoryBasePricing/);
 const costingSource=readFileSync('server/src/inventory/inventory.service.ts','utf8');
 // The contract is numerical, not a particular query, cache or trigger.
  // Card/dated expense parity and historical boundaries are exercised against

@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { InventoryCriteriaService } from './inventory-criteria.service';
 import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
-import { effectiveSupplierOfferPrice, resolveInventoryBasePricing, supplierOfferUnitPrice } from './inventory-pricing';
+import { effectiveSupplierOfferPrice, supplierOfferUnitPrice } from './inventory-pricing';
 import { canonicalInventoryUnit, stockQuantityForUnit } from './inventory-usage';
 import { assertStockBarcodeAvailable, selectStockIdentifiers, stockIdentifierPairs } from './inventory-identity';
 
@@ -509,9 +509,6 @@ export class InventoryService {
         const grossWeight = item.grossWeight == null ? null : decimalNumber(item.grossWeight);
         const tareWeight = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
         const itemOffers = offersByItem.get(item.id) || [];
-        const basePricing = resolveInventoryBasePricing(item, itemOffers);
-        const expenseUnit=item.consumeUnit||canonicalInventoryUnit(item.unit);
-        const consumeUnitPrice=this.expenseCost(item,{itemId:item.itemId,unit:expenseUnit,quantity:1},pricePeriod).unitCost;
         return {
           itemId: item.itemId,
           code: item.code,
@@ -561,9 +558,7 @@ export class InventoryService {
           netPackageWeight: grossWeight != null ? Math.max(0, grossWeight - (tareWeight ?? 0)) : null,
           referencePrice: item.referencePrice == null ? null : decimalNumber(item.referencePrice),
           primaryOfferId: item.primaryOfferId || null,
-          ...basePricing,
-          consumeUnitPrice,
-          pricePeriod:pricePeriod||null,
+          baseUnitPrice: item.baseUnitPrice == null ? null : decimalNumber(item.baseUnitPrice),
           lastPurchasePrice: item.lastPurchasePrice == null ? null : decimalNumber(item.lastPurchasePrice),
           supplierOffers: itemOffers,
           trackLots: item.trackLots,
