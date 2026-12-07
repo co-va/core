@@ -75,6 +75,7 @@ try{
     await tx.inventoryItem.update({where:{id:card.id},data:{grossWeight:100}});
     const supplier=await tx.inventoryCounterparty.create({data:{tenantId,name:'Historical catalog fixture'}});
     const version=async(date,revision,price)=>{
+      // Seed the required source bytes; the pricing regression uses the parsed rows below.
       const list=await tx.inventoryCounterpartyPriceList.create({data:{tenantId,counterpartyId:supplier.id,
         revision,filename:'catalog.xlsx',format:'xlsx',sha256:'catalog-'+revision,parserStatus:'READY',sourceFile:Buffer.from('isolated catalog fixture'),
         effectiveFrom:new Date(date+'T00:00:00Z'),historicalOnly:revision!==1}});
