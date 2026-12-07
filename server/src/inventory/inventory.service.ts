@@ -10,7 +10,7 @@ import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
 import { effectiveSupplierOfferPrice, supplierOfferUnitPrice } from './inventory-pricing';
 import { canonicalInventoryUnit, stockQuantityForUnit } from './inventory-usage';
-import { assertStockBarcodeAvailable, selectStockIdentifiers, stockIdentifierPairs } from './inventory-identity';
+import { assertStockBarcodeAvailable, stockIdentifierPairs } from './inventory-identity';
 
 type AnyRecord = Record<string, any>;
 type Tx = AnyRecord;
@@ -74,25 +74,6 @@ function optionalOfferAmount(value: unknown, label: string, maximum = Infinity):
   return parsed;
 }
 
-// A markup is a signed commercial adjustment; the final sale price remains nonnegative.
-function optionalSaleMarkup(value: unknown): number | null {
-  if (value == null || String(value).trim() === '') return null;
-  const parsed = Number(String(value).replace(',', '.'));
-  if (!Number.isFinite(parsed) || Math.abs(parsed) > 9999999999.9999)
-    throw new BadRequestException('Наценка: неверное значение');
-  return parsed;
-}
-
-// Do not infer the number of tubes from grams. Count is an exact integer or unknown.
-function optionalContainerInteger(value: unknown, label: string, nonnegative = true): number | null {
-  if (value == null || value === '') return null;
-  const numeric = Number(String(value).replace(',', '.'));
-  if (!Number.isSafeInteger(numeric) || (nonnegative && numeric < 0)) {
-    throw new BadRequestException(`${label}: укажите целое число тюбиков.`);
-  }
-  return numeric;
-}
-
 function offerPackSize(value: unknown): number {
   const result = optionalOfferAmount(value, 'Количество в предложении');
   if (result === null || result <= 0) {
@@ -105,17 +86,6 @@ function dateValue(value: unknown, fallback = new Date()): Date {
   if (!value) return fallback;
   const parsed = new Date(String(value));
   return Number.isNaN(parsed.getTime()) ? fallback : parsed;
-}
-
-function optionalUsageUnit(value: unknown): string | null {
-  if (value == null || value === '') return null;
-  const unit = canonicalInventoryUnit(value);
-  if (!unit) throw new BadRequestException('Неизвестная единица списания.');
-  return unit;
-}
-
-function optionalUsageQuantity(value: unknown): number | null {
-  return optionalOfferAmount(value, 'Количество списания', 100000000);
 }
 
 function optionalDate(value: unknown, title: string): Date | null {
@@ -1188,7 +1158,9 @@ export class InventoryService {
     const allowed=new Set(['catalogName','nominalQuantity','nominalUnit','receiptUnit','thresholdUnit','containerMode',
       'conversionRules','resourceLimit','resourceStockQuantity','resourceUnit','resourceExhaustionAction','serviceStartAt','serviceEndAt',
       'name','unit','manufacturer','productType','category','location','supplier','minStock','targetStock','packageQuantity',
-      'grossWeight','tareWeight','lastPurchasePrice','referencePrice']);
+      'grossWeight','tareWeight','lastPurchasePrice','referencePrice','sku','barcode','identifierPairs','targetStockMode',
+      'containerCount','trackLots','canConsume','canSell','consumeUnit','consumeQuantity','saleUnit','saleQuantity',
+      'saleMarkupMode','saleMarkupValue','salePrice']);
     if(Object.keys(plan).some(key=>!allowed.has(key)))throw new BadRequestException('Некорректная карточка склада.');
     return plan;
   }
@@ -1203,7 +1175,7 @@ export class InventoryService {
     const work = async (tx: Tx) => {
       await this.lockInventoryOrder(tx, tenantId);
       await this.assertInventoryNameAvailable(tx, tenantId, name);
-      await assertStockBarcodeAvailable(tx,tenantId,source.barcode);
+      await assertStockBarcodeAvailable(tx,tenantId,card.barcode);
       const code=await this.manualInventoryCode(tx,tenantId,source.code);
       const manufacturer = optionalText(source.manufacturer);
       // Normalize older gaps/blank ranks before determining an insertion slot.
@@ -1228,21 +1200,6 @@ export class InventoryService {
           ...(criteriaValues === undefined ? {} : { criteriaValues }),
           ...card,
           unit,
-          sku: optionalText(source.sku),
-          barcode: optionalText(source.barcode),
-          identifierPairs: stockIdentifierPairs({sku:source.sku,barcode:source.barcode}),
-          targetStockMode: 'overall',
-          containerCount: optionalContainerInteger(source.containerCount, 'Количество тюбиков'),
-          trackLots: source.trackLots !== false,
-          canConsume: source.canConsume !== false,
-          canSell: source.canSell === true,
-          consumeUnit: optionalUsageUnit(source.consumeUnit),
-          consumeQuantity: optionalUsageQuantity(source.consumeQuantity),
-          saleUnit: optionalUsageUnit(source.saleUnit),
-          saleQuantity: optionalUsageQuantity(source.saleQuantity),
-          saleMarkupMode: source.saleMarkupMode === 'amount' ? 'amount' : 'percent',
-          saleMarkupValue: optionalSaleMarkup(source.saleMarkupValue),
-          salePrice: optionalOfferAmount(source.salePrice, 'Цена продажи'),
           position: assignedPosition,
         },
       });
@@ -1265,7 +1222,7 @@ export class InventoryService {
         });
       }
     };
-    if (db) await work(db); else await this.prisma.$transaction(work);
+    if (db) await work(db); else await this.prisma.$transaction(work,{timeout:30000});
 
     return db ? { itemId } : this.snapshot(tenantId);
   }
@@ -1404,11 +1361,7 @@ export class InventoryService {
     // transfer/import transactions may pass their own DB context instead.
     if (!db && 'position' in source && !('expectedPosition' in source))
       throw new BadRequestException('Обновите склад перед изменением номера.');
-    // A number edit or company transfer is atomic with its order adjustment.
-    if (!db && ('code' in source || 'sku' in source || 'barcode' in source || 'name' in source || 'position' in source || 'manufacturer' in source || 'category' in source
-        || 'productType' in source || 'classificationGroupId' in source
-        || 'criteriaValues' in source
-        || 'targetStock' in source || source.archived === true)) {
+    if (!db) {
       await this.prisma.$transaction(async (tx: Tx) => {
         await this.updateItem(tenantId, itemId, body, tx);
       }, { maxWait: 10000, timeout: 60000 });
@@ -1417,6 +1370,7 @@ export class InventoryService {
     const owner = db || this.prisma;
     if (db && ('code' in source || 'sku' in source || 'barcode' in source || 'name' in source || 'position' in source || 'manufacturer' in source || source.archived === true))
       await this.lockInventoryOrder(owner, tenantId);
+    await owner.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId} AND "itemId"=${itemId} FOR UPDATE`;
     const current = await owner.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
     if (!current) throw new NotFoundException('Позиция склада не найдена');
     if ('position' in source && 'expectedPosition' in source
@@ -1438,7 +1392,8 @@ export class InventoryService {
         grossWeight:current.grossWeight,tareWeight:current.tareWeight,resourceLimit:current.resourceLimit,
         resourceUnit:current.resourceUnit,resourceExhaustionAction:current.resourceExhaustionAction,
         resourceStockQuantity:current.resourceStockQuantity,serviceStartAt:current.serviceStartAt,serviceEndAt:current.serviceEndAt,
-        targetStock:current.targetStock,targetStockMode:current.targetStockMode},
+        targetStock:current.targetStock,targetStockMode:current.targetStockMode,
+        sku:current.sku,barcode:current.barcode,identifierPairs:current.identifierPairs},
       hasMovements:Boolean(existingMovement),targets,
       offer:ownerOffer?{listPrice:ownerOffer.listPrice,actualPrice:ownerOffer.actualPrice,
         discountPercent:ownerOffer.discountPercent,agreementPriced:ownerOffer.agreementPriced}:null,
@@ -1449,24 +1404,8 @@ export class InventoryService {
       owner as Prisma.TransactionClient,tenantId,source.criteriaValues,current.criteriaValues);
     if('name' in data)await this.assertInventoryNameAvailable(owner,tenantId,data.name,current.id);
     if('code' in source)data.code=await this.manualInventoryCode(owner,tenantId,source.code,current.id);
-    if('sku' in source||'barcode' in source){
-      const identifiers=selectStockIdentifiers(current,source);
-      if(identifiers.barcode!==current.barcode)await assertStockBarcodeAvailable(owner,tenantId,identifiers.barcode,current.id);
-      Object.assign(data,identifiers);
-    }
-    if ('trackLots' in source) data.trackLots = source.trackLots !== false;
-    if ('canConsume' in source) data.canConsume = source.canConsume !== false;
-    if ('canSell' in source) data.canSell = source.canSell === true;
-    if ('consumeUnit' in source) data.consumeUnit = optionalUsageUnit(source.consumeUnit);
-    if ('saleUnit' in source) data.saleUnit = optionalUsageUnit(source.saleUnit);
-    if ('consumeQuantity' in source) data.consumeQuantity = optionalUsageQuantity(source.consumeQuantity);
-    if ('saleQuantity' in source) data.saleQuantity = optionalUsageQuantity(source.saleQuantity);
-    if ('saleMarkupMode' in source) {
-      if (!['percent', 'amount'].includes(String(source.saleMarkupMode))) throw new BadRequestException('Наценка: выберите % или ₽');
-      data.saleMarkupMode = source.saleMarkupMode;
-    }
-    if ('saleMarkupValue' in source) data.saleMarkupValue = optionalSaleMarkup(source.saleMarkupValue);
-    if ('salePrice' in source) data.salePrice = optionalOfferAmount(source.salePrice, 'Цена продажи');
+    if ('barcode' in data && data.barcode !== current.barcode)
+      await assertStockBarcodeAvailable(owner,tenantId,data.barcode,current.id);
     const manufacturer = 'manufacturer' in data ? data.manufacturer : current.manufacturer;
     const changedManufacturer = manufacturer !== current.manufacturer;
     const positionSpecified = 'position' in source;
