@@ -1,3 +1,4 @@
+import { planProfessionalDepositFunding } from '../finance/professional-payment-plan';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
@@ -58,10 +59,6 @@ function money(value: unknown) {
   return Math.round(Math.max(0, numberValue(value)) * 100) / 100;
 }
 
-function signedMoney(value: unknown) {
-  const number = numberValue(value);
-  return Math.round(number * 100) / 100;
-}
 
 function requiredOccurredAt(value: unknown) {
   const raw = text(value);
@@ -328,21 +325,6 @@ export class DepositService {
     return this.get(tenantId, depositId);
   }
 
-  private assertFundingTarget(row: DepositRow, nextFundedAmount: number) {
-    const terms = objectValue(row.terms);
-    const target = money(terms.amount);
-    const fixed = text(terms.amountMode) === 'fixed' || (!text(terms.amountMode) && target > 0);
-    if (fixed && target > 0 && nextFundedAmount > target + 0.009) {
-      throw new BadRequestException(`По этой программе можно внести не более ${target}`);
-    }
-  }
-
-  private fundingBenefit(terms: JsonObject, amount: number) {
-    return depositBenefitMode(terms) === 'accrual'
-      ? money(amount * depositBenefitRate(terms) / 100)
-      : 0;
-  }
-
   private async createFundingOperation(
     tx: Prisma.TransactionClient,
     tenantId: string,
@@ -422,31 +404,8 @@ export class DepositService {
         where: { tenantId_depositId: { tenantId, depositId: id } },
       }) as DepositRow | null;
       if (!row) throw new NotFoundException('Депозит не найден');
-      const historicTopUp = row.status === 'expired'
-        && occurredAt.getTime() < Date.now()
-        && depositTermActiveAt(row.terms, occurredAt)
-        && occurredAt >= row.fundedAt;
-      if ((!historicTopUp && row.status !== 'active') || !depositTermActiveAt(row.terms, occurredAt)) {
-        throw new BadRequestException('Этот депозит нельзя пополнить на указанную дату');
-      }
-      const nextFunded = money(money(row.initialAmount) + amount);
-      this.assertFundingTarget(row, nextFunded);
-      const terms = objectValue(row.terms);
-      const benefit = this.fundingBenefit(terms, amount);
-      await tx.loyaltyDepositInstance.update({
-        where: { id: row.id },
-        data: historicTopUp
-          // Historic receipt is written to FinanceOperation. The deposit's
-          // current zeroed/expired balance is NOT reopened in 2026.
-          ? { initialAmount: nextFunded }
-          : {
-              initialAmount: nextFunded,
-              principalBalance: money(money(row.principalBalance) + amount),
-              benefitBalance: money(money(row.benefitBalance) + benefit),
-              balance: money(money(row.balance) + amount + benefit),
-              status: 'active',
-            },
-      });
+      const funding = await planProfessionalDepositFunding('add', row, { contribution:amount, occurredAt });
+      await tx.loyaltyDepositInstance.update({ where: { id: row.id }, data: funding });
       await this.createFundingOperation(tx, tenantId, row, operationId, amount, walletId, walletName, occurredAt);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
@@ -494,28 +453,8 @@ export class DepositService {
       const operation = await this.fundingOperation(tx, tenantId, id, text(operationId));
       const previous = objectValue(operation.data);
       const previousAmount = money(previous.amount ?? previous.total);
-      const delta = signedMoney(nextAmount - previousAmount);
-      const terms = objectValue(row.terms);
-      const benefitDelta = depositBenefitMode(terms) === 'accrual'
-        ? signedMoney(delta * depositBenefitRate(terms) / 100)
-        : 0;
-      const nextFunded = signedMoney(money(row.initialAmount) + delta);
-      const nextPrincipal = signedMoney(money(row.principalBalance) + delta);
-      const nextBenefit = signedMoney(money(row.benefitBalance) + benefitDelta);
-      const nextBalance = signedMoney(money(row.balance) + delta + benefitDelta);
-      if (nextFunded <= 0 || nextPrincipal < -0.009 || nextBenefit < -0.009 || nextBalance < -0.009) {
-        throw new BadRequestException('Это внесение уже частично использовано. Для полной отмены удалите карту целиком.');
-      }
-      this.assertFundingTarget(row, nextFunded);
-      await tx.loyaltyDepositInstance.update({
-        where: { id: row.id },
-        data: {
-          initialAmount: money(nextFunded),
-          principalBalance: money(nextPrincipal),
-          benefitBalance: money(nextBenefit),
-          balance: money(nextBalance),
-        },
-      });
+      const funding = await planProfessionalDepositFunding('correct', row, { contribution:nextAmount, previous:previousAmount });
+      await tx.loyaltyDepositInstance.update({ where: { id: row.id }, data: funding });
       await tx.financeLedgerEntry.deleteMany({ where: { tenantId, financeOperationId: operation.id } });
       await tx.financeOperation.update({
         where: { id: operation.id },
@@ -562,25 +501,9 @@ export class DepositService {
       const fundingCount = await tx.financeOperation.count({
         where: { tenantId, kind: 'deposit-funding', sourceType: 'deposit', sourceId: id, status: 'completed' },
       });
-      if (fundingCount <= 1) throw new BadRequestException('Последнее внесение удаляется вместе с картой депозита');
       const data = objectValue(operation.data);
-      const amount = money(data.amount ?? data.total);
-      const terms = objectValue(row.terms);
-      const benefit = this.fundingBenefit(terms, amount);
-      const nextFunded = signedMoney(money(row.initialAmount) - amount);
-      const nextPrincipal = signedMoney(money(row.principalBalance) - amount);
-      const nextBenefit = signedMoney(money(row.benefitBalance) - benefit);
-      const nextBalance = signedMoney(money(row.balance) - amount - benefit);
-      if (nextPrincipal < -0.009 || nextBenefit < -0.009 || nextBalance < -0.009) {
-        throw new BadRequestException('Это внесение уже частично использовано. Для полной отмены удалите карту целиком.');
-      }
-      await tx.loyaltyDepositInstance.update({
-        where: { id: row.id },
-        data: {
-          initialAmount: money(nextFunded), principalBalance: money(nextPrincipal),
-          benefitBalance: money(nextBenefit), balance: money(nextBalance),
-        },
-      });
+      const funding = await planProfessionalDepositFunding('remove', row, { previous:money(data.amount ?? data.total), count:fundingCount });
+      await tx.loyaltyDepositInstance.update({ where: { id: row.id }, data: funding });
       await tx.financeLedgerEntry.deleteMany({ where: { tenantId, financeOperationId: operation.id } });
       await tx.financeOperation.delete({ where: { id: operation.id } });
       await this.syncFundingHead(tx, tenantId, id);
