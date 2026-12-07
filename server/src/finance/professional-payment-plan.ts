@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -349,4 +349,23 @@ export async function mapProfessionalDepositPlans<T, R>(rows: T[], read: (row: T
     result.push(...await Promise.all(rows.slice(offset, offset + 6).map(read)));
   }
   return result;
+}
+
+export async function planProfessionalAccountFields(input: Row) {
+  const plan = await calculate('personal-account', {
+    mode: input.mode,
+    ...(input.direction ? { direction:input.direction } : {}),
+    amount: num(input.amount), balance: num(input.balance), chargeTotal: num(input.chargeTotal),
+    spendLimitPercent: input.spendLimitPercent === '' ? null : optionalNumber(input.spendLimitPercent),
+    outstandingAmount: num(input.outstandingAmount), originalAmount: num(input.originalAmount),
+    enforceSpendLimit: input.enforceSpendLimit === true, hasDebt: input.hasDebt === true,
+  });
+  const moneyKeys: Record<string,string[]> = {
+    movement:['amount','balanceAfter'], availability:['balance','spendLimitPercent','maxSpend'],
+    'record-debt':['outstandingAmount','originalAmount'], 'repay-debt':['outstandingAmount'],
+  };
+  if (!plan || !moneyKeys[input.mode]?.every(key => validMoney(plan[key]))) throw unavailable();
+  if (input.mode === 'record-debt' && typeof plan.skip !== 'boolean') throw unavailable();
+  if (['record-debt','repay-debt'].includes(input.mode) && typeof plan.closed !== 'boolean') throw unavailable();
+  return plan;
 }
