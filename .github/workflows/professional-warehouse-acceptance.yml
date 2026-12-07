@@ -23,6 +23,7 @@ jobs:
           set -euo pipefail
           PROFESSIONAL_PAYMENT_TEST_ROOT="$RUNNER_TEMP/professional-warehouse"
           echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$PROFESSIONAL_PAYMENT_TEST_ROOT" >> "$GITHUB_ENV"
+          echo "PROFESSIONAL_BROWSER_TOOLS=$RUNNER_TEMP/warehouse-browser" >> "$GITHUB_ENV"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git "$PROFESSIONAL_CANDIDATE_SHA"
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
@@ -49,4 +50,7 @@ jobs:
           done
           export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
           (cd "$CORE_RECIPE_TEST_ROOT/server" && npx prisma migrate deploy)
-          node --test tests/warehouse-professional-core-postgres.test.mjs
+          mkdir -p "$PROFESSIONAL_BROWSER_TOOLS"
+          npm --prefix "$PROFESSIONAL_BROWSER_TOOLS" install --no-save --no-package-lock playwright@1.56.1
+          "$PROFESSIONAL_BROWSER_TOOLS/node_modules/.bin/playwright" install chromium
+          node --test tests/warehouse-professional-core-postgres.test.mjs tests/professional-recipe-auto-postgres.test.mjs

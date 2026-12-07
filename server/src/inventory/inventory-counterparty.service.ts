@@ -314,7 +314,7 @@ export class InventoryCounterpartyService {
     }))});
     if(!Array.isArray(revision.matches)||revision.matches.length!==parsed.rows.length||typeof revision.changed!=='boolean')
       throw new BadRequestException('Некорректный план каталога.');
-    const priorById=new Map<string,AnyRecord>(prior.map((row:Record<string,any>)=>[row.id,row]));
+    const priorById=new Map<string,Record<string,any>>(prior.map((row:Record<string,any>)=>[row.id,row]));
     const matched=parsed.rows.map((row,i)=>{
       const plan=revision.matches[i];
       if(!plan||(plan.previousId&&!priorById.has(plan.previousId))||
