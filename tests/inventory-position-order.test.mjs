@@ -78,7 +78,7 @@ assert.deepEqual(moved.ranks.map(row=>row.position),[1,2,3,5]);
 
 const methods=[
   source.slice(source.indexOf('  private async lockInventoryOrder('),source.indexOf('  private stockCardProposal(')),
-  source.slice(source.indexOf('  async archiveSelectedItems('),source.indexOf('  // Archiving only')),
+  source.slice(source.indexOf('  async archiveSelectedItems('),source.indexOf('  async updateItem(')),
   source.slice(source.indexOf('  async repairItemPositions('),source.lastIndexOf('\n}')),
 ];
 assert.ok(methods.every(text=>text.length>100));
