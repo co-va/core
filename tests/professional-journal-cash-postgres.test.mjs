@@ -4,6 +4,11 @@ import {randomUUID} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {pathToFileURL} from 'node:url';
 import {join} from 'node:path';
+import {readFileSync} from 'node:fs';
+
+assert.doesNotMatch(readFileSync('server/src/record/record.service.ts','utf8'), /async saveConsumables\(/);
+assert.doesNotMatch(readFileSync('server/src/business-state/business-state.service.ts','utf8'), /async saveRecordConsumables\(/);
+assert.doesNotMatch(readFileSync('server/src/business-state/business-state.controller.ts','utf8'), /@Put\('records\/:recordId\/consumables'\)/);
 
 const dbUrl=new URL(process.env.DATABASE_URL);
 assert.equal(dbUrl.hostname,'127.0.0.1');
@@ -351,7 +356,7 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
   }
 });
 
-test('posting a paid recipe, editing by delta and reversing all use the same dated ledger exactly once',async()=>{
+test('remaining legacy payment and deletion plus explicit storage facts preserve the dated ledger',async()=>{
   const db=new PrismaService();
   try {
     const tenant=await db.tenant.create({data:{name:'Paired recipe lifecycle '+randomUUID()}});
@@ -387,8 +392,11 @@ test('posting a paid recipe, editing by delta and reversing all use the same dat
     const templates=quantity=>[{procedureId,groups:[{name:'Корни',items:[{itemId,unit:'г',quantity}]}]}];
     const net=async()=> (await savedLines()).reduce((sum,row)=>sum+pDirection(row)*Number(row.quantity),0);
     const pDirection=row=>row.direction==='OUT'?1:-1;
-    const draft=await records.saveConsumables(tenantId,recordId,{templates:templates(10),note:'Сохранить примечание'});
-    assert.equal(draft.posted,false);
+    // Seed a previously saved recipe. The public Core editor was removed;
+    // the real Professional browser editor is verified in the test above.
+    await db.record.update({where:{tenantId_recordId:{tenantId,recordId}},data:{data:{
+      ...record,consumableTemplates:templates(10),consumablesNote:'Сохранить примечание',consumablesPosted:false,
+    }}});
     assert.deepEqual(await savedLines(),[],'Unpaid draft does not touch stock');
     await settlement.recordPayment(tenantId,{
       source:{type:'record',id:recordId},person:{key:personKey},
@@ -412,22 +420,14 @@ test('posting a paid recipe, editing by delta and reversing all use the same dat
     assert.deepEqual([first[0].movement.kind,first[0].direction,Number(first[0].quantity),Number(first[0].unitCost),Number(first[0].amount)],
       ['CONSUMPTION','OUT',10,16,160]);
     assert.equal(first[0].movement.occurredAt.toISOString().slice(0,10),visitDay);
-    const same=await records.saveConsumables(tenantId,recordId,{templates:templates(10)});
-    assert.equal(same.posted,true);
-    assert.equal(same.note,'Сохранить примечание');
-    assert.equal((await savedLines()).length,1,'Same recipe must not post again');
-    await records.saveConsumables(tenantId,recordId,{templates:templates(14)});
-    assert.equal(await net(),14);
-    assert.notEqual((await stockFacts()).stockVersion,stockFirst.stockVersion);
-    assert.deepEqual((await savedLines()).map(row=>Number(row.quantity)).sort((a,b)=>a-b),[4,10]);
     await db.$transaction(tx=>records.releaseRecordSalesInTx(tx,tenantId,recordId));
     assert.equal(await net(),0);
     const afterRelease=await savedLines();
-    assert.equal(afterRelease.length,3);
+    assert.equal(afterRelease.length,2);
     const reversed=afterRelease.find(row=>row.direction==='IN');
-    assert.deepEqual([reversed.movement.kind,Number(reversed.quantity),Number(reversed.unitCost),Number(reversed.amount)],['CORRECTION',14,16,224]);
+    assert.deepEqual([reversed.movement.kind,Number(reversed.quantity),Number(reversed.unitCost),Number(reversed.amount)],['CORRECTION',10,16,160]);
     await db.$transaction(tx=>records.releaseRecordSalesInTx(tx,tenantId,recordId));
-    assert.equal((await savedLines()).length,3,'Repeated reversal must be a no-op');
+    assert.equal((await savedLines()).length,2,'Repeated reversal must be a no-op');
 
     // Exercise the new storage primitive with an explicit unknown rate for
     // an older visit. The legacy selector would have used the future first rate.
