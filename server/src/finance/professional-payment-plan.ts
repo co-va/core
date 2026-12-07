@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -227,4 +227,30 @@ export async function planProfessionalDepositExpiry<T extends { terms: unknown }
     }
   }
   return expired;
+}
+
+export async function planProfessionalDepositFunding(
+  mode: 'add' | 'correct' | 'remove', row: Row,
+  { contribution = 0, previous = 0, count = 0, occurredAt }: { contribution?: number; previous?: number; count?: number; occurredAt?: Date } = {},
+) {
+  const terms = obj(row.terms);
+  const rawMode = text(terms.amountMode);
+  const plan = await calculate('deposit-funding', {
+    mode, contribution, previous, count, occurredAt: occurredAt?.getTime() ?? 0, now: Date.now(),
+    row: {
+      initialAmount: num(row.initialAmount), principalBalance: num(row.principalBalance),
+      benefitBalance: num(row.benefitBalance), balance: num(row.balance),
+      state: ['active','expired','withdrawn'].includes(row.status) ? row.status : 'other',
+      fundedAt: row.fundedAt instanceof Date ? row.fundedAt.getTime() : 0,
+      termMode: safeKind(terms.termMode), startDay: safeDay(terms.termStartDate), endDay: safeDay(terms.termEndDate),
+      amountMode: /^[a-zA-Z-]{0,24}$/.test(rawMode) ? rawMode : 'other', target: num(terms.amount),
+      benefitType: safeKind(terms.benefitType), benefitValue: num(terms.benefitValue),
+    },
+  });
+  if (!plan || !validMoney(plan.initialAmount)) throw unavailable();
+  if (mode === 'add' && Object.keys(plan).length === 1) return { initialAmount: plan.initialAmount };
+  const { initialAmount, principalBalance, benefitBalance, balance, status } = plan;
+  if (![principalBalance, benefitBalance, balance].every(validMoney) ||
+    (mode === 'add' ? status !== 'active' : status !== undefined)) throw unavailable();
+  return { initialAmount, principalBalance, benefitBalance, balance, ...(status === 'active' ? { status } : {}) };
 }
