@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund', facts: unknown) {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -31,6 +31,7 @@ async function calculate(intent: 'funding' | 'refund', facts: unknown) {
   if (response.status === 400 && typeof payload.message === 'string' && payload.message.length <= 180) {
     throw new BadRequestException(payload.message);
   }
+  if (response.ok && payload.revision === revision && payload.plan === null && intent.startsWith('discount-')) return null;
   if (!response.ok || payload.revision !== revision || !payload.plan || typeof payload.plan !== 'object') {
     throw unavailable();
   }
@@ -79,6 +80,7 @@ export async function planProfessionalPaymentFunding(input: Row, hasAccountOwner
   const deposits = aliases.encode(input.depositAllocations);
   const plan = await calculate('funding', { allocations, depositAllocations: deposits, hasAccountOwner,
     personalAccountAmount: num(input.personalAccountAmount), tips: num(input.tips), serviceAmount: optionalNumber(input.serviceAmount) });
+  if (!plan) throw unavailable();
   const { cashAllocated, depositAllocated, personalAccountAmount, tips, cashServiceAmount, serviceAmount } = plan;
   if (!Array.isArray(plan.allocations) ||
     ![cashAllocated, depositAllocated, personalAccountAmount, tips, cashServiceAmount, serviceAmount].every(validMoney)) {
@@ -110,8 +112,46 @@ export async function planProfessionalPaymentRefund(input: Row, paymentData: Row
     })),
     amount: optionalNumber(input.amount), hasRefundWallet: Boolean(text(input.walletId)),
   });
+  if (!plan) throw unavailable();
   const { serviceAmount, tips, personalAccountRestored, cashServiceAmount, cashRefund } = plan;
   if (![serviceAmount, tips, personalAccountRestored, cashServiceAmount, cashRefund].every(validMoney)) throw unavailable();
   return { serviceAmount, tips, personalAccountRestored, cashServiceAmount, cashRefund,
     restoredDeposits: aliases.decode(plan.restoredDeposits, new Set(original.map(row => row.depositId))) };
+}
+
+function discountFacts(condition: Row, settlement: Row, netAmount: unknown, paidBefore: unknown) {
+  return {
+    sourcePresent: Boolean(text(condition.depositId)),
+    programType: condition.programType === 'deposit' ? 'deposit' : 'other',
+    settlementTotal: num(settlement.planTotal), discountTotal: num(settlement.pricePercentTotal),
+    netAmount: num(netAmount), paidBefore: num(paidBefore),
+  };
+}
+function decodeDiscount(plan: Row | null, identities: ReadonlyMap<string,string>) {
+  if (!plan) return null;
+  const depositId = typeof plan.source === 'string' ? identities.get(plan.source) : undefined;
+  const { netAmount, benefitAmount, grossAmount, articleId, articleName } = plan;
+  if (!depositId || ![netAmount, benefitAmount, grossAmount].every(validMoney) ||
+    typeof articleId !== 'string' || typeof articleName !== 'string') throw unavailable();
+  return { depositId, netAmount, benefitAmount, grossAmount, articleId, articleName };
+}
+
+export async function planProfessionalDepositDiscountPayment(conditionValue: unknown, settlementValue: unknown, netAmount: unknown, paidBefore: unknown = 0) {
+  const condition = obj(conditionValue);
+  const depositId = text(condition.depositId);
+  if (!depositId) return null; // No deposit identity to round-trip.
+  const plan = await calculate('discount-payment', discountFacts(condition, obj(settlementValue), netAmount, paidBefore));
+  return decodeDiscount(plan, new Map([['original', depositId]]));
+}
+
+export async function planProfessionalDepositDiscountRefund(paymentData: Row, netAmount: unknown, refundedBefore: unknown = 0) {
+  const saved = obj(paymentData.depositDiscount), condition = obj(paymentData.priceCondition);
+  const savedId = text(saved.depositId), originalId = text(condition.depositId);
+  if (!savedId && !originalId) return null; // Neither a current nor a historical deposit reference exists.
+  const plan = await calculate('discount-refund', {
+    saved: { sourcePresent: Boolean(savedId), netAmount: num(saved.netAmount), benefitAmount: num(saved.benefitAmount) },
+    original: discountFacts(condition, obj(paymentData.settlement), paymentData.serviceAmount, 0),
+    netAmount: num(netAmount), refundedBefore: num(refundedBefore),
+  });
+  return decodeDiscount(plan, new Map([['saved', savedId], ['original', originalId]]));
 }
