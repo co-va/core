@@ -8,8 +8,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { InventoryCriteriaService } from './inventory-criteria.service';
 import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
-import { effectiveSupplierOfferPrice, supplierOfferUnitPrice } from './inventory-pricing';
-import { canonicalInventoryUnit, stockQuantityForUnit } from './inventory-usage';
 import { assertStockBarcodeAvailable, stockIdentifierPairs } from './inventory-identity';
 
 type AnyRecord = Record<string, any>;
@@ -298,35 +296,6 @@ export class InventoryService {
         byStorageContainers.set(line.inventoryItemId, units);
       }
     });
-    // A threshold is a whole receipt unit; compare it to the physical stock
-    // unit only through an explicit, grounded quantity per unit.
-    // Thresholds are defined in whole receipt units, not stock grams/pieces.
-    // Legacy weighed items used tube equivalents; keep them identical.
-    const thresholdBalances = new Map<string, number | null>();
-    const thresholdFactors = new Map<string, number | null>();
-    for (const item of items as AnyRecord[]) {
-      const stockBalance = balances.get(item.id) || 0;
-      const thresholdUnit = item.thresholdUnit || item.receiptUnit
-        || (canonicalInventoryUnit(item.unit) === 'г' ? 'шт.' : item.unit);
-      let stockPerThreshold: number | null = null;
-      if (canonicalInventoryUnit(thresholdUnit) === canonicalInventoryUnit(item.unit)) {
-        stockPerThreshold = 1;
-      } else {
-        try {
-          stockPerThreshold = stockQuantityForUnit({
-            unit: item.unit, receiptUnit: item.receiptUnit, packageQuantity: item.packageQuantity,
-            nominalQuantity: item.nominalQuantity, nominalUnit: item.nominalUnit,
-            conversionRules: item.conversionRules,
-            netPackageWeight: item.grossWeight != null
-              ? decimalNumber(item.grossWeight) - decimalNumber(item.tareWeight) : null,
-          }, 1, thresholdUnit);
-        } catch { stockPerThreshold = null; }
-      }
-      thresholdFactors.set(item.id, stockPerThreshold);
-      thresholdBalances.set(item.id, stockPerThreshold && stockPerThreshold > 0
-        ? Math.round(stockBalance / stockPerThreshold * 1000) / 1000
-        : stockBalance === 0 ? 0 : null);
-    }
     const resourceByItem = new Map<string, AnyRecord[]>();
     for (const progress of resourceProgress as AnyRecord[]) {
       const list = resourceByItem.get(progress.inventoryItemId) || [];
@@ -363,8 +332,6 @@ export class InventoryService {
         actualPrice: offer.actualPrice == null ? null : decimalNumber(offer.actualPrice),
         unitsPerOffer: offer.unitsPerOffer == null ? null : decimalNumber(offer.unitsPerOffer),
         agreementPriced: offer.agreementPriced === true,
-        effectivePrice: effectiveSupplierOfferPrice(offer),
-        unitPrice: supplierOfferUnitPrice(offer),
         supplierSku: offer.supplierSku,
         barcode: supplierCatalogBarcodes.get(offer.catalogItemId) || '',
         note: offer.note,
@@ -397,18 +364,6 @@ export class InventoryService {
       linesByMovement.set(line.inventoryMovementId, group);
     });
 
-    // Active items have manufacturer-local ranks 1..N. Before the staging
-    // backfill or an explicit repair, legacy 0s remain last in read-only order;
-    // reads never silently modify the database.
-    const collator = new Intl.Collator('ru', { numeric: true, sensitivity: 'base' });
-    const positionOf = (item: AnyRecord) => Number.isSafeInteger(item.position) && item.position > 0
-      ? item.position : Number.MAX_SAFE_INTEGER;
-    const orderedItems = [...items].sort((left: AnyRecord, right: AnyRecord) =>
-      collator.compare(String(left.manufacturer || ''), String(right.manufacturer || ''))
-      || positionOf(left) - positionOf(right)
-      || collator.compare(String(left.name || ''), String(right.name || ''))
-      || String(left.itemId || '').localeCompare(String(right.itemId || '')));
-
     const targetsByItem = new Map<string, AnyRecord[]>();
     for (const row of locationTargets as AnyRecord[]) {
       const values = targetsByItem.get(row.inventoryItemId) || [];
@@ -433,7 +388,7 @@ export class InventoryService {
         groupId: row.groupId, parentGroupId: row.parentGroupId,
         name: row.name, position: row.position,
       })),
-      items: orderedItems.map((item: AnyRecord) => {
+      items: items.map((item: AnyRecord) => {
         const grossWeight = item.grossWeight == null ? null : decimalNumber(item.grossWeight);
         const tareWeight = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
         const itemOffers = offersByItem.get(item.id) || [];
@@ -453,8 +408,6 @@ export class InventoryService {
           receiptUnit: item.receiptUnit,
           containerMode: item.containerMode,
           thresholdUnit: item.thresholdUnit,
-          balanceInThresholdUnit: thresholdBalances.get(item.id) ?? null,
-          thresholdStockFactor: thresholdFactors.get(item.id) ?? null,
           conversionRules: item.conversionRules || [],
           resourceLimit: item.resourceLimit == null ? null : decimalNumber(item.resourceLimit),
           resourceUnit: item.resourceUnit,
@@ -483,7 +436,6 @@ export class InventoryService {
           containerCount: item.containerCount == null ? null : Number(item.containerCount),
           grossWeight,
           tareWeight,
-          netPackageWeight: grossWeight != null ? Math.max(0, grossWeight - (tareWeight ?? 0)) : null,
           referencePrice: item.referencePrice == null ? null : decimalNumber(item.referencePrice),
           primaryOfferId: item.primaryOfferId || null,
           baseUnitPrice: item.baseUnitPrice == null ? null : decimalNumber(item.baseUnitPrice),
@@ -492,9 +444,9 @@ export class InventoryService {
           trackLots: item.trackLots,
           canConsume: item.canConsume,
           canSell: item.canSell,
-          consumeUnit: item.consumeUnit || canonicalInventoryUnit(item.unit),
+          consumeUnit: item.consumeUnit,
           consumeQuantity: item.consumeQuantity == null ? null : decimalNumber(item.consumeQuantity),
-          saleUnit: item.saleUnit || canonicalInventoryUnit(item.unit),
+          saleUnit: item.saleUnit,
           saleQuantity: item.saleQuantity == null ? null : decimalNumber(item.saleQuantity),
           saleMarkupMode: item.saleMarkupMode || 'percent',
           saleMarkupValue: item.saleMarkupValue == null ? null : decimalNumber(item.saleMarkupValue),
