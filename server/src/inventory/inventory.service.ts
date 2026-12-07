@@ -2177,7 +2177,7 @@ export class InventoryService {
    * (including Journal/financial facts). This method does not choose rates,
    * convert units, decide posting state or infer compensating movements. */
   async persistProfessionalRecordStockPlanInTx(tx: Prisma.TransactionClient, tenantId: string,
-    recordId: string, requestedIds: string[], input: unknown) {
+    recordId: string, requestedIds: string[], input: unknown, { allowSaleReturn = false } = {}) {
     const plan = objectValue(input), documents = plan.movements;
     if (plan.recordId !== recordId || !/^[a-f0-9]{64}$/.test(text(plan.stockVersion)) ||
       !Array.isArray(documents) || documents.length > 200 ||
@@ -2229,12 +2229,34 @@ export class InventoryService {
         throw new BadRequestException('Некорректный шаблон расхода.');
       recipe = { templates: value.templates, posted: value.posted, note: value.note };
     }
+    if (plan.saleReturn != null) {
+      if (!allowSaleReturn || recipe !== null) throw new BadRequestException('Некорректный возврат продажи.');
+      const returned=objectValue(plan.saleReturn), time=typeof returned.occurredAt==='string'?Date.parse(returned.occurredAt):NaN;
+      const saleIds=new Set(current.salesMovements.flatMap(movement=>movement.lines.map(line=>line.item.itemId)));
+      if(!Number.isFinite(time)||!Array.isArray(returned.lines)||!returned.lines.length||returned.lines.length>saleIds.size)
+        throw new BadRequestException('Некорректный возврат продажи.');
+      const seen=new Set<string>();
+      const lines=returned.lines.map((value:unknown)=>{
+        const line=objectValue(value), itemId=text(line.itemId), quantity=line.quantity, containers=line.containerDelta, rate=line.unitCost;
+        if(!saleIds.has(itemId)||seen.has(itemId)||typeof quantity!=='number'||!Number.isFinite(quantity)||quantity<0||
+          quantity>=100000000000||Math.abs(quantity*1000-Math.round(quantity*1000))>1e-4||
+          !Number.isSafeInteger(containers)||containers<0||containers>2147483647||(!quantity&&!containers)||
+          (rate!==null&&(typeof rate!=='number'||!Number.isFinite(rate)||rate<0||rate>=10000000000)))
+          throw new BadRequestException('Некорректная строка возврата.');
+        seen.add(itemId);
+        return {itemId,quantity,containerDelta:containers,unitCost:rate};
+      });
+      await this.createMovementInTx(tx,tenantId,{
+        kind:'RETURN', sourceType:'record-sale',sourceId:recordId,recordId,lines,occurredAt:new Date(time).toISOString(),
+        note:'Корректировка продажи по записи',
+      },{allowRecordSale:true,explicitMovementPrices:true});
+    }
     for (const doc of prepared) {
       await this.createMovementInTx(tx, tenantId, {
         ...doc, sourceType: 'record-consumption', sourceId: recordId, recordId,
         personKey: current.record.personKey, workplaceKey: current.record.workplaceId,
         note: doc.kind === 'CORRECTION' ? 'Корректировка расхода по записи' : 'Расход по записи',
-      }, { allowRecordConsumption: true, explicitConsumptionPrices: true });
+      }, { allowRecordConsumption: true, explicitMovementPrices: true });
     }
     if (recipe) {
       const where = { tenantId_recordId: { tenantId, recordId } };
@@ -3056,7 +3078,7 @@ export class InventoryService {
   }
 
   private async createMovementInTx(tx: Tx, tenantId: string, raw: AnyRecord,
-    options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; consumptionDay?: string; explicitConsumptionPrices?: boolean } = {}) {
+    options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; consumptionDay?: string; explicitMovementPrices?: boolean } = {}) {
     // The generic movement endpoint cannot impersonate a purchase receipt.
     // The Purchase Order owner alone authorizes this source in its transaction.
     if (text(raw.sourceType) === 'inventory-purchase-order' && !options.allowPurchaseOrderReceipt) {
@@ -3214,7 +3236,7 @@ export class InventoryService {
         // Purchase quantities and costs are always expressed in this item's stock unit.
         // User-supplied actual cost wins; the selected offer supplies only a default.
         const offerUnitPrice = offer ? supplierOfferUnitPrice(offer) : null;
-        const receiptRate = options.explicitConsumptionPrices ? line.unitCost
+        const receiptRate = options.explicitMovementPrices ? line.unitCost
           : line.unitCost ?? offerUnitPrice ?? (raw.historicalTransfer || item.lastPurchasePrice == null ? null : Number(item.lastPurchasePrice));
         const knownReceiptRate = receiptRate != null && Number.isFinite(receiptRate) && receiptRate >= 0;
         const unitCost = knownReceiptRate ? (receiptRate ?? 0) : 0;
@@ -3297,7 +3319,7 @@ export class InventoryService {
       }
 
       const consumptionRate = pricedConsumption
-        ? (options.explicitConsumptionPrices || options.allowRecordConsumption && line.unitCost != null ? line.unitCost : await this.consumptionUnitCostInTx(tx, tenantId, item, options.consumptionDay ? new Date(options.consumptionDay + 'T00:00:00.000Z') : movement.occurredAt))
+        ? (options.explicitMovementPrices || options.allowRecordConsumption && line.unitCost != null ? line.unitCost : await this.consumptionUnitCostInTx(tx, tenantId, item, options.consumptionDay ? new Date(options.consumptionDay + 'T00:00:00.000Z') : movement.occurredAt))
         : null;
       const outgoingRate = raw.historicalTransfer ? line.unitCost : consumptionRate;
       const out = await tx.inventoryMovementLine.create({

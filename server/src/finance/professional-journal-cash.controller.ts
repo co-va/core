@@ -85,11 +85,20 @@ export class ProfessionalJournalCashController {
     try{
       return await this.prisma.$transaction(async tx=>{
         await setRecordHistoryActorInTx(tx,{platformAccountId,role:'OWNER'});
-        await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,recordId,[],plan);
-        // Until this domain sends a sale reversal plan, never erase a
-        // source that still has sale documents from the old API.
-        if(await tx.inventoryMovement.findFirst({where:{tenantId,sourceType:'record-sale',sourceId:recordId},select:{id:true}}))
-          throw new ConflictException('У записи есть складская продажа.');
+        await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,recordId,[],plan,{allowSaleReturn:true});
+        // Storage invariant: a deleted source cannot leave a warehouse
+        // debit behind. It does not generate or repair the plan here.
+        const residue=await tx.$queryRaw<Array<{id:string}>>`
+          SELECT line."inventoryItemId" AS id
+          FROM "InventoryMovementLine" line
+          JOIN "InventoryMovement" movement ON movement.id=line."inventoryMovementId"
+            AND movement."tenantId"=line."tenantId"
+          WHERE line."tenantId"=${tenantId} AND movement."sourceId"=${recordId}
+            AND movement."sourceType" IN ('record-sale','record-consumption')
+          GROUP BY line."inventoryItemId",movement."sourceType",movement."procedureKey"
+          HAVING SUM(CASE WHEN line.direction='OUT' THEN line.quantity ELSE -line.quantity END)<>0
+            OR SUM(COALESCE(line."containerDelta",0))<>0 LIMIT 1`;
+        if(residue.length)throw new ConflictException('Складской возврат неполный.');
         return deleteRecordRowsInTx(tx,tenantId,recordId);
       },{isolationLevel:'Serializable',timeout:12000});
     }catch(error){

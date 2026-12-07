@@ -42,17 +42,18 @@ export async function readProfessionalRecordStockFacts(
       orderBy:{operationId:'asc'},select:{kind:true,data:true},
     }),
     tx.inventoryMovement.findMany({where:{tenantId,sourceType:'record-sale',sourceId:recordId},
-      orderBy:{movementId:'asc'},select:{movementId:true}}),
+      orderBy:{movementId:'asc'},select:{movementId:true,lines:{where:{tenantId,item:{tenantId}},orderBy:[{position:'asc'},{id:'asc'}],
+        select:{lineId:true,quantity:true,direction:true,containerDelta:true,item:{select:{itemId:true}}}}}}),
   ]);
   const savedIds=arr(record.consumableTemplates).flatMap(template=>arr(obj(template).groups)
     .flatMap(group=>arr(obj(group).items).map(item=>text(obj(item).itemId))));
-  const itemIds=[...new Set([...requestedIds,...savedIds,...movements.flatMap(m=>m.lines.map(l=>l.item.itemId))])]
+  const itemIds=[...new Set([...requestedIds,...savedIds,...movements.flatMap(m=>m.lines.map(l=>l.item.itemId)),...salesMovements.flatMap(m=>m.lines.map(l=>l.item.itemId))])]
     .filter(Boolean).sort();
   const items=itemIds.length?await tx.inventoryItem.findMany({
     where:{tenantId,itemId:{in:itemIds}},orderBy:{itemId:'asc'},
     select:{itemId:true,name:true,unit:true,receiptUnit:true,consumeUnit:true,nominalQuantity:true,nominalUnit:true,
       grossWeight:true,tareWeight:true,packageQuantity:true,conversionRules:true,containerMode:true,
-      archivedAt:true,canConsume:true,updatedAt:true,
+      archivedAt:true,canConsume:true,lastPurchasePrice:true,updatedAt:true,
       unitCostPeriods:{where:{tenantId},orderBy:{effectiveFrom:'asc'},
         select:{effectiveFrom:true,unitCost:true,catalogId:true}},
     },

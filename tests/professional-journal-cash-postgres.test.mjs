@@ -239,6 +239,18 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.deepEqual((await stockLines()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost),Number(l.amount)]),
       [['OUT',4,16,64],['OUT',10,16,160]]);
     assert.ok((await stockLines()).every(l=>l.movement.occurredAt.toISOString().slice(0,10)===visitDate));
+    const retailId='stock-http-retail';
+    await db.inventoryItem.create({data:{tenantId:tenant.id,itemId:retailId,name:'Товар',position:2,
+      unit:'г',grossWeight:100,tareWeight:15,saleUnit:'шт.',canSell:true,containerCount:0}});
+    const inventory=api.get(InventoryService);
+    await db.$transaction(async tx=>{
+      await inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:'2026-12-01T10:00:00Z',
+        lines:[{itemId:retailId,quantity:170,containerDelta:2,unitCost:12.1}]});
+      await inventory.syncRecordSalesInTx(tx,tenant.id,expenseId,[{inventoryItemId:retailId,unit:'шт.',quantity:1}]);
+    });
+    const readReturns=()=>db.inventoryMovementLine.findMany({where:{tenantId:tenant.id,
+      movement:{tenantId:tenant.id,sourceType:'record-sale',sourceId:expenseId,kind:'RETURN'}}});
+    assert.deepEqual(await readReturns(),[]);
     const removeUrl=httpExpense.replace(/\/consumables$/,'');
     assert.equal((await fetch(removeUrl,{method:'DELETE'})).status,401);
     const removed=await fetch(removeUrl,{method:'DELETE',headers});
@@ -249,6 +261,9 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
       [['OUT',4,16,64],['OUT',10,16,160],['IN',14,16,224]]);
     assert.equal((await fetch(removeUrl,{method:'DELETE',headers})).status,404);
     assert.equal((await stockLines()).length,3);
+    const returns=await readReturns();
+    assert.deepEqual(returns.map(l=>[l.direction,Number(l.quantity),l.containerDelta,Number(l.unitCost)]),[['IN',85,1,12.1]]);
+    assert.equal((await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId:tenant.id,itemId:retailId}}})).containerCount,2);
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
     await api.close();
