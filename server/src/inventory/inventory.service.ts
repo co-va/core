@@ -656,51 +656,57 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
+  private async lockPurchaseOrder(tx: Tx, tenantId: string, orderId: string) {
+    await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+    return tx.inventoryPurchaseOrder.findUnique({
+      where: { tenantId_orderId: { tenantId, orderId } },
+      select: { id: true, status: true, updatedAt: true },
+    });
+  }
+
+  private async approvePurchaseOrderChange(action: string, order: AnyRecord | null, expected?: Date) {
+    const plan = await planProfessionalPurchaseOrder('purchase-order-change', {
+      action, status: order?.status ?? null,
+      ...(expected ? { expectedAt: expected, updatedAt: order?.updatedAt, received: Boolean(order?.receiptMovementId) } : {}),
+    });
+    if (plan.accept !== true || !order)
+      throw new BadRequestException('Некорректный план изменения заказа.');
+    return order;
+  }
+
   async updatePurchaseOrder(tenantId: string, orderId: string, body: unknown) {
     const raw = objectValue(body);
     await this.prisma.$transaction(async (tx: Tx) => {
+      const current = await this.lockPurchaseOrder(tx, tenantId, orderId);
+      const order = await this.approvePurchaseOrderChange('edit', current);
       const lines = await this.planPurchaseOrderStorageRows(tx, tenantId, raw.lines, optionalText(raw.supplier));
-      const claimed = await tx.inventoryPurchaseOrder.updateMany({
-        where: { tenantId, orderId, status: 'formed' },
-        data: { supplier: optionalText(raw.supplier), note: optionalText(raw.note) },
+      await tx.inventoryPurchaseOrder.update({
+        where: { id: order.id }, data: { supplier: optionalText(raw.supplier), note: optionalText(raw.note) },
       });
-      if (claimed.count !== 1) {
-        throw new BadRequestException('Изменять позиции можно только до оплаты заказа');
-      }
-      const order = await tx.inventoryPurchaseOrder.findUnique({
-        where: { tenantId_orderId: { tenantId, orderId } },
-      });
-      if (!order) throw new BadRequestException('Заказ не найден');
-      await tx.inventoryPurchaseOrderLine.deleteMany({
-        where: { tenantId, purchaseOrderId: order.id },
-      });
-      await tx.inventoryPurchaseOrderLine.createMany({
-        data: lines.map(line => ({ ...line, purchaseOrderId: order.id })),
-      });
-    },{timeout:12000});
+      await tx.inventoryPurchaseOrderLine.deleteMany({ where: { tenantId, purchaseOrderId: order.id } });
+      await tx.inventoryPurchaseOrderLine.createMany({ data: lines.map(line => ({ ...line, purchaseOrderId: order.id })) });
+    }, { timeout: 20000 });
     return this.snapshot(tenantId);
   }
 
-  // A supplier assignment is metadata, not an edit of historical order lines.
   async assignPurchaseOrderCounterparty(tenantId: string, orderId: string, body: unknown) {
     const id = text(objectValue(body).counterpartyId);
     if (!id) throw new BadRequestException('Выберите контрагента');
     await this.prisma.$transaction(async (tx: Tx) => {
-      const supplier=await this.planPurchaseOrderSupplier(tx,tenantId,id);
-      const changed = await tx.inventoryPurchaseOrder.updateMany({
-        where: { tenantId, orderId, status: 'formed' },
-        data: { supplier },
-      });
-      if (changed.count !== 1) throw new BadRequestException('Контрагента можно изменить только до оплаты заказа');
-    },{timeout:12000});
+      const current = await this.lockPurchaseOrder(tx, tenantId, orderId);
+      const order = await this.approvePurchaseOrderChange('assign', current);
+      const supplier = await this.planPurchaseOrderSupplier(tx, tenantId, id);
+      await tx.inventoryPurchaseOrder.update({ where: { id: order.id }, data: { supplier } });
+    }, { timeout: 20000 });
     return this.snapshot(tenantId);
   }
 
   async deletePurchaseOrder(tenantId: string, orderId: string) {
-    const deleted = await this.prisma.inventoryPurchaseOrder.deleteMany({
-      where: { tenantId, orderId, status: 'formed' },
-    });
-    if (deleted.count !== 1) throw new BadRequestException('Удалять можно только неоплаченный заказ');
+    await this.prisma.$transaction(async (tx: Tx) => {
+      const current = await this.lockPurchaseOrder(tx, tenantId, orderId);
+      const order = await this.approvePurchaseOrderChange('delete', current);
+      await tx.inventoryPurchaseOrder.delete({ where: { id: order.id } });
+    }, { timeout: 15000 });
     return this.snapshot(tenantId);
   }
 
@@ -1318,8 +1324,7 @@ export class InventoryService {
       });
       if(!order || !order.financeOperationId) throw new BadRequestException('Оплаченный заказ не найден.');
       if(await this.finance.inventoryPurchaseCorrectionAppliedInTx(tx as Prisma.TransactionClient,tenantId,order.financeOperationId,orderId,correctionId,signature)) return;
-      if(order.status!=='paid' || order.receiptMovementId || new Date(order.updatedAt).getTime()!==expected.getTime())
-        throw new BadRequestException('Заказ изменился или уже получен. Обновите его.');
+      await this.approvePurchaseOrderChange('correct', order, expected);
       let supplier=text(order.supplier);
       const counterpartyId=text(raw.counterpartyId);
       if(counterpartyId) supplier=await this.planPurchaseOrderSupplier(tx,tenantId,counterpartyId);
