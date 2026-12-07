@@ -29,11 +29,6 @@ export class InventoryController {
     return this.inventory.itemStockFacts(request.auth!.tenantId, itemId);
   }
 
-  @Get('records/:recordId/consumption-costs')
-  recordConsumptionCosts(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string) {
-    return this.inventory.recordConsumptionCosts(request.auth!.tenantId, recordId);
-  }
-
   @Post('cost-repair/preview')
   previewHistoricalCostRepair(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     return this.inventory.previewHistoricalCostRepair(request.auth!.tenantId, body, request.auth!);

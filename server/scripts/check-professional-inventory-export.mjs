@@ -105,6 +105,8 @@ try {
     body:JSON.stringify({rows:[{itemId:'11N',quantity:1,unit:'г'}]}),
   });
   assert.equal(retiredDraftQuote.status,404,'Core must no longer calculate a draft recipe quote');
+  const retiredRecordQuote=await fetch(coreOrigin+'/inventory/records/11N/consumption-costs',auth);
+  assert.equal(retiredRecordQuote.status,404,'Core must no longer calculate a saved expense view');
   const snapshotResponse=await fetch(coreOrigin+'/inventory',auth);
   assert.equal(snapshotResponse.status,200);
   const card=(await snapshotResponse.json()).items.find(row=>row.itemId==='11N');

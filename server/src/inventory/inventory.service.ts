@@ -438,102 +438,18 @@ export class InventoryService {
     return this.listClassificationGroups(tenantId);
   }
 
-  // Both inventory cards and record expenses read the same normalized
-  // dated source. A batch lookup avoids one query per row or per product.
+  // The stock snapshot includes the existing current rate without copying
+  // metadata or calculating draft or posted expense views.
   private async pricePeriods(tx: Tx, tenantId: string, ids: string[], day: string) {
     if (!ids.length) return new Map<string, AnyRecord>();
     const rows = await tx.$queryRaw`
-      SELECT card."itemId",card."unit" AS "stockUnit",period."unitCost",period."catalogId",
-        period."effectiveFrom"::text AS "effectiveFrom",period."effectiveTo"::text AS "effectiveTo",
-        catalog."filename" AS "catalogFilename",catalog."counterpartyId",company."name" AS "counterpartyName"
+      SELECT card."itemId",period."unitCost"
       FROM "InventoryItem" card
       CROSS JOIN LATERAL inventory_cost_period_at(card."tenantId",card."id",${day}::date) period
-      LEFT JOIN "InventoryCounterpartyPriceList" catalog
-        ON catalog."tenantId"=card."tenantId" AND catalog."id"=period."catalogId"
-      LEFT JOIN "InventoryCounterparty" company
-        ON company."tenantId"=card."tenantId" AND company."id"=catalog."counterpartyId"
       WHERE card."tenantId"=${tenantId} AND card."itemId"=ANY(${ids}::text[])`;
     return new Map<string, AnyRecord>(rows.map((row: AnyRecord) => [
-      row.itemId, { unitCost: Number(row.unitCost), catalogId: row.catalogId,
-        effectiveFrom: row.effectiveFrom, effectiveTo: row.effectiveTo,stockUnit:row.stockUnit,
-        counterpartyId:row.counterpartyId,counterpartyName:row.counterpartyName,catalogFilename:row.catalogFilename },
+      row.itemId, { unitCost: Number(row.unitCost) },
     ]));
-  }
-
-  private expenseCost(item: AnyRecord | undefined, row: AnyRecord, period: AnyRecord | undefined) {
-    const itemId=text(row.itemId),unit=text(row.unit)||item?.unit||'';
-    const quantity=nullableNonNegative(row.quantity);
-    let stockQuantity:number|null=null,unitCost:number|null=null,amount:number|null=null;
-    if(item&&quantity!=null&&quantity>0){
-      try{
-        const netPackageWeight=item.grossWeight!=null
-          ? decimalNumber(item.grossWeight)-decimalNumber(item.tareWeight) : null;
-        const stockItem={...item,netPackageWeight};
-        stockQuantity=stockQuantityForUnit(stockItem,quantity,unit);
-        const exactFactor=stockQuantityForUnit(stockItem,1,unit,false);
-        if(period){
-          unitCost=Math.round(period.unitCost*exactFactor*10000)/10000;
-          amount=Math.round(quantity*unitCost*10000)/10000;
-        }
-      }catch{/* Unknown conversion must not prevent selecting a stock item. */}
-    }
-    return {itemId,unit,quantity,stockQuantity,unitCost,amount,pricePeriod:period||null};
-  }
-
-  // A posted record's actual recipe is the quantity source for money.
-  // The physical ledger is still authoritative for stock and verifies that
-  // the saved recipe was posted. No saved money from an obsolete rate is used.
-  async recordConsumptionCosts(tenantId: string, recordId: string) {
-    const [record,lines]=await Promise.all([
-      this.prisma.record.findUnique({where:{tenantId_recordId:{tenantId,recordId}},select:{data:true}}),
-      this.prisma.inventoryMovementLine.findMany({
-        where:{tenantId,movement:{tenantId,status:'completed',
-          AND:[{OR:[{recordId},{sourceType:'record-consumption',sourceId:recordId}]},
-            {OR:[{kind:'CONSUMPTION'},{kind:'CORRECTION',sourceType:'record-consumption'}]}]}},
-        include:{movement:{select:{procedureKey:true,occurredAt:true}},item:true},
-        orderBy:{createdAt:'asc'},
-      }),
-    ]);
-    const data=objectValue(record?.data),date=text(data.date).slice(0,10)
-      || lines[0]?.movement.occurredAt.toISOString().slice(0,10) || new Date().toISOString().slice(0,10);
-    const byId=new Map<string,AnyRecord>(lines.map(line=>[line.item.itemId,line.item]));
-    const periods=await this.pricePeriods(this.prisma,tenantId,[...byId.keys()],date);
-    const grouped=new Map<string,AnyRecord>();
-    const keyOf=(procedureId:string,itemId:string)=>JSON.stringify([procedureId,itemId]);
-    for(const line of lines){
-      const procedureId=line.movement.procedureKey,itemId=line.item.itemId,key=keyOf(procedureId,itemId);
-      const entry=grouped.get(key)||{procedureId,itemId,name:line.item.name,unit:line.item.unit,quantity:0};
-      entry.quantity+=(line.direction==='OUT'?1:-1)*decimalNumber(line.quantity);
-      grouped.set(key,entry);
-    }
-    const recipes=new Map<string,AnyRecord[]>();
-    for(const template of Array.isArray(data.consumableTemplates)?data.consumableTemplates:[]){
-      for(const group of Array.isArray(template.groups)?template.groups:[]){
-        for(const row of Array.isArray(group.items)?group.items:[]){
-          const key=keyOf(text(template.procedureId),text(row.itemId));
-          const entries=recipes.get(key)||[];entries.push(row);recipes.set(key,entries);
-        }
-      }
-    }
-    const rows=[...grouped.values()].filter(row=>Math.abs(row.quantity)>EPSILON).map(row=>{
-      const period=periods.get(row.itemId),quantity=Math.round(row.quantity*1000)/1000;
-      const actual=recipes.get(keyOf(row.procedureId,row.itemId));
-      let amount:number|null=null;
-      if(actual?.length){
-        const costs=actual.map(entry=>this.expenseCost(byId.get(row.itemId),entry,period));
-        const matched=costs.every(entry=>entry.stockQuantity!=null)
-          && Math.abs(costs.reduce((sum,entry)=>sum+(entry.stockQuantity??0),0)-quantity)<=0.001;
-        if(matched&&costs.every(entry=>entry.amount!=null))
-          amount=Math.round(costs.reduce((sum,entry)=>sum+(entry.amount??0),0)*10000)/10000;
-      }else if(period){
-        // Old imported visits may have only the posted accounting quantity.
-        amount=Math.round(quantity*period.unitCost*10000)/10000;
-      }
-      return {procedureId:row.procedureId,itemId:row.itemId,name:row.name,unit:row.unit,
-        quantity,unitCost:period?.unitCost??null,amount,pricePeriod:period||null};
-    });
-    return {recordId,rows,complete:rows.every(row=>row.amount!=null),
-      total:rows.some(row=>row.amount!=null)?Math.round(rows.reduce((sum,row)=>sum+(row.amount??0),0)*10000)/10000:null};
   }
 
   async snapshot(tenantId: string) {

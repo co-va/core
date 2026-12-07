@@ -110,9 +110,8 @@ try {
     assert.equal(Number((await lineFor(importedMovement)).amount),26.1177);
     await tx.inventoryMovement.update({where:{id:importedMovement.id},data:{recordId:'old-visit',procedureKey:'dye'}});
     const transactionalService = new InventoryService(tx, null, new InventoryCriteriaService(tx));
-    const historicalView=await transactionalService.recordConsumptionCosts(tenantId,'old-visit');
-    assert.equal(historicalView.total,26.1177);
-    assert.deepEqual(historicalView.rows.map(({quantity,unitCost,amount})=>({quantity,unitCost,amount})),[{quantity:3,unitCost:8.7059,amount:26.1177}]);
+    const originalLine=await lineFor(importedMovement);
+    assert.deepEqual([Number(originalLine.quantity),Number(originalLine.unitCost),Number(originalLine.amount)],[3,8.7059,26.1177]);
     assert.equal(await rate(card),12);
     // A dated catalog changes valuation for that date, not the physical or acquisition ledger.
     const revised=await makeCatalog('2012-01-01',4,900,true);
@@ -122,11 +121,10 @@ try {
     assert.equal(Number((await lineFor(importedMovement)).amount),31.7646,'Repeat import preserves the materialized amount');
     assert.equal(Number((await load()).baseUnitPrice),12);
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01')),10.5882);
-    const revisedView=await transactionalService.recordConsumptionCosts(tenantId,'old-visit');
-    assert.equal(revisedView.total,31.7646,'Saved visit uses the same corrected dated rate');
-    assert.equal(revisedView.rows[0].pricePeriod.catalogId,revised.list.id);
-    assert.equal(revisedView.rows[0].pricePeriod.effectiveFrom,'2012-01-01');
-    assert.equal(revisedView.rows[0].pricePeriod.effectiveTo,'2012-07-01');
+    const [revisedPeriod]=await tx.$queryRaw`
+      SELECT "catalogId","effectiveFrom"::text AS "effectiveFrom","effectiveTo"::text AS "effectiveTo"
+      FROM inventory_cost_period_at(${tenantId},${card.id},'2012-03-01'::date)`;
+    assert.deepEqual(revisedPeriod,{catalogId:revised.list.id,effectiveFrom:'2012-01-01',effectiveTo:'2012-07-01'});
     assert.equal(await rate(card,new Date('2000-01-01')),10.5882);
     assert.equal(await rate(card,new Date('2012-07-01')),9.4118);
     const second=await expense(3,new Date(now.getTime()+1));
@@ -164,9 +162,8 @@ try {
     // PostgreSQL JSON and JS can serialize this repeating fraction one binary64 step apart.
     assert.ok(Math.abs(pieceCard.conversionRules[0].stockPerUnit-1/85)<=2**-59,'Physical conversion must retain binary64 precision');
     assert.ok(!Object.hasOwn(pieceCard,'consumeUnitPrice'));
-    // Stale movement money is not an alternative price source.
-    await tx.inventoryMovementLine.update({where:{id:(await lineFor(importedMovement)).id},data:{unitCost:1360,amount:4080}});
-    assert.equal((await transactionalService.recordConsumptionCosts(tenantId,'old-visit')).total,31.7646);
+    // Saved ledger rows preserve the historical price after independent reads.
+    assert.equal(Number((await lineFor(importedMovement)).amount),31.7646);
     throw rollback;
   },{timeout:60000});
 } catch(error) {
