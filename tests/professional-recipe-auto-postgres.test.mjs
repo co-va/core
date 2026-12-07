@@ -243,6 +243,26 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.deepEqual(reversal.ledgerEntries.map(entry=>[entry.economicType,entry.direction,Number(entry.amount)]),[['REVERSAL','OUT',25]]);
     await operations.cancelOperation(programTenant.id,advanceOp.operationId,{occurredAt:new Date().toISOString()});
     assert.equal(await db.financeOperation.count({where:{tenantId:programTenant.id,originalOperationId:advanceOp.operationId,kind:'cancel'}}),1);
+    const saleSource='private-history-sale';
+    const settlementController=api.get(PaymentSettlementService);
+    const saleResult=await settlementController.recordPayment(programTenant.id,{
+      source:{type:'sale',id:saleSource},person:{key:'private-client'},
+      settlement:{items:[
+        { sourceType:'product',sourceId:'private-history-sale-item',name:'Private name',price:49.99,correctionMode:'percent',correctionPercent:10 },
+        { sourceType:'procedure',sourceId:'private-history-sale-service',name:'Private price service',price:104.95,correctionMode:'money',correctionMoney:4.95 },
+      ]},
+      allocations:[{walletId:'cash',walletName:'Private name',amount:144.99}],serviceAmount:144.99,occurredAt:new Date().toISOString(),
+    });
+    assert.deepEqual(saleResult.payment,{due:0,state:'paid'});
+    const saleOp=await db.financeOperation.findFirst({where:{tenantId:programTenant.id,kind:'payment',sourceId:saleSource}});
+    assert.deepEqual(saleOp.data.settlement.items.map(row=>[row.sourceType,row.sourceId,row.planAmount]),[
+      ['product','private-history-sale-item',44.99],['procedure','private-history-sale-service',100],
+    ]);
+    await settlementController.recordRefund(programTenant.id,saleOp.operationId,{
+      amount:44.99,walletId:'cash',walletName:'Private name',occurredAt:new Date().toISOString(),
+    });
+    const saleRefund=await db.financeOperation.findFirst({where:{tenantId:programTenant.id,kind:'refund',originalOperationId:saleOp.operationId},include:{ledgerEntries:true}});
+    assert.deepEqual(saleRefund.ledgerEntries.map(entry=>[entry.direction,Number(entry.amount)]),[['OUT',44.99]]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
