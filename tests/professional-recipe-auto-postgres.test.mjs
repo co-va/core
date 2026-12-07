@@ -92,7 +92,7 @@ test('existing Journal URLs with physically removed Core planner and no new sett
       if(offline)return Promise.resolve(new Response('{}',{status:503}));
       return realFetch(professionalUrl+'/inventory/record-stock-plan',init);
     };
-    const {planProfessionalPaymentRefund}=require('./dist/finance/professional-payment-plan.js');
+    const {planProfessionalPaymentRefund,planProfessionalDepositDiscountPayment,planProfessionalDepositDiscountRefund}=require('./dist/finance/professional-payment-plan.js');
     const refund=await planProfessionalPaymentRefund({
       amount:60,walletId:'private-wallet',walletName:'Касса',
     },{serviceAmount:100,tips:0,personalAccountAmount:35,
@@ -100,6 +100,14 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     },[{serviceAmount:25,depositAllocations:[{depositId:'private-deposit',amount:25,principalAmount:25,benefitAmount:0}]}]);
     assert.deepEqual(refund.restoredDeposits,[{depositId:'private-deposit',name:'Private name',amount:15,principalAmount:5,benefitAmount:10}]);
     assert.deepEqual([refund.personalAccountRestored,refund.cashRefund],[35,10]);
+    const granted=await planProfessionalDepositDiscountPayment({programType:'deposit',depositId:'private-deposit'},
+      {planTotal:100,pricePercentTotal:30},50,20);
+    assert.deepEqual([granted.depositId,granted.netAmount,granted.benefitAmount],['private-deposit',50,15]);
+    const discountRefund=await planProfessionalDepositDiscountRefund({
+      depositDiscount:{depositId:'private-deposit',netAmount:50,benefitAmount:15},
+      priceCondition:{programType:'deposit',depositId:'different-old-deposit'},
+    },20,10);
+    assert.deepEqual([discountRefund.depositId,discountRefund.benefitAmount],['private-deposit',6]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
