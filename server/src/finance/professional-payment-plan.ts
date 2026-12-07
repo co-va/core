@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -368,4 +368,28 @@ export async function planProfessionalAccountFields(input: Row) {
   if (input.mode === 'record-debt' && typeof plan.skip !== 'boolean') throw unavailable();
   if (['record-debt','repay-debt'].includes(input.mode) && typeof plan.closed !== 'boolean') throw unavailable();
   return plan;
+}
+
+export async function planProfessionalSettlementExecution(input: Row) {
+  const rawTiming = text(input.timing);
+  const plan = await calculate('settlement-execution', {
+    timing: /^[a-z-]{0,20}$/.test(rawTiming) ? rawTiming : 'invalid',
+    occurredAt: input.occurredAt instanceof Date ? input.occurredAt.getTime() : Date.now(),
+    now: Date.now(), visitStart: input.visitStart instanceof Date ? input.visitStart.getTime() : null,
+    visitDay: safeDay(input.visitDay), record: input.record === true, recordUnavailable: input.recordUnavailable === true,
+    finalizeDebt: input.finalizeDebt === true, containsProducts: input.containsProducts === true,
+    conditionalDepositBenefit: input.conditionalDepositBenefit === true, requirePositivePlan: input.requirePositivePlan === true,
+    tips: num(input.tips), depositAllocated: num(input.depositAllocated), personalAccountAmount: num(input.personalAccountAmount),
+    planTotal: num(input.planTotal), paid: num(input.paid), serviceAmount: num(input.serviceAmount),
+    balance: num(input.balance), spendLimitPercent: optionalNumber(input.spendLimitPercent), alreadyUsed: num(input.alreadyUsed),
+  });
+  if (!plan || !validMoney(plan.remainingDue) || typeof plan.fullyPaid !== 'boolean' ||
+    typeof plan.prepayment !== 'boolean' || typeof plan.historicalRecordPayment !== 'boolean') throw unavailable();
+  return { remainingDue:plan.remainingDue, fullyPaid:plan.fullyPaid, prepayment:plan.prepayment, historicalRecordPayment:plan.historicalRecordPayment };
+}
+
+export async function planProfessionalPersonalRefund(original: unknown, restored: unknown, requested: unknown) {
+  const plan = await calculate('personal-refund', { original:num(original), restored:num(restored), requested:optionalNumber(requested) });
+  if (!plan || !validMoney(plan.amount) || plan.amount <= 0) throw unavailable();
+  return plan.amount;
 }
