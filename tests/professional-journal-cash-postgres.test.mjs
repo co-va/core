@@ -18,6 +18,7 @@ const {FinanceService}=req('./dist/finance/finance.service.js');
 const {PaymentSettlementService}=req('./dist/finance/payment-settlement.service.js');
 const {InventoryService}=req('./dist/inventory/inventory.service.js');
 const {InventoryCriteriaService}=req('./dist/inventory/inventory-criteria.service.js');
+const {readProfessionalRecordStockFacts}=req('./dist/inventory/professional-record-stock-facts.js');
 const {JwtAuthGuard}=req('./dist/auth/jwt-auth.guard.js');
 const {ProfessionalJournalCashController}=req('./dist/finance/professional-journal-cash.controller.js');
 const {Module}=req('@nestjs/common');
@@ -57,6 +58,17 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     let clockNow=now;
     professional=await startProfessionalBackend({port:0,clock:()=>clockNow,
       journalCashStore:createJournalCashStore({origin:await api.getUrl(),key:secret})});
+    const privateStock=await api.getUrl()+'/internal/professional/journal-cash/'+recordId+'/stock-facts';
+    const stockRead=(key,ids=[])=>fetch(privateStock,{method:'POST',
+      headers:{authorization:'Bearer '+token,'content-type':'application/json','x-professional-journal-key':key},
+      body:JSON.stringify({itemIds:ids})});
+    assert.equal((await stockRead('untrusted')).status,404);
+    assert.equal((await stockRead(secret,[' '])).status,400);
+    const rawStock=await stockRead(secret);
+    assert.equal(rawStock.status,201);
+    const rawView=await rawStock.json();
+    assert.deepEqual(rawView.record.procedures,[{id:'p1'},{id:'p2'}]);
+    assert.deepEqual(rawView.items,[]);
     const url='http://127.0.0.1:'+professional.address().port+'/finance/journal-cash/'+recordId;
     assert.equal((await fetch(url)).status,401);
     const headers={'authorization':'Bearer '+token,'content-type':'application/json'};
@@ -217,6 +229,13 @@ test('posting a paid recipe, editing by delta and reversing all use the same dat
       allocations:[{walletId:'cash',walletName:'Касса',amount:1200}],serviceAmount:1200,paymentTiming:'settlement',
       occurredAt:now.toISOString(),
     });
+    const stockFacts=()=>db.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,[]),
+      {isolationLevel:'RepeatableRead'});
+    const stockFirst=await stockFacts();
+    assert.deepEqual(stockFirst.items[0].unitCostPeriods.map(p=>String(p.unitCost)),['16','20']);
+    assert.equal(stockFirst.record.consumablesNote,'Сохранить примечание');
+    assert.deepEqual(stockFirst.movements[0].lines.map(l=>[l.direction,String(l.quantity),String(l.unitCost)]),[['OUT','10','16']]);
+    assert.equal((await stockFacts()).stockVersion,stockFirst.stockVersion);
     const first=await savedLines();
     assert.equal(first.length,1);
     assert.deepEqual([first[0].movement.kind,first[0].direction,Number(first[0].quantity),Number(first[0].unitCost),Number(first[0].amount)],
@@ -228,6 +247,7 @@ test('posting a paid recipe, editing by delta and reversing all use the same dat
     assert.equal((await savedLines()).length,1,'Same recipe must not post again');
     await records.saveConsumables(tenantId,recordId,{templates:templates(14)});
     assert.equal(await net(),14);
+    assert.notEqual((await stockFacts()).stockVersion,stockFirst.stockVersion);
     assert.deepEqual((await savedLines()).map(row=>Number(row.quantity)).sort((a,b)=>a-b),[4,10]);
     await db.$transaction(tx=>records.releaseRecordSalesInTx(tx,tenantId,recordId));
     assert.equal(await net(),0);

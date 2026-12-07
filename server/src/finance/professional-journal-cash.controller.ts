@@ -1,9 +1,10 @@
-import {Body,ConflictException,Controller,ForbiddenException,Get,Headers,NotFoundException,Param,Post,Req,UseGuards}
+import {BadRequestException,Body,ConflictException,Controller,ForbiddenException,Get,Headers,NotFoundException,Param,Post,Req,UseGuards}
   from '@nestjs/common';
 import type {Request} from 'express';
 import {timingSafeEqual} from 'node:crypto';
 import {JwtAuthGuard} from '../auth/jwt-auth.guard';
 import {PrismaService} from '../prisma.service';
+import {readProfessionalRecordStockFacts} from '../inventory/professional-record-stock-facts';
 import {persistProfessionalJournalCashFacts,readProfessionalJournalCashFacts} from './professional-journal-cash-storage';
 
 type AuthRequest=Request&{auth?:{tenantId:string;platformAccountId:string}};
@@ -35,6 +36,22 @@ export class ProfessionalJournalCashController {
       const facts=await readProfessionalJournalCashFacts(tx,tenantId,recordId);
       if(!facts)throw new NotFoundException();
       return {...facts,tenantId};
+    },{isolationLevel:'RepeatableRead'});
+  }
+
+  // This is a read operation; POST lets the caller supply the full item
+  // selection without putting the user's recipe positions in access logs.
+  @Post(':recordId/stock-facts')
+  async stockFacts(@Req() req:AuthRequest,@Headers('x-professional-journal-key') key:string,
+    @Param('recordId') recordId:string,@Body() input:{itemIds?:unknown}){
+    const {tenantId}=await this.scope(req,key,recordId);
+    const ids=input?.itemIds;
+    if(!Array.isArray(ids)||ids.length>1200||!ids.every(id=>typeof id==='string'&&id.length>0&&id.length<=200&&id.trim()===id))
+      throw new BadRequestException('Некорректные складские позиции.');
+    return this.prisma.$transaction(async tx=>{
+      const facts=await readProfessionalRecordStockFacts(tx,tenantId,recordId,ids);
+      if(!facts)throw new NotFoundException();
+      return facts;
     },{isolationLevel:'RepeatableRead'});
   }
 
