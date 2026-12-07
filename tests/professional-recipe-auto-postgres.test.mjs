@@ -77,7 +77,7 @@ test('existing Journal URLs with physically removed Core planner and no new sett
       if(url==='https://prof.va-tools.ru/api/professional/finance/payment-plan'){
         const data=JSON.parse(init.body);
         assert.equal(new Headers(init.headers).has('authorization'),false);
-        assert.doesNotMatch(init.body,/Касса|fixture|release-recipe|walletName|personKey|private-deposit|private-wallet|Private name/);
+        assert.doesNotMatch(init.body,/Касса|fixture|release-recipe|walletName|personKey|private-deposit|private-wallet|Private name|private-price|private-client|Private price/);
         financePlans.push(data.intent);
         return realFetch(professionalUrl+'/finance/payment-plan',init);
       }
@@ -108,6 +108,25 @@ test('existing Journal URLs with physically removed Core planner and no new sett
       priceCondition:{programType:'deposit',depositId:'different-old-deposit'},
     },20,10);
     assert.deepEqual([discountRefund.depositId,discountRefund.benefitAmount],['private-deposit',6]);
+    const programTenant=await db.tenant.create({data:{name:'Isolated program selection '+randomUUID()}});
+    await db.loyaltyDepositInstance.create({data:{
+      id:'private-price-deposit',tenantId:programTenant.id,depositId:'private-price-deposit',programId:'private-price-program',
+      programName:'Private price program',personKey:'private-client',person:{name:'Private price client'},
+      terms:{termMode:'fixed',termStartDate:date(-5),termEndDate:date(-1),benefitType:'discount',benefitValue:12.5},
+      initialAmount:100,principalBalance:100,benefitBalance:0,balance:100,fundedAt:new Date(date(-4)+'T14:00:00Z'),
+      fundingOperationId:'private-funding-fact',
+    }});
+    const {resolvePersonPricePercent,resolveSelectedRecordProgramPricePercent,visitDatePriceMoment}=require('./dist/loyalty/price-condition.js');
+    const before=visitDatePriceMoment(date(-5)), validAt=visitDatePriceMoment(visit), after=visitDatePriceMoment(date(0));
+    const customer={key:'private-client'};
+    assert.equal((await resolvePersonPricePercent(db,programTenant.id,customer,before)).percent,0);
+    const chosen=await resolvePersonPricePercent(db,programTenant.id,customer,validAt);
+    assert.deepEqual([chosen.source.depositId,chosen.percent],['private-price-deposit',12.5]);
+    assert.deepEqual((await db.loyaltyDepositInstance.findUnique({where:{id:'private-price-deposit'}})).status,'expired');
+    assert.equal((await resolvePersonPricePercent(db,programTenant.id,customer,after)).percent,0);
+    assert.equal((await resolveSelectedRecordProgramPricePercent(db,programTenant.id,customer,{type:'club'},validAt)).percent,0);
+    await assert.rejects(resolveSelectedRecordProgramPricePercent(db,programTenant.id,{key:'another-person'},
+      {type:'deposit',assignmentId:'private-price-deposit'},validAt),/принадлежит другому человеку/);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
