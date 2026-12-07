@@ -19,3 +19,8 @@ assert.equal(run([],{head:{}},['PROJECT_STATE.md']).errors.length,0);
 assert.equal(scopeFor('admin/index.html').generated,true);
 assert.equal(scopeFor('server/src/new-domain/a.ts').allowed.includes('platform'),false);
 console.log('Release evidence gate: PASS');
+
+const warehouseSchema=scopeFor('server/prisma/schema.prisma');
+assert.ok(warehouseSchema.allowed.includes('inventory.stock'));
+assert.ok(warehouseSchema.allowed.includes('cost.materials'));
+assert.ok(!warehouseSchema.allowed.includes('platform'));

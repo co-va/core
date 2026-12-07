@@ -21,6 +21,9 @@ const { UnauthorizedException }=require('@nestjs/common');
 const { PrismaService }=require('./dist/prisma.service.js');
 const { InventoryService }=require('./dist/inventory/inventory.service.js');
 const { InventoryController }=require('./dist/inventory/inventory.controller.js');
+const { InventoryCounterpartyController }=require('./dist/inventory/inventory-counterparty.controller.js');
+const { InventoryCounterpartyService }=require('./dist/inventory/inventory-counterparty.service.js');
+const ExcelJS=require('exceljs');
 const { InventoryCriteriaService }=require('./dist/inventory/inventory-criteria.service.js');
 const { InventoryCriteriaRecoveryService }=require('./dist/inventory/inventory-criteria-recovery.service.js');
 const { InventoryOrderExportService }=require('./dist/inventory/inventory-order-export.service.js');
@@ -38,9 +41,10 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     const finance=new FinanceService(db,null);
     const criteria=new InventoryCriteriaService(db), warehouse=new InventoryService(db,finance,criteria);
     const testModule=await Test.createTestingModule({
-      controllers:[InventoryController],
+      controllers:[InventoryController,InventoryCounterpartyController],
       providers:[
         {provide:InventoryService,useValue:warehouse},
+        {provide:InventoryCounterpartyService,useValue:new InventoryCounterpartyService(db,{resolveCapability:async()=>({enabled:true})})},
         {provide:InventoryCriteriaService,useValue:criteria},
         {provide:InventoryCriteriaRecoveryService,useValue:{}},
         {provide:InventoryOrderExportService,useValue:{}},
@@ -72,8 +76,8 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     };
     const call=async(method,path,body,error)=>{
       const response=await actualFetch(endpoint+'/inventory'+path,{
-        method,headers:{authorization:'Bearer '+fixtureToken,'content-type':'application/json'},
-        ...(body===undefined?{}:{body:JSON.stringify(body)}),
+        method,headers:{authorization:'Bearer '+fixtureToken,...(body instanceof FormData?{}:{'content-type':'application/json'})},
+        ...(body===undefined?{}:{body:body instanceof FormData?body:JSON.stringify(body)}),
       });
       const json=await response.json();
       if(error) { assert.ok(response.status>=400,JSON.stringify(json)); assert.match(String(json.message),error); }
@@ -195,8 +199,45 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.equal(prior.values[0].name,'Тест');
     const criterion=(await call('POST','/criteria',{name:'Тест группы',color:'none'})).find(row=>row.name==='Тест группы');
     assert.equal(criterion.color,'none');
+    // Change a dated supplier catalogue through the real multipart HTTP API.
+    // The historical edition must not become today's price and the linked
+    // stock card may not lose its short, specialist-owned name.
+    const vendor=await call('POST','/counterparties',{name:'Supply Sheet',discountPercent:10});
+    const vendorPath='/counterparties/'+vendor.id;
+    await call('POST','/items',{itemId:'catalog-colour',unit:'г',name:'Короткое имя',manufacturer:'Лаборатория',
+      sku:'SKU-22',barcode:'1234567890123',code:'SKU22',packageQuantity:100,receiptUnit:'шт.'});
+    const day=offset=>new Date(Date.now()+offset*86400000).toISOString().slice(0,10);
+    const upload=async(rawPrice,offset)=>{
+      const workbook=new ExcelJS.Workbook(),sheet=workbook.addWorksheet('Supplier');
+      sheet.addRow(['Артикул','Наименование','Производитель','Цена','Единица','В упаковке','Штрихкод']);
+      sheet.addRow(['SKU-22','Длинное имя из прайса','Лаборатория',rawPrice,'г',100,'1234567890123']);
+      const multipart=new FormData();
+      multipart.append('file',new Blob([await workbook.xlsx.writeBuffer()],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),'price-list.xlsx');
+      multipart.append('effectiveFrom',day(offset));
+      return call('POST',vendorPath+'/pricelists',multipart);
+    };
+    const recent=await upload(1000,-2);
+    const older=await upload(800,-6);
+    assert.equal(recent.parserStatus,'READY');assert.equal(older.parserStatus,'READY');
+    assert.equal(older.historicalOnly,true);
+    const catalog=await call('GET',vendorPath+'/catalog');
+    assert.equal(catalog.priceList.id,recent.id);
+    assert.equal(catalog.items[0].effectivePrice,900);
+    const rowId=catalog.items[0].id;
+    const link=await call('POST',vendorPath+'/catalog/'+rowId+'/link',{itemId:'catalog-colour'});
+    assert.equal(link.itemId,'catalog-colour');
+    const status=await call('GET',vendorPath+'/catalog/link-status');
+    assert.equal(status.statuses[0].status,'linked');
+    assert.equal(status.statuses[0].shortName,'Короткое имя');
+    await call('POST',vendorPath+'/catalog/prices',{rowIds:[rowId],mode:'percent',value:10});
+    assert.equal((await call('GET',vendorPath+'/catalog')).items[0].effectivePrice,990);
+    const historical=await call('GET',vendorPath+'/pricelists/'+older.id);
+    assert.equal(historical.items[0].effectivePrice,800);
+    assert.equal((await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'catalog-colour'}}})).name,'Короткое имя');
+
     for(const expected of ['stock-card','stock-ranks','stock-supplier-offer','purchase-order-change','lines','supplier','pay','receipt',
-        'return','lot-rebuild','warehouse-timeline','stock-targets','storage-location','transfer','inventory-criteria'])
+        'return','lot-rebuild','warehouse-timeline','stock-targets','storage-location','transfer','inventory-criteria',
+        'catalog-file','catalog-link','catalog-period','supplier-catalog-date','supplier-catalog-prices-read','supplier-catalog-edit'])
       assert.ok(requests.includes(expected),'Missing Professional decision: '+expected);
   } finally {
     worker?.onModuleDestroy();

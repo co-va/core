@@ -35,6 +35,16 @@ jobs:
           npm install --prefix "$CORE_RECIPE_TEST_ROOT/server"
           (cd "$CORE_RECIPE_TEST_ROOT/server" && npm run prisma:generate && npm run build)
           (cd "$PROFESSIONAL_PAYMENT_TEST_ROOT" && npm install --no-save --no-package-lock esbuild@0.25.12 && node scripts/build-web.mjs)
+      - name: Verify the full Professional regression scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROFESSIONAL_PAYMENT_TEST_ROOT"
+          for test in scripts/ci/*.mjs; do
+            echo "::group::$test"
+            node "$test"
+            echo "::endgroup::"
+          done
       - name: Apply migrations and verify the whole paired warehouse flow on isolated PostgreSQL
         shell: bash
         run: |

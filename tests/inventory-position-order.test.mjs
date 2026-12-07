@@ -15,7 +15,7 @@ assert.ok(uniquenessSource.includes('tenantId, archivedAt: null'), 'Uniqueness i
 assert.ok(uniquenessSource.includes("toLocaleLowerCase('ru-RU')"), 'Case-insensitive short name');
 assert.match(source, /await this\.assertInventoryNameAvailable\(tx, tenantId, name\)/,
   'Creating a product checks its short name');
-assert.match(source, /await this\.assertInventoryNameAvailable\(owner, tenantId, name, current\.id\)/,
+assert.match(source, /await this\.assertInventoryNameAvailable\(owner,\s*tenantId,\s*data\.name,\s*current\.id\)/,
   'Renaming a product checks across all manufacturers');
 const uniquenessRuntime = uniquenessSource
   .replace("private async assertInventoryNameAvailable(tx: Tx, tenantId: string, name: string, exceptId = '')",
