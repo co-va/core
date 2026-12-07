@@ -77,7 +77,8 @@ test('existing Journal URLs with physically removed Core planner and no new sett
       if(url==='https://prof.va-tools.ru/api/professional/finance/payment-plan'){
         const data=JSON.parse(init.body);
         assert.equal(new Headers(init.headers).has('authorization'),false);
-        assert.doesNotMatch(init.body,/Касса|fixture|release-recipe|walletName|personKey|private-deposit|private-wallet|Private name|private-price|private-client|Private price|private-history/);
+        assert.doesNotMatch(init.body,/Касса|fixture|release-recipe|personKey|private-deposit|private-wallet|Private name|private-price|private-client|Private price|private-history/);
+        for(const match of init.body.matchAll(/"walletName":"([^"]*)"/g))assert.match(match[1],/^(?:n[0-9]{6})?$/);
         financePlans.push(data.intent);
         return realFetch(professionalUrl+'/finance/payment-plan',init);
       }
