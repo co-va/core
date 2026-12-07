@@ -211,6 +211,23 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.deepEqual([part.status,part.outstandingAmount],['open',20]);
     const cleared=await db.$transaction(tx=>accountFns.reducePersonalAccountDebt(tx,programTenant.id,debt.id,20));
     assert.deepEqual([cleared.status,cleared.outstandingAmount],['closed',0]);
+    const ahead='private-history-advance';
+    await db.record.create({data:{tenantId:programTenant.id,recordId:ahead,data:{
+      id:ahead,person:{key:'private-client'},date:date(2),from:'12:00',to:'13:00',
+      procedures:[{id:'advance-service',name:'Service',cost:100}],
+    }}});
+    const prepareAdvance=(amount,paymentTiming='prepayment')=>api.get(PaymentSettlementService).recordPayment(programTenant.id,{
+      source:{type:'record',id:ahead},person:{key:'private-client'},paymentTiming,
+      settlement:{items:[{sourceType:'procedure',sourceId:'advance-service',price:100}]},
+      allocations:[{walletId:'cash',walletName:'Private name',amount}],serviceAmount:amount,
+      occurredAt:new Date().toISOString(),
+    });
+    await assert.rejects(prepareAdvance(100),/частичной оплатой/);
+    await assert.rejects(prepareAdvance(30,'settlement'),/До начала визита/);
+    const advance=await prepareAdvance(30);
+    assert.deepEqual(advance.payment,{due:70,state:'partial'});
+    const advanceLedger=await db.financeLedgerEntry.findFirst({where:{tenantId:programTenant.id,sourceId:ahead,economicType:'SERVICE_PREPAYMENT'}});
+    assert.equal(Number(advanceLedger.amount),30);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
