@@ -2049,51 +2049,53 @@ export class InventoryService {
     const itemId = text(source.itemId);
     const locationId = text(source.storageLocationId) || PRIMARY_STORAGE;
     const eventId = text(source.eventId) || randomUUID();
-    const amount = optionalPositive(source.quantity, 'Количество использования');
-    if (!itemId || amount == null) throw new BadRequestException('Укажите позицию и количество использования.');
+    if (!itemId) throw new BadRequestException('Укажите позицию и количество использования.');
     await this.prisma.$transaction(async (tx: Tx) => {
       const old = await tx.inventoryResourceEvent.findFirst({ where: { tenantId, eventId } });
       if (old) return;
       await this.assertStorageLocations(tx, tenantId, [locationId]);
-      const item = await tx.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
+      await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId" = ${tenantId} AND "itemId" = ${itemId} FOR UPDATE`;
+      const item = await tx.inventoryItem.findFirst({
+        where: { tenantId, itemId, archivedAt: null },
+        select: { id: true, resourceLimit: true, resourceUnit: true, resourceExhaustionAction: true, resourceStockQuantity: true },
+      });
       if (!item) throw new NotFoundException('Позиция склада не найдена.');
-      await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${item.id} FOR UPDATE`;
-      const limit = Number(item.resourceLimit);
-      if (!(limit > 0) || !item.resourceUnit) throw new BadRequestException('Сначала настройте ресурс в карточке товара.');
       const progress = await tx.inventoryResourceProgress.findUnique({
         where: { tenantId_inventoryItemId_storageLocationId: { tenantId, inventoryItemId: item.id, storageLocationId: locationId } },
       });
-      const before = progress ? decimalNumber(progress.progress) : 0;
-      const next = before + amount;
-      const action = item.resourceExhaustionAction || 'REVIEW';
-      const units = action === 'WRITE_OFF' ? Math.floor((next + EPSILON) / limit) : 0;
-      const remaining = action === 'WRITE_OFF' ? Math.max(0, next - units * limit) : next;
-      const stockAmount = Number(item.resourceStockQuantity ?? 1);
       const available = await this.storageBalanceInTx(tx, tenantId, item.id, locationId);
-      if (available + EPSILON < Math.max(units * stockAmount, stockAmount))
-        throw new BadRequestException('Недостаточно товара для использования в выбранном месте хранения.');
+      const plan = await planProfessionalPurchaseOrder('resource-use', {
+        quantity: source.quantity, limit: item.resourceLimit, unit: item.resourceUnit,
+        action: item.resourceExhaustionAction, stockQuantity: item.resourceStockQuantity,
+        progress: progress?.progress ?? 0, available,
+      });
+      const { amount, remaining, writeOffQuantity, lineNote } = plan;
+      if (!Number.isFinite(amount) || amount <= 0 || !Number.isFinite(remaining) || remaining < 0 ||
+          (writeOffQuantity !== null && (!Number.isFinite(writeOffQuantity) || writeOffQuantity < 0)) ||
+          typeof lineNote !== 'string')
+        throw new BadRequestException('Некорректный план учёта ресурса.');
       let writeOffMovementId: string | null = null;
-      if (units) {
+      if (writeOffQuantity !== null) {
         const movement = await this.createMovementInTx(tx, tenantId, {
           kind: 'WRITE_OFF', sourceType: 'inventory-resource-usage', sourceId: eventId,
           occurredAt: source.occurredAt,
           note: 'Списание по исчерпанию ресурса',
-          lines: [{ itemId, quantity: Math.round(units * stockAmount * 1000) / 1000,
-            storageLocationId: locationId, note: 'Использование: ' + String(amount) + ' ' + item.resourceUnit }],
+          lines: [{ itemId, quantity: writeOffQuantity,
+            storageLocationId: locationId, note: lineNote }],
         });
         writeOffMovementId = movement.movementId;
       }
       await tx.inventoryResourceProgress.upsert({
         where: { tenantId_inventoryItemId_storageLocationId: { tenantId, inventoryItemId: item.id, storageLocationId: locationId } },
-        create: { tenantId, inventoryItemId: item.id, storageLocationId: locationId, progress: Math.round(remaining * 1000) / 1000 },
-        update: { progress: Math.round(remaining * 1000) / 1000 },
+        create: { tenantId, inventoryItemId: item.id, storageLocationId: locationId, progress: remaining },
+        update: { progress: remaining },
       });
       await tx.inventoryResourceEvent.create({ data: {
         tenantId, eventId, inventoryItemId: item.id, storageLocationId: locationId,
         quantity: amount, resourceUnit: item.resourceUnit, writeOffMovementId,
         note: optionalText(source.note), occurredAt: optionalDate(source.occurredAt, 'Дата использования') || new Date(),
       } });
-    });
+    }, { timeout: 20000 });
     return this.snapshot(tenantId);
   }
   async createMovement(tenantId: string, body: unknown) {

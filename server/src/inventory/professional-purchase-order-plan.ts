@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 
 const ENDPOINT='https://prof.va-tools.ru/api/professional/inventory/purchase-order-plan';
-export async function planProfessionalPurchaseOrder(intent:'lines'|'supplier'|'receipt'|'return'|'pay'|'claim-settlement'|'transfer'|'counterparty-card'|'counterparty-price-list'|'counterparty-discounts'|'catalog-file'|'catalog-period'|'catalog-revision'|'catalog-relinks'|'stock-card'|'warehouse-timeline'|'warehouse-rate'|'physical-movement'|'stock-targets',facts:unknown){
+export async function planProfessionalPurchaseOrder(intent:'lines'|'supplier'|'receipt'|'return'|'pay'|'claim-settlement'|'transfer'|'counterparty-card'|'counterparty-price-list'|'counterparty-discounts'|'catalog-file'|'catalog-period'|'catalog-revision'|'catalog-relinks'|'stock-card'|'warehouse-timeline'|'warehouse-rate'|'physical-movement'|'stock-targets'|'resource-use',facts:unknown){
   const revision=createHash('sha256').update(JSON.stringify([intent,facts])).digest('hex');
   let response:Response;
   try{
