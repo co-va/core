@@ -342,3 +342,11 @@ export async function planProfessionalDepositHistory(row: Row, ledger: Row[], wi
     projection: projection && { complete: projection.complete === true, entries: decode(projection.entries), balances: decode(projection.balances) },
   };
 }
+
+export async function mapProfessionalDepositPlans<T, R>(rows: T[], read: (row: T) => Promise<R>): Promise<R[]> {
+  const result: R[] = [];
+  for (let offset = 0; offset < rows.length; offset += 6) {
+    result.push(...await Promise.all(rows.slice(offset, offset + 6).map(read)));
+  }
+  return result;
+}
