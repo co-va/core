@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -99,7 +99,7 @@ export async function planProfessionalPaymentFunding(input: Row, hasAccountOwner
     cashAllocated, depositAllocated, personalAccountAmount, tips, cashServiceAmount, serviceAmount };
 }
 
-export async function planProfessionalPaymentRefund(input: Row, paymentData: Row, priorRefunds: Row[]) {
+export async function planProfessionalPaymentRefund(input: Row, paymentData: Row, priorRefunds: Row[], correction = false) {
   const aliases = depositAliases();
   const original = aliases.encode(paymentData.depositAllocations);
   const financialFacts = (row: Row, allocations: ReturnType<typeof aliases.encode>) => ({
@@ -110,7 +110,7 @@ export async function planProfessionalPaymentRefund(input: Row, paymentData: Row
     priorRefunds: priorRefunds.map(row => ({
       ...financialFacts(row, aliases.encode(row.depositAllocations)), personalAccountRestored: num(row.personalAccountRestored),
     })),
-    amount: optionalNumber(input.amount), hasRefundWallet: Boolean(text(input.walletId)),
+    amount: optionalNumber(input.amount), hasRefundWallet: Boolean(text(input.walletId)), correction,
   });
   if (!plan) throw unavailable();
   const { serviceAmount, tips, personalAccountRestored, cashServiceAmount, cashRefund } = plan;
@@ -392,4 +392,34 @@ export async function planProfessionalPersonalRefund(original: unknown, restored
   const plan = await calculate('personal-refund', { original:num(original), restored:num(restored), requested:optionalNumber(requested) });
   if (!plan || !validMoney(plan.amount) || plan.amount <= 0) throw unavailable();
   return plan.amount;
+}
+
+export async function planProfessionalOperationChange(input: Row) {
+  const plan = await calculate('operation-change',{
+    mode:input.mode, kind:safeKind(input.kind), status:safeKind(input.status), source:safeKind(input.source),
+    related:input.related === true, depositLinked:input.depositLinked === true, wholeGroup:input.wholeGroup === true,
+    groupPresent:input.groupPresent === true, prepayment:input.prepayment === true,
+    planTotal:num(input.planTotal), otherPaid:num(input.otherPaid), serviceAmount:num(input.serviceAmount), tips:num(input.tips),
+    occurredAt:input.occurredAt instanceof Date ? input.occurredAt.getTime() : 0, now:Date.now(),
+  });
+  if (!plan) throw unavailable();
+  if (input.mode === 'cancel') {
+    if (![plan.noop,plan.includeGroup,plan.includeRefunds].every(value=>typeof value === 'boolean')) throw unavailable();
+  } else if (plan.accepted !== true || input.mode === 'payment-correction' && typeof plan.prepayment !== 'boolean') throw unavailable();
+  return plan;
+}
+
+export async function planProfessionalReverseEntries<T extends { direction: string }>(source: T[]) {
+  if (!source.length) return [];
+  const entries = source.map((row,i)=>({ ref:'l'+i, direction:['IN','OUT'].includes(row.direction)?row.direction:'other' }));
+  const plan=await calculate('operation-change',{mode:'reverse-entries',entries});
+  if (!plan || !Array.isArray(plan.entries) || plan.entries.length!==entries.length) throw unavailable();
+  const byRef = new Map(entries.map(({ref},i)=>[ref,source[i]]));
+  return plan.entries.map(value=>{
+    const row=obj(value);
+    const original=typeof row.ref==='string'?byRef.get(row.ref):undefined;
+    if (!original || !['IN','OUT'].includes(row.direction) || row.economicType!=='REVERSAL') throw unavailable();
+    byRef.delete(row.ref);
+    return { original, direction:row.direction as 'IN'|'OUT', economicType:'REVERSAL' };
+  });
 }
