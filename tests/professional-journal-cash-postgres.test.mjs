@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {pathToFileURL} from 'node:url';
+import {join} from 'node:path';
+
+const dbUrl=new URL(process.env.DATABASE_URL);
+assert.equal(dbUrl.hostname,'127.0.0.1');
+assert.equal(dbUrl.port,'54329');
+assert.equal(dbUrl.pathname,'/book_staging');
+const candidateRoot=process.env.PROFESSIONAL_PAYMENT_TEST_ROOT;
+assert.ok(candidateRoot);
+const req=createRequire(new URL('../server/package.json',import.meta.url));
+const {PrismaService}=req('./dist/prisma.service.js');
+const {JwtAuthGuard}=req('./dist/auth/jwt-auth.guard.js');
+const {ProfessionalJournalCashController}=req('./dist/finance/professional-journal-cash.controller.js');
+const {Module}=req('@nestjs/common');
+const {NestFactory}=req('@nestjs/core');
+const {JwtModule,JwtService}=req('@nestjs/jwt');
+
+test('Professional decides a first ordinary Journal payment; Core persists the supplied facts once',async()=>{
+  const secret=randomUUID();
+  process.env.INTERNAL_JOURNAL_CASH_KEY=secret;
+  class FixtureApp {}
+  Module({imports:[JwtModule.register({secret:randomUUID()})],
+    controllers:[ProfessionalJournalCashController],providers:[PrismaService,JwtAuthGuard]})(FixtureApp);
+  const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
+  let professional;
+  try {
+    await api.listen(0,'127.0.0.1');
+    const db=api.get(PrismaService),jwt=api.get(JwtService);
+    const s=randomUUID();
+    const tenant=await db.tenant.create({data:{name:'Ordinary Journal cash proof '+s}});
+    const actor=await db.platformAccount.create({data:{email:s+'@example.invalid',passwordHash:'fixture'}});
+    await db.membership.create({data:{tenantId:tenant.id,platformAccountId:actor.id,role:'OWNER'}});
+    const token=await jwt.signAsync({sub:actor.id,tenantId:tenant.id,role:'OWNER'});
+    const personKey='person-cash';
+    await db.person.create({data:{tenantId:tenant.id,key:personKey,data:{key:personKey}}});
+    const recordId='visit-cash';
+    await db.record.create({data:{tenantId:tenant.id,recordId,data:{
+      person:{key:personKey},date:'2026-12-07',from:'12:00',to:'14:00',
+      procedures:[{id:'p1',name:'Окрашивание',cost:1200},{id:'p2',name:'Стрижка',cost:1800}],
+    }}});
+    await db.businessAuxiliaryState.create({data:{tenantId:tenant.id,data:{wallets:[
+      {id:'cash',name:'Касса'},{id:'card',name:'Карта'},
+    ]}}});
+    const m=async file=>import(pathToFileURL(join(candidateRoot,file)).href);
+    const {startProfessionalBackend}=await m('backend/server.mjs');
+    const {createJournalCashStore}=await m('backend/finance/journal-cash-store.mjs');
+    const now=new Date('2026-12-07T10:00:00Z');
+    professional=await startProfessionalBackend({port:0,clock:()=>now,
+      journalCashStore:createJournalCashStore({origin:await api.getUrl(),key:secret})});
+    const url='http://127.0.0.1:'+professional.address().port+'/finance/journal-cash/'+recordId;
+    assert.equal((await fetch(url)).status,401);
+    const headers={'authorization':'Bearer '+token,'content-type':'application/json'};
+    assert.deepEqual(await (await fetch(url,{headers})).json(),{available:true,due:3000});
+    const payment={requestId:randomUUID(),serviceAmount:3000,tips:200,allocations:[
+      {walletId:'card',amount:2000},{walletId:'cash',amount:1200},
+    ]};
+    const post=p=>fetch(url,{method:'POST',headers,body:JSON.stringify(p)});
+    assert.equal((await post({...payment,serviceAmount:3100})).status,409);
+    assert.equal(await db.financeOperation.count({where:{tenantId:tenant.id}}),0);
+    const attempts=await Promise.all([post(payment),post(payment)]);
+    const outcomes=await Promise.all(attempts.map(async response=>({status:response.status,body:await response.json()})));
+    const committed=outcomes.filter(item=>item.status===200&&item.body.replayed===false);
+    assert.equal(committed.length,1,JSON.stringify(outcomes));
+    assert.ok(outcomes.every(item=>item.status===200||item.status===409),JSON.stringify(outcomes));
+    const receipt=committed[0].body;
+    assert.deepEqual(await (await post(payment)).json(),{operationId:receipt.operationId,replayed:true});
+    assert.equal((await post({...payment,tips:190})).status,409);
+    assert.equal(await db.financeOperation.count({where:{tenantId:tenant.id}}),1);
+    const rows=await db.financeLedgerEntry.findMany({where:{tenantId:tenant.id},orderBy:{entryId:'asc'}});
+    assert.deepEqual(rows.map(e=>[e.walletId,e.economicType,Number(e.amount)]),
+      [['card','SERVICE_REVENUE',2000],['cash','SERVICE_REVENUE',1000],['cash','TIPS',200]]);
+    const operation=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:tenant.id,operationId:receipt.operationId}}});
+    assert.equal(operation.data.serviceAmount,3000);
+    assert.deepEqual(operation.data.positionMovements.filter(x=>x.component==='position').map(x=>[x.positionId,x.amount]),
+      [['p1',1200],['p2',800],['p2',1000]]);
+  }finally{
+    if(professional)await new Promise(resolve=>professional.close(resolve));
+    await api.close();
+  }
+});
