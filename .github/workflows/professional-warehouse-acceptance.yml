@@ -11,7 +11,6 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_PAYMENT_TEST_ROOT: ${{ runner.temp }}/professional-warehouse
       PROFESSIONAL_CANDIDATE_SHA: 02ff0f0d3be1899471ce91ea5df5987b9dd28bd3
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +21,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          PROFESSIONAL_PAYMENT_TEST_ROOT="$RUNNER_TEMP/professional-warehouse"
+          echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$PROFESSIONAL_PAYMENT_TEST_ROOT" >> "$GITHUB_ENV"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git "$PROFESSIONAL_CANDIDATE_SHA"
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
