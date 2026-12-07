@@ -31,7 +31,7 @@ export async function readProfessionalJournalCashFacts(db:Db,tenantId:string,rec
   const [settlement,payments,auxiliary,programs,workplace,person,recordEvents,debts]=await Promise.all([
     db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:source}}),
     db.financeOperation.findMany({where:{...source,kind:{in:['payment','refund']}},orderBy:{operationId:'asc'},
-      select:{operationId:true,kind:true,status:true,updatedAt:true,data:true}}),
+      select:{operationId:true,kind:true,status:true,originalOperationId:true,updatedAt:true,data:true}}),
     db.businessAuxiliaryState.findUnique({where:{tenantId}}),
     db.loyaltyDepositInstance.findMany({where:{tenantId,personKey},orderBy:{depositId:'asc'},
       select:{depositId:true,status:true,terms:true,updatedAt:true}}),
@@ -51,7 +51,7 @@ export async function readProfessionalJournalCashFacts(db:Db,tenantId:string,rec
   };
 }
 
-function checkWrites(plan:Obj){
+function checkWrites(plan:Obj,kind:'payment'|'refund'){
   const entries=arr(plan.entries).map(obj),data=obj(plan.data),settlement=obj(plan.settlement);
   const entryIds=new Set<string>();
   if(!entries.length||entries.length>40||!Array.isArray(settlement.items)||!settlement.items.length)throw new Error('INVALID_PAYMENT_FACTS');
@@ -59,9 +59,9 @@ function checkWrites(plan:Obj){
   for(const entry of entries){
     const id=text(entry.entryId),walletId=text(entry.walletId),amount=cents(entry.amount);
     const component=text(entry.component);
-    if(!id||entryIds.has(id)||!walletId||!amount||entry.direction!=='IN')throw new Error('INVALID_PAYMENT_FACTS');
-    if(component==='service'&&entry.economicType==='SERVICE_REVENUE')service+=amount;
-    else if(component==='tips'&&entry.economicType==='TIPS')tips+=amount;
+    if(!id||entryIds.has(id)||!walletId||!amount||entry.direction!==(kind==='refund'?'OUT':'IN'))throw new Error('INVALID_PAYMENT_FACTS');
+    if(component==='service'&&entry.economicType===(kind==='refund'?'SERVICE_REFUND':'SERVICE_REVENUE'))service+=amount;
+    else if(component==='tips'&&entry.economicType===(kind==='refund'?'TIPS_REFUND':'TIPS'))tips+=amount;
     else throw new Error('INVALID_PAYMENT_FACTS');
     entryIds.add(id);
   }
@@ -75,30 +75,35 @@ function checkWrites(plan:Obj){
 export async function persistProfessionalJournalCashFacts(db:PrismaService,tenantId:string,recordId:string,payload:unknown){
   const plan=obj(payload),requestId=text(plan.requestId),operationId=text(plan.operationId),version=text(plan.version);
   const occurredAt=new Date(text(plan.occurredAt));
-  const intent=text(plan.intent);
+  const intent=text(plan.intent),kind=plan.kind==='refund'?'refund':'payment';
+  const originalOperationId=kind==='refund'?text(plan.originalOperationId):'';
   if(plan.recordId!==recordId||!tenantId||!recordId||
-    !/^[a-zA-Z0-9][a-zA-Z0-9_-]{9,127}$/.test(requestId)||!/^professional-cash:[a-f0-9]{64}$/.test(operationId)||
+    !/^[a-zA-Z0-9][a-zA-Z0-9_-]{9,127}$/.test(requestId)||!/^(professional-cash|professional-cash-refund):[a-f0-9]{64}$/.test(operationId)||
+    (kind==='refund'&&(!originalOperationId||!operationId.startsWith('professional-cash-refund:')))||
+    (kind==='payment'&&!operationId.startsWith('professional-cash:'))||
     !/^[a-f0-9]{64}$/.test(version)||!/^[a-f0-9]{64}$/.test(intent)||!Number.isFinite(occurredAt.getTime()))throw new Error('INVALID_PAYMENT_FACTS');
-  const {entries,data,settlement}=checkWrites(plan);
+  const {entries,data,settlement}=checkWrites(plan,kind);
   const due=cents(plan.dueAfter??0)/100;
   const debt=obj(obj(plan.effects).debt);
-  const entryDigest=hash({recordId,operationId,requestId,occurredAt,entries,settlement,data,due,debt});
+  const entryDigest=hash({recordId,operationId,kind,originalOperationId,requestId,occurredAt,entries,settlement,data,due,debt});
   return db.$transaction(async tx=>{
     await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${recordId} FOR UPDATE`;
     const receipt=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}});
     if(receipt){
       const recorded=obj(obj(receipt.data).professionalWrite);
-      if(receipt.sourceType!=='record'||receipt.sourceId!==recordId||recorded.requestId!==requestId||recorded.intent!==intent)
+      if(receipt.sourceType!=='record'||receipt.sourceId!==recordId||receipt.kind!==kind||receipt.originalOperationId!==originalOperationId||recorded.requestId!==requestId||recorded.intent!==intent)
         throw new Error('PAYMENT_REQUEST_CONFLICT');
       return {operationId,replayed:true,due:cents(recorded.due??0)/100};
     }
     const current=await readProfessionalJournalCashFacts(tx,tenantId,recordId);
     if(!current||current.version!==version)throw new Error('PAYMENT_FACTS_CHANGED');
     const source=snapshotWhere(tenantId,recordId);
-    await tx.financeSettlement.upsert({where:{tenantId_sourceType_sourceId:source},
+    if(kind==='refund'&&!current.payments.some(row=>row.kind==='payment'&&row.status==='completed'&&row.operationId===originalOperationId))
+      throw new Error('PAYMENT_FACTS_CHANGED');
+    if(kind==='payment')await tx.financeSettlement.upsert({where:{tenantId_sourceType_sourceId:source},
       create:{...source,data:json(settlement)},update:{data:json(settlement)}});
     const written=await tx.financeOperation.create({
-      data:{...source,operationId,kind:'payment',occurredAt,
+      data:{...source,operationId,kind,originalOperationId,occurredAt,
         data:json({...data,professionalWrite:{requestId,entitlement:'journal-cash',entryDigest,intent,due}})},
     });
     await tx.financeLedgerEntry.createMany({data:entries.map(entry=>({
@@ -110,7 +115,7 @@ export async function persistProfessionalJournalCashFacts(db:PrismaService,tenan
       if(text(debt.personKey)!==text(obj(current.record.person).key)||cents(debt.outstandingAmount)!==cents(due))
         throw new Error('INVALID_PAYMENT_FACTS');
       await syncPersonalAccountDebt(tx,{tenantId,personKey:text(debt.personKey),sourceType:'record',sourceId:recordId,
-        occurredAt,outstandingAmount:due,data:{settlement,workplace:data.workplace,paymentOperationId:operationId}});
+        occurredAt,outstandingAmount:due,data:{settlement,workplace:data.workplace,...(kind==='refund'?{refundOperationId:operationId}:{paymentOperationId:operationId})}});
     }
     return {operationId,replayed:false,due};
   },{isolationLevel:'Serializable'});

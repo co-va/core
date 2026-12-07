@@ -78,6 +78,21 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.deepEqual(operation.data.positionMovements.filter(x=>x.component==='position').map(x=>[x.positionId,x.amount]),
       [['p1',1200],['p2',800],['p2',1000]]);
 
+
+    const refundUrl=url+'/refunds/'+encodeURIComponent(receipt.operationId);
+    assert.deepEqual(await (await fetch(refundUrl,{headers})).json(),{available:true,remaining:3200});
+    const refundBody={requestId:randomUUID(),amount:1300,walletId:'cash',occurredAt:now.toISOString(),reason:'Test refund'};
+    const doRefund=body=>fetch(refundUrl,{method:'POST',headers,body:JSON.stringify(body)});
+    const refunded=await doRefund(refundBody);
+    assert.equal(refunded.status,200,await (refunded.ok?Promise.resolve(''):refunded.clone().text()));
+    const refundResult=await refunded.json();
+    assert.equal(refundResult.due,1300);
+    assert.deepEqual(await (await doRefund(refundBody)).json(),{...refundResult,replayed:true});
+    const refundOperation=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:tenant.id,operationId:refundResult.operationId}},include:{ledgerEntries:true}});
+    assert.equal(refundOperation.originalOperationId,receipt.operationId);
+    assert.deepEqual(refundOperation.ledgerEntries.map(e=>[e.walletId,e.direction,e.economicType,Number(e.amount)]),[['cash','OUT','SERVICE_REFUND',1300]]);
+    assert.equal((await doRefund({...refundBody,requestId:randomUUID(),amount:1901})).status,409);
+
     const partialId='visit-partial';
     await db.record.create({data:{tenantId:tenant.id,recordId:partialId,data:{
       person:{key:personKey},date:'2026-12-07',from:'12:00',to:'14:00',
