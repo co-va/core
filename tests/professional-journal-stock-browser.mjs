@@ -23,7 +23,7 @@ export async function verifyJournalStockBrowser({candidateRoot,browserTools,prof
         "import {setAuthToken} from '/core/auth.js';",
         'setAuthToken('+JSON.stringify(token)+');',
         'const record='+JSON.stringify(record)+';',
-        'document.querySelector("#expense").onclick=()=>openRecordConsumptionEditor(record,record.procedures,{onSaved:()=>fetch("/verified-stock", {method:"POST"})});',
+        'document.querySelector("#expense").onclick=()=>openRecordConsumptionEditor(record,record.procedures.map(service=>({...service,rows:[]})),{onSaved:()=>fetch("/verified-stock", {method:"POST"})});',
         'document.body.dataset.ready="yes";',
       ].join('\n'));
       if(path==='/verified-stock'){acknowledged++;return json({acknowledged});}
@@ -53,7 +53,7 @@ export async function verifyJournalStockBrowser({candidateRoot,browserTools,prof
   try{
     browser=await chromium.launch();
     const page=await browser.newPage({viewport:{width:1280,height:900}});
-    page.on('pageerror',error=>errors.push(String(error)));
+    page.on('pageerror',error=>errors.push(error.stack||String(error)));
     await page.goto('http://127.0.0.1:'+harness.address().port);
     await page.waitForSelector('body[data-ready="yes"]');
     await page.getByRole('button',{name:'Расходники',exact:true}).click();
