@@ -1,3 +1,4 @@
+import { planProfessionalAccountFields } from '../finance/professional-payment-plan';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
@@ -313,15 +314,10 @@ export async function applyPersonalAccountMovement(db: Db, input: {
   if (duplicate[0]) return movementDto(duplicate[0]);
 
   const { identity, account } = await canonicalAccount(db, tenantId, input.personKey, true);
-  const current = personalAccountMoney(account.balance);
-  if (input.direction === 'OUT') {
-    if (amount > current + 0.009) throw new BadRequestException('На Личном счёте недостаточно средств');
-    if (input.enforceSpendLimit) {
-      const allowed = personalAccountMoney(personalAccountMoney(input.chargeTotal) * percent(account.spendLimitPercent) / 100);
-      if (amount > allowed + 0.009) throw new BadRequestException(`С Личного счёта можно оплатить не более ${percent(account.spendLimitPercent)}% этой операции`);
-    }
-  }
-  const next = input.direction === 'IN' ? personalAccountMoney(current + amount) : personalAccountMoney(current - amount);
+  const { balanceAfter: next } = await planProfessionalAccountFields({
+    mode:'movement', direction:input.direction, balance:account.balance, amount,
+    enforceSpendLimit:input.enforceSpendLimit, chargeTotal:input.chargeTotal, spendLimitPercent:account.spendLimitPercent,
+  });
   const payload = JSON.stringify(input.data || {});
   await db.$executeRaw`
     UPDATE "LoyaltyPersonalAccount"
@@ -350,14 +346,10 @@ export async function applyPersonalAccountMovement(db: Db, input: {
 
 export async function personalAccountSpendAvailability(db: Db, tenantId: string, personKey: unknown, chargeTotal: unknown) {
   const { identity, account } = await canonicalAccount(db, tenantId, personKey);
-  const balance = personalAccountMoney(account.balance);
-  const limitAmount = personalAccountMoney(personalAccountMoney(chargeTotal) * percent(account.spendLimitPercent) / 100);
-  return {
-    personKey: identity.primaryKey,
-    balance,
-    spendLimitPercent: percent(account.spendLimitPercent),
-    maxSpend: Math.min(balance, limitAmount),
-  };
+  const { balance, spendLimitPercent, maxSpend } = await planProfessionalAccountFields({
+    mode:'availability', balance:account.balance, chargeTotal, spendLimitPercent:account.spendLimitPercent,
+  });
+  return { personKey:identity.primaryKey, balance, spendLimitPercent, maxSpend };
 }
 
 export async function syncPersonalAccountDebt(db: Db, input: {
@@ -372,7 +364,6 @@ export async function syncPersonalAccountDebt(db: Db, input: {
   const tenantId = text(input.tenantId);
   const sourceType = text(input.sourceType);
   const sourceId = text(input.sourceId);
-  const outstandingAmount = personalAccountMoney(input.outstandingAmount);
   if (!tenantId || !text(input.personKey) || !sourceType || !sourceId) throw new BadRequestException('Некорректная задолженность');
   const { identity } = await canonicalAccount(db, tenantId, input.personKey, true);
   const existing = await db.$queryRaw<DebtRow[]>`
@@ -381,9 +372,12 @@ export async function syncPersonalAccountDebt(db: Db, input: {
     FOR UPDATE
   `;
   const current = existing[0] || null;
+  const plan = await planProfessionalAccountFields({ mode:'record-debt', hasDebt:Boolean(current),
+    originalAmount:current?.originalAmount, outstandingAmount:input.outstandingAmount });
+  const { outstandingAmount, originalAmount } = plan;
   const payload = JSON.stringify(input.data || {});
   if (!current) {
-    if (outstandingAmount <= 0.009) return null;
+    if (plan.skip) return null;
     await db.$executeRaw`
       INSERT INTO "LoyaltyPersonalAccountDebt"
         ("id", "tenantId", "personKey", "sourceType", "sourceId", "originalAmount", "outstandingAmount", "occurredAt", "closedAt", "data", "createdAt", "updatedAt")
@@ -391,8 +385,7 @@ export async function syncPersonalAccountDebt(db: Db, input: {
         (${randomUUID()}, ${tenantId}, ${identity.primaryKey}, ${sourceType}, ${sourceId}, ${outstandingAmount}, ${outstandingAmount}, ${input.occurredAt}, NULL, ${payload}::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
     `;
   } else {
-    const originalAmount = Math.max(personalAccountMoney(current.originalAmount), outstandingAmount);
-    const closedAt = outstandingAmount <= 0.009 ? new Date() : null;
+    const closedAt = plan.closed ? new Date() : null;
     await db.$executeRaw`
       UPDATE "LoyaltyPersonalAccountDebt"
       SET "personKey" = ${identity.primaryKey}, "originalAmount" = ${originalAmount}, "outstandingAmount" = ${outstandingAmount},
@@ -423,11 +416,9 @@ export async function reducePersonalAccountDebt(db: Db, tenantIdValue: unknown, 
   if (paid <= 0) throw new BadRequestException('Сумма погашения должна быть больше нуля');
   const debt = await personalAccountDebtById(db, tenantId, debtId, true);
   if (!debt) throw new NotFoundException('Задолженность не найдена');
-  const outstanding = personalAccountMoney(debt.outstandingAmount);
-  if (outstanding <= 0.009) throw new BadRequestException('Задолженность уже закрыта');
-  if (paid > outstanding + 0.009) throw new BadRequestException('Платёж превышает задолженность');
-  const next = personalAccountMoney(outstanding - paid);
-  const nextClosedAt = next <= 0.009 ? closedAt : null;
+  const plan = await planProfessionalAccountFields({ mode:'repay-debt', outstandingAmount:debt.outstandingAmount, amount:paid });
+  const next = plan.outstandingAmount;
+  const nextClosedAt = plan.closed ? closedAt : null;
   await db.$executeRaw`
     UPDATE "LoyaltyPersonalAccountDebt"
     SET "outstandingAmount" = ${next}, "closedAt" = ${nextClosedAt}, "updatedAt" = CURRENT_TIMESTAMP
