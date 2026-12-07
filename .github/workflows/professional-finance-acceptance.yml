@@ -5,13 +5,16 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: professional-finance-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   paired-finance:
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: 9811e5a478b5759f0363f67bc83a0839c38c4cbe
+      PROFESSIONAL_CANDIDATE_SHA: 2a49f795ad8ee7ec679e8c0268f40b023beb97ab
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -45,6 +48,7 @@ jobs:
           node scripts/ci/professional-payment-funding-smoke.mjs
           node scripts/ci/professional-deposit-discount-smoke.mjs
           node scripts/ci/professional-finance-price-condition-smoke.mjs
+          node scripts/ci/professional-deposit-lifecycle-smoke.mjs
           node scripts/ci/professional-payment-plan-http-smoke.mjs
       - name: Verify existing Journal payments and stock with both candidates and isolated PostgreSQL
         shell: bash
