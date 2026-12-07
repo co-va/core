@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -563,4 +563,21 @@ export async function planProfessionalDepositActivity(mode: 'consume'|'restore'|
   if(mode==='consume'&&(![allocation.amount,allocation.principalAmount,allocation.benefitAmount].every(validMoney)||
     typeof result.historicalOnly !== 'boolean'|| !result.historicalOnly && !validMoney(result.available))) throw unavailable();
   return { patch, allocation, historicalOnly:result.historicalOnly===true, available:result.available };
+}
+
+export async function planProfessionalCashComponents(allocations: Row[], serviceAmount: number, tips: number) {
+  const identities=new Map<string,{walletId:string;walletName:string}>();
+  const result=await calculate('cash-components',{
+    allocations:allocations.map((row,i)=>{
+      const ref='w'+i, walletId=text(row.walletId);
+      identities.set(ref,{walletId,walletName:text(row.walletName)});
+      return {walletId:ref, amount:num(row.amount), systemCash:walletId==='cash'};
+    }), serviceAmount,tips,
+  });
+  if(!result||!Array.isArray(result.entries))throw unavailable();
+  return result.entries.map(value=>{
+    const row=obj(value), wallet=identities.get(row.walletId);
+    if(!wallet||!validMoney(row.amount)||row.amount<=0||!['service','tips'].includes(row.component))throw unavailable();
+    return {...wallet,amount:row.amount,component:row.component};
+  });
 }
