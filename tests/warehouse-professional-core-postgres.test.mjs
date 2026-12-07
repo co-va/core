@@ -113,7 +113,7 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     down=null;
     order=await find();
     assert.equal(order.note,'Проверка');assert.equal(order.lines[0].packages,3);
-    await call('POST',orderPath+'/receive',{receivedAt:new Date().toISOString(),allocations:[]},/оплат/i);
+    await call('POST',orderPath+'/receive',{receivedAt:new Date().toISOString(),allocations:[]},/только оплаченный заказ/i);
     const payment={walletId:'isolated-wallet',walletName:'Только тестовая проводка'};
     down='pay';
     await call('POST',orderPath+'/pay',payment,/Professional не подтвердил/);
