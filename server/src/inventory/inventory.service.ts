@@ -1037,40 +1037,33 @@ export class InventoryService {
   }
 
   async payPurchaseOrder(tenantId: string, orderId: string, body: unknown) {
-    const raw = objectValue(body);
-    const walletId = text(raw.walletId);
-    const walletName = text(raw.walletName);
-    if (!walletId) throw new BadRequestException('Выберите кошелёк');
-    const paidAt = raw.paidAt ? new Date(String(raw.paidAt)) : new Date();
-    if (!Number.isFinite(paidAt.getTime())) throw new BadRequestException('Проверьте дату оплаты');
-    await this.prisma.$transaction(async (tx: Tx) => {
-      const claimed = await tx.inventoryPurchaseOrder.updateMany({
-        where: { tenantId, orderId, status: 'formed' }, data: { status: 'paid', paidAt },
+    const raw=objectValue(body),clock=new Date().toISOString();
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+      const order=await tx.inventoryPurchaseOrder.findUnique({
+        where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
       });
-      if (claimed.count !== 1) {
-        const existing = await tx.inventoryPurchaseOrder.findUnique({
-          where: { tenantId_orderId: { tenantId, orderId } },
-        });
-        if (existing?.status === 'paid' || existing?.status === 'received') return;
-        throw new BadRequestException('Нельзя оплатить заказ в текущем состоянии');
-      }
-      const order = await tx.inventoryPurchaseOrder.findUnique({
-        where: { tenantId_orderId: { tenantId, orderId } },
-        include: { lines: { orderBy: { position: 'asc' } } },
+      const plan=await planProfessionalPurchaseOrder('pay',{
+        command:{walletId:raw.walletId,walletName:raw.walletName,paidAt:raw.paidAt},clock,
+        order:order?{status:order.status,lines:order.lines.map((l:AnyRecord)=>({name:l.name,packages:l.packages,packPrice:l.packPrice}))}:null,
       });
-      if (!order || !order.lines.length) throw new BadRequestException('В заказе нет товаров');
-      const operation = await this.finance.recordInventoryPurchaseExpenseInTx(
-        tx as Prisma.TransactionClient, tenantId, orderId, walletId, walletName, paidAt,
-        order.lines.map((line: AnyRecord) => ({
-          name: line.name, packages: line.packages, packPrice: decimalNumber(line.packPrice),
-        })),
+      if(plan.noop===true&&order&&['paid','received'].includes(order.status))return;
+      const paidAt=new Date(String(plan.paidAt));
+      if(!order||plan.noop!==false||!Number.isFinite(paidAt.getTime())||!Array.isArray(plan.lines)||
+        plan.lines.length!==order.lines.length||!text(plan.walletId))
+        throw new BadRequestException('Некорректный план оплаты заказа.');
+      const claimed=await tx.inventoryPurchaseOrder.updateMany({
+        where:{tenantId,orderId,status:'formed'},data:{status:'paid',paidAt},
+      });
+      if(claimed.count!==1)throw new BadRequestException('Заказ изменился.');
+      // Existing finance contract; its accounting migration is separate.
+      const operation=await this.finance.recordInventoryPurchaseExpenseInTx(
+        tx as Prisma.TransactionClient,tenantId,orderId,text(plan.walletId),text(plan.walletName),paidAt,
+        plan.lines.map((l:AnyRecord)=>({name:text(l.name),packages:l.packages,packPrice:l.packPrice})),
       );
-      if (!operation) throw new BadRequestException('Финансы не подтвердили расход');
-      await tx.inventoryPurchaseOrder.update({
-        where: { id: order.id },
-        data: { financeOperationId: 'inventory-purchase-' + orderId },
-      });
-    }, { timeout: 60000, maxWait: 10000 });
+      if(!operation)throw new BadRequestException('Финансы не подтвердили расход');
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{financeOperationId:'inventory-purchase-'+orderId}});
+    },{timeout:60000,maxWait:10000});
     return this.snapshot(tenantId);
   }
 
@@ -1202,40 +1195,31 @@ export class InventoryService {
   // The claim exists before money moves. A reimbursement is posted atomically
   // to Finance's canonical wallet ledger, never as a fabricated sale.
   async refundSupplierClaim(tenantId: string, claimId: string, body: unknown) {
-    const source = objectValue(body);
-    const settlementId = text(source.settlementId);
-    const walletId = text(source.walletId), walletName = text(source.walletName);
-    const amount = Number(String(source.amount ?? '').replace(',', '.'));
-    if (!settlementId || settlementId.length > 128) throw new BadRequestException('Не указан идентификатор погашения.');
-    if (!walletId || !walletName) throw new BadRequestException('Выберите кошелёк поступления.');
-    if (!Number.isFinite(amount) || amount <= 0 || Math.round(amount * 100) / 100 !== amount)
-      throw new BadRequestException('Проверьте сумму возврата.');
-    const occurredAt = optionalDate(source.occurredAt, 'Дата возврата денег') || new Date();
-    await this.prisma.$transaction(async (tx: Tx) => {
+    const source=objectValue(body),settlementId=text(source.settlementId),clock=new Date().toISOString();
+    if(!settlementId||settlementId.length>128)throw new BadRequestException('Не указан идентификатор погашения.');
+    await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${claimId}))) AS guard`;
-      const previous = await tx.inventorySupplierClaimSettlement.findFirst({ where: { tenantId, settlementId } });
-      if (previous) {
-        if (previous.claimId === claimId && decimalNumber(previous.amount) === amount) return;
-        throw new BadRequestException('Идентификатор погашения уже использован.');
-      }
-      const claim = await tx.inventorySupplierClaim.findFirst({ where: { tenantId, claimId } });
-      if (!claim) throw new NotFoundException('Задолженность поставщика не найдена.');
-      if (amount > decimalNumber(claim.amount) - decimalNumber(claim.settledAmount) + 0.001)
-        throw new BadRequestException('Сумма превышает задолженность поставщика.');
-      const operationId = 'inventory-supplier-refund-' + settlementId;
-      await this.finance.recordInventorySupplierRefundInTx(
-        tx as Prisma.TransactionClient, tenantId, claimId, settlementId, walletId, walletName, amount, occurredAt,
-      );
-      await tx.inventorySupplierClaimSettlement.create({ data: {
-        tenantId, settlementId, claimId, kind: 'refund', amount,
-        walletId, walletName, financeOperationId: operationId, occurredAt,
-      } });
-      await tx.inventorySupplierClaim.update({
-        where: { id: claim.id }, data: {
-          settledAmount: Math.round((decimalNumber(claim.settledAmount) + amount) * 100) / 100,
-        },
+      const previous=await tx.inventorySupplierClaimSettlement.findFirst({where:{tenantId,settlementId},select:{claimId:true,amount:true}});
+      const claim=await tx.inventorySupplierClaim.findFirst({where:{tenantId,claimId},select:{id:true,amount:true,settledAmount:true}});
+      const plan=await planProfessionalPurchaseOrder('claim-settlement',{
+        command:{settlementId,walletId:source.walletId,walletName:source.walletName,amount:source.amount,occurredAt:source.occurredAt},
+        clock,claimId,claim:claim?{amount:claim.amount,settledAmount:claim.settledAmount}:null,previous,
       });
-    }, { timeout: 60000, maxWait: 10000 });
+      if(plan.noop===true&&previous?.claimId===claimId)return;
+      const occurredAt=new Date(String(plan.occurredAt));
+      if(!claim||previous||plan.noop!==false||plan.settlementId!==settlementId||!text(plan.walletId)||
+        !Number.isFinite(plan.amount)||plan.amount<=0||!Number.isFinite(plan.nextAmount)||!Number.isFinite(occurredAt.getTime()))
+        throw new BadRequestException('Некорректный план погашения претензии.');
+      const walletId=text(plan.walletId),walletName=text(plan.walletName);
+      await this.finance.recordInventorySupplierRefundInTx(
+        tx as Prisma.TransactionClient,tenantId,claimId,settlementId,walletId,walletName,plan.amount,occurredAt,
+      );
+      await tx.inventorySupplierClaimSettlement.create({data:{
+        tenantId,settlementId,claimId,kind:'refund',amount:plan.amount,walletId,walletName,
+        financeOperationId:'inventory-supplier-refund-'+settlementId,occurredAt,
+      }});
+      await tx.inventorySupplierClaim.update({where:{id:claim.id},data:{settledAmount:plan.nextAmount}});
+    },{timeout:60000,maxWait:10000});
     return this.snapshot(tenantId);
   }
 
