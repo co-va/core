@@ -290,10 +290,23 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     const signature=row=>row.ledgerEntries.map(entry=>[entry.walletId,entry.direction,entry.economicType,Number(entry.amount)])
       .sort((a,b)=>a[0].localeCompare(b[0]));
     assert.deepEqual(signature(createdTransfer),[['cash','OUT','TRANSFER',12.34],['cashless','IN','TRANSFER',12.34]]);
-    await special.correctOperation(programTenant.id,createdTransfer.operationId,{amount:34.56});
+    const reportSnapshot=await special.correctOperation(programTenant.id,createdTransfer.operationId,{amount:34.56});
     const editedTransfer=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:programTenant.id,
       operationId:createdTransfer.operationId}},include:{ledgerEntries:true}});
     assert.deepEqual(signature(editedTransfer),[['cash','OUT','TRANSFER',34.56],['cashless','IN','TRANSFER',34.56]]);
+    const selectedOps=new Set([saleOp.operationId,saleRefund.operationId,advanceOp.operationId,reversal.operationId,
+      createdTransfer.operationId,...documents.map(row=>row.operationId)]);
+    const {hydrateFinanceFromServer}=await import(pathToFileURL(join(candidateRoot,'core/finance/data.js')).href);
+    const {getZReport}=await import(pathToFileURL(join(candidateRoot,'core/finance/read.js')).href);
+    const {getWalletBalance}=await import(pathToFileURL(join(candidateRoot,'core/finance/cash/data.js')).href);
+    hydrateFinanceFromServer({
+      operations:reportSnapshot.operations.filter(row=>selectedOps.has(row.operationId)),
+      ledger:reportSnapshot.ledger.filter(row=>selectedOps.has(row.operationId)),
+    });
+    const report=getZReport();
+    assert.deepEqual([report.totals.serviceRevenue,report.totals.productRevenue,report.totals.refunds],[100,44.99,44.99]);
+    assert.deepEqual([report.totals.transferOut,report.totals.transferIn,report.totals.netCash],[34.56,34.56,69.99]);
+    assert.deepEqual([getWalletBalance('cash'),getWalletBalance('cashless')],[55.44,14.55]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
