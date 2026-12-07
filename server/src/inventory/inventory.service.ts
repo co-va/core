@@ -1139,101 +1139,63 @@ export class InventoryService {
   // An accepted purchase can be returned to its supplier. This is a separate
   // OUT movement, never an ordinary RETURN (which means goods coming IN).
   async returnPurchaseOrderToSupplier(tenantId: string, orderId: string, body: unknown) {
-    const source = objectValue(body);
-    const locationId = text(source.storageLocationId);
-    const returnId = text(source.returnId);
-    if (!returnId || returnId.length > 128) throw new BadRequestException('Не указан идентификатор возврата.');
-    if (!locationId) throw new BadRequestException('Выберите склад возврата.');
-    const requested = Array.isArray(source.lines) ? source.lines.map(objectValue) : [];
-    if (!requested.length || requested.length > 100) throw new BadRequestException('Выберите возвращаемые товары.');
-    const occurredAt = optionalDate(source.occurredAt, 'Дата возврата') || new Date();
-    await this.prisma.$transaction(async (tx: Tx) => {
+    const source=objectValue(body),locationId=text(source.storageLocationId),returnId=text(source.returnId);
+    if(!returnId||returnId.length>128)throw new BadRequestException('Не указан идентификатор возврата.');
+    if(!locationId)throw new BadRequestException('Выберите склад возврата.');
+    const clock=new Date().toISOString();
+    await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${orderId})) ) AS guard`;
-      const movementId = 'inventory-supplier-return-' + returnId;
-      const previous = await tx.inventoryMovement.findFirst({ where: { tenantId, movementId } });
-      if (previous) {
-        if (previous.kind === 'SUPPLIER_RETURN' && previous.sourceId === orderId) return;
+      const movementId='inventory-supplier-return-'+returnId;
+      const previous=await tx.inventoryMovement.findFirst({where:{tenantId,movementId}});
+      if(previous){
+        if(previous.kind==='SUPPLIER_RETURN'&&previous.sourceId===orderId)return;
         throw new BadRequestException('Идентификатор возврата уже занят.');
       }
-      const order = await tx.inventoryPurchaseOrder.findFirst({
-        where: { tenantId, orderId, status: 'received' },
-        include: { lines: true },
+      const order=await tx.inventoryPurchaseOrder.findFirst({where:{tenantId,orderId},include:{lines:true}});
+      const orderLines=order?.lines||[],ids=[...new Set<string>(orderLines.map((l:AnyRecord)=>l.itemId))];
+      const inventory=ids.length?await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null},
+        select:{id:true,itemId:true,unit:true,grossWeight:true,tareWeight:true,packageQuantity:true}}):[];
+      const ref=new Map<string,string>(inventory.map((item:AnyRecord)=>[item.id,item.itemId]));
+      const balances=ref.size?await tx.inventoryMovementLine.groupBy({
+        by:['inventoryItemId','direction'],where:{tenantId,storageLocationId:locationId,inventoryItemId:{in:[...ref.keys()]}},
+        _sum:{quantity:true,containerDelta:true},
+      }):[];
+      const claims=await tx.inventorySupplierClaim.findMany({where:{tenantId,orderId},select:{orderLineId:true,itemId:true,packages:true}});
+      const plan=await planProfessionalPurchaseOrder('return',{
+        command:{returnId,storageLocationId:locationId,lines:source.lines,occurredAt:source.occurredAt,note:source.note},clock,
+        order:order?{status:order.status,lines:orderLines.map((l:AnyRecord)=>({id:l.id,itemId:l.itemId,packageSize:l.packageSize,packages:l.packages,packPrice:l.packPrice}))}:null,
+        items:inventory.map(({id,...item}:AnyRecord)=>item),claims,
+        balances:balances.map((row:AnyRecord)=>({itemId:ref.get(row.inventoryItemId),direction:row.direction,
+          quantity:row._sum.quantity,containerDelta:row._sum.containerDelta})),
       });
-      if (!order) throw new BadRequestException('Возврат возможен только после получения заказа.');
-      await this.assertStorageLocations(tx, tenantId, [locationId]);
-      const orderedLines=order.lines as AnyRecord[];
-      const selected=requested.map(row=>{
-        const matches=orderedLines.filter(line=>row.lineId ? text(line.id)===text(row.lineId) && (!row.itemId || line.itemId===text(row.itemId)) : line.itemId===text(row.itemId));
-        if(matches.length!==1) throw new BadRequestException('Уточните предложение возврата.');
-        return matches[0];
-      });
-      if(new Set(selected.map(line=>text(line.id)||line.itemId)).size!==selected.length)
-        throw new BadRequestException('Повторяющиеся позиции возврата.');
-      const ids=[...new Set(selected.map(line=>line.itemId))];
-      const actual = await tx.inventoryItem.findMany({
-        where: { tenantId, itemId: { in: ids }, archivedAt: null },
-      });
-      if (actual.length !== ids.length) throw new BadRequestException('Складская единица больше не доступна.');
-      const actualById = new Map((actual as AnyRecord[]).map(item => [item.itemId, item]));
-      const claims = await tx.inventorySupplierClaim.findMany({ where: { tenantId, orderId } });
-      const stockLines: AnyRecord[] = [];
-      const claimParts: AnyRecord[] = [];
-      const returnedByItem=new Map<string,number>();
-      for (const [index,part] of requested.entries()) {
-        const line=selected[index], itemId=line.itemId, packages=Number(part.packages);
-        const reason = text(part.reason);
-        if (!Number.isSafeInteger(packages) || packages <= 0 || !reason)
-          throw new BadRequestException('Укажите целые упаковки и причину возврата.');
-        const item = actualById.get(itemId) as AnyRecord;
-        const alreadyClaimed = (claims as AnyRecord[])
-          .filter(row=>row.orderLineId ? row.orderLineId===line.id : row.itemId===itemId && orderedLines.filter(value=>value.itemId===itemId).length===1)
-          .reduce((sum: number, row: AnyRecord) => sum + row.packages, 0);
-        if (packages + alreadyClaimed > line.packages)
-          throw new BadRequestException('Возврат превышает количество оплаченных и полученных товаров.');
-        const unit = canonicalInventoryUnit(item.unit);
-        const weighted = unit === 'г' || unit === 'мл';
-        const gross = item.grossWeight == null ? 0 : decimalNumber(item.grossWeight);
-        const tare = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
-        if (gross > 0 && tare !== null && tare > gross)
-          throw new BadRequestException('Масса тары превышает брутто.');
-        const size = unit === 'г' && gross > 0
-          ? gross - (tare === null ? 0 : tare)
-          : decimalNumber(item.packageQuantity) > 0
-            ? decimalNumber(item.packageQuantity) : decimalNumber(line.packageSize);
-        if (!weighted && size <= 0) throw new BadRequestException('Не указан размер упаковки.');
-        if (weighted) {
-          const localTubes = await tx.inventoryMovementLine.findMany({
-            where: { tenantId, inventoryItemId: item.id, storageLocationId: locationId },
-            select: { containerDelta: true, actualContainerCount: true, direction: true },
-          });
-          const physical = (localTubes as AnyRecord[]).reduce((sum: number, row: AnyRecord) =>
-            sum + (row.containerDelta == null ? 0 : Number(row.containerDelta)), 0);
-          const totalReturned=(returnedByItem.get(itemId)||0)+packages;
-          if (physical < totalReturned) throw new BadRequestException('Недостаточно банок на выбранном складе.');
-          returnedByItem.set(itemId,totalReturned);
-        }
-        const stock = packages * size;
-        const available = await this.storageBalanceInTx(tx, tenantId, item.id, locationId);
-        if (stock > available + EPSILON) throw new BadRequestException('Недостаточный остаток на складе возврата.');
-        stockLines.push({
-          itemId, quantity: stock, direction: 'OUT', storageLocationId: locationId,
-          ...(weighted ? { containerDelta: -packages } : {}),
-          note: reason,
-        });
-        claimParts.push({
-          tenantId, claimId: randomUUID(), orderId, itemId,orderLineId:line.id||null,
-          sourceKind: 'supplier-return', packages, packPrice: line.packPrice,
-          amount: Math.round(packages * decimalNumber(line.packPrice) * 100) / 100,
-          reason, movementId,
-        });
+      if(!order||!Array.isArray(plan.lines)||!Array.isArray(plan.claims)||plan.lines.length<1||plan.lines.length!==plan.claims.length)
+        throw new BadRequestException('Некорректный план возврата.');
+      const occurredAt=new Date(String(plan.occurredAt));
+      if(!Number.isFinite(occurredAt.getTime()))throw new BadRequestException('Некорректная дата возврата.');
+      await this.assertStorageLocations(tx,tenantId,[locationId]);
+      const byId=new Map<string,AnyRecord>(orderLines.map((row:AnyRecord)=>[row.id,row]));
+      for(const row of plan.lines){
+        if(!row||!ids.includes(row.itemId)||row.direction!=='OUT'||row.storageLocationId!==locationId||
+          !Number.isFinite(row.quantity)||row.quantity<0||
+          (row.containerDelta!==undefined&&(!Number.isSafeInteger(row.containerDelta)||row.containerDelta>=0)))
+          throw new BadRequestException('Некорректная складская строка возврата.');
       }
-      await this.createMovementInTx(tx, tenantId, {
-        movementId, kind: 'SUPPLIER_RETURN', sourceType: 'inventory-supplier-return',
-        sourceId: orderId, occurredAt, note: text(source.note) || 'Возврат товара поставщику',
-        lines: stockLines,
-      }, { allowSupplierReturn: true });
-      for (const claim of claimParts) await tx.inventorySupplierClaim.create({ data: claim });
-    }, { timeout: 60000, maxWait: 10000 });
+      for(const row of plan.claims){
+        if(!row||!ids.includes(row.itemId)||(row.orderLineId!=null&&byId.get(row.orderLineId)?.itemId!==row.itemId)||
+          !Number.isSafeInteger(row.packages)||row.packages<=0||!Number.isFinite(row.packPrice)||row.packPrice<0||
+          !Number.isFinite(row.amount)||row.amount<0||!text(row.reason))
+          throw new BadRequestException('Некорректная претензия поставщику.');
+      }
+      await this.createMovementInTx(tx,tenantId,{
+        movementId,kind:'SUPPLIER_RETURN',sourceType:'inventory-supplier-return',sourceId:orderId,occurredAt,
+        note:text(plan.note),lines:plan.lines.map((l:AnyRecord)=>({itemId:l.itemId,quantity:l.quantity,direction:'OUT',
+          storageLocationId:locationId,containerDelta:l.containerDelta,note:text(l.note)})),
+      },{allowSupplierReturn:true});
+      for(const c of plan.claims)await tx.inventorySupplierClaim.create({data:{
+        tenantId,claimId:randomUUID(),orderId,itemId:c.itemId,orderLineId:c.orderLineId,
+        sourceKind:'supplier-return',packages:c.packages,packPrice:c.packPrice,amount:c.amount,reason:text(c.reason),movementId,
+      }});
+    },{timeout:60000,maxWait:10000});
     return this.snapshot(tenantId);
   }
 
