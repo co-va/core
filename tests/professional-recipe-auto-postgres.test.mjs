@@ -320,6 +320,15 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.deepEqual([Number(restored.principalBalance),Number(restored.benefitBalance),Number(restored.balance)],[100,20,120]);
     await db.$transaction(tx=>reconsumeDepositAllocations(tx,programTenant.id,spend,'private-client',balanceAt));
     assert.equal(Number((await db.loyaltyDepositInstance.findUnique({where:{id:liveDeposit.id}})).balance),10);
+    const prices=new FinanceService(db,null);
+    const oldPrices=await prices.calculateSettlement([
+      {sourceType:'product',sourceId:'private-history-reprice',name:'Private name',price:100,correctionMode:'money',correctionMoney:10},
+    ]);
+    const nextPrices=await prices.repriceSettlement([
+      {sourceType:'product',sourceId:'private-history-reprice',name:'Private name',cost:120},
+      {sourceType:'procedure',sourceId:'private-history-added',name:'Private price service',cost:45},
+    ],oldPrices,0);
+    assert.deepEqual(nextPrices.items.map(row=>[row.sourceId,row.planAmount]),[['private-history-reprice',110],['private-history-added',45]]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
