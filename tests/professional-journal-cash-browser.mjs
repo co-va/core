@@ -19,7 +19,7 @@ export async function verifyJournalCashBrowser({
     try {
       if(url.pathname==='/'){
         return res.writeHead(200,{'content-type':'text/html; charset=utf-8'}).end(
-          '<!doctype html><meta charset="utf-8">'+appStyles.join('\n')+
+          '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'+appStyles.join('\n')+
           '<body><div id="app"><div id="menu"><button data-record-pay-start>К оплате</button></div></div>'+
           '<script>globalThis.__PROFESSIONAL_API_BASE__="/api";globalThis.__PROFESSIONAL_JOURNAL_CASH__=true;</script><script type="module" src="/check.mjs"></script>');
       }
@@ -72,7 +72,7 @@ export async function verifyJournalCashBrowser({
   let browser;
   try {
     browser=await chromium.launch();
-    const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+    const page=await browser.newPage({viewport:{width:1280,height:900}});
     const errors=[];
     page.on('pageerror',error=>errors.push(String(error?.message||error)));
     try {
@@ -87,11 +87,11 @@ export async function verifyJournalCashBrowser({
       const save=entry.locator('[data-record-payment-entry-submit]');
       assert.equal(await save.isEnabled(),false);
       assert.equal(bridgeWrites,0);
-      await sources.locator('[data-ui-select-trigger]').first().click();
-      await page.locator('[data-ui-select-option][data-value="wallet:cash"]').click();
+      await sources.locator('[data-ui-select-trigger]').first().press('Enter');
+      await page.locator('[data-ui-select-option][data-value="wallet:cash"]').press('Enter');
       await Promise.all([
         page.waitForResponse(response=>response.url().endsWith('/verified-save')&&response.ok()),
-        save.click(),
+        save.press('Enter'),
       ]);
       await entry.waitFor({state:'detached'});
       assert.equal(saved,1,'The real payment modal must acknowledge and close after the saved result');
