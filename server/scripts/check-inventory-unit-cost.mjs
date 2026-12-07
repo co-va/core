@@ -132,7 +132,8 @@ try{
         nominalQuantity:87,nominalUnit:'г',consumeUnit:'г',conversionRules:rules};
       const actual=quoteWarehousePurchase(weight,{purchasePrice:1075.25,receiptUnit:'шт.'},30,'г');
       assert.equal(actual.unitCost,12.3592);
-      assert.equal(actual.amount,370.776);
+      assert.equal(actual.amount,370.7759);
+      assert.equal(Number(actual.amount.toFixed(2)),Number((actual.unitCost*30).toFixed(2)));
     }
     throw rollback;
   },{timeout:60000});
