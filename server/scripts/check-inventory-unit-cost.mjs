@@ -14,6 +14,7 @@ try {
     const [retired]=await tx.$queryRaw`SELECT to_regprocedure('inventory_current_unit_cost("InventoryItem")') IS NULL AS removed`;
     assert.equal(retired.removed,true,'The obsolete pricing alias must be removed by migration');
     await tx.tenant.create({data:{id:tenantId,name:'Isolated unit cost smoke'}});
+    const rate=(item,date=new Date())=>service.consumptionUnitCostInTx(tx,tenantId,item,date);
     // Regression: a receipt of one physical tube must not be interpreted
     // as one gram of usable contents. The persisted/API rate is 16.35 ₽/g.
     const tube = await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-piece-tube',name:'Receipt piece tube',position:10,unit:'г',receiptUnit:'шт.',packageQuantity:1,grossWeight:100,tareWeight:15,nominalQuantity:85,nominalUnit:'г',referencePrice:1389.75}});
@@ -21,9 +22,7 @@ try {
     const tubeOffer=await tx.inventorySupplierOffer.create({data:{tenantId,inventoryItemId:tube.id,offerId:'receipt-piece-primary',supplier:'Supplier',listPrice:1635,discountPercent:15,agreementPriced:true}});
     await tx.inventoryItem.update({where:{id:tube.id},data:{primaryOfferId:tubeOffer.offerId}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),16.35);
-    const tubeQuote=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
-    assert.equal(tubeQuote.rows[0].unitCost,16.35);
-    assert.equal(tubeQuote.rows[0].amount,523.2);
+    assert.equal(await rate(tube),16.35);
     const stockView = await new InventoryService(tx,null,new InventoryCriteriaService(tx)).snapshot(tenantId);
     const displayedTube = stockView.items.find(item => item.itemId === 'receipt-piece-tube');
     assert.ok(displayedTube);
@@ -33,8 +32,7 @@ try {
     assert.ok(!Object.hasOwn(displayedTube,'pricePeriod'));
     await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:1}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),16.35,'Legacy one piece is not one gram');
-    const onePrice=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
-    assert.equal(onePrice.rows[0].amount,523.2,'First catalog rate extends backwards');
+    assert.equal(await rate(tube,new Date('2012-01-01')),16.35,'First catalog rate extends backwards in the stored ledger');
     const bottle=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-piece-bottle',name:'Bottle',position:11,unit:'мл',receiptUnit:'шт.',packageQuantity:1,nominalQuantity:250,nominalUnit:'мл',referencePrice:1000}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:bottle.id}})).baseUnitPrice),4);
     const pieces=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-pack-pieces',name:'Pack',position:12,unit:'шт.',receiptUnit:'уп.',packageQuantity:12,referencePrice:1200}});
@@ -47,10 +45,8 @@ try {
     const packagedOffer=await tx.inventorySupplierOffer.create({data:{tenantId,inventoryItemId:packaged.id,offerId:'documented-primary',supplier:'Supplier',actualPrice:1360,unitsPerOffer:1}});
     await tx.inventoryItem.update({where:{id:packaged.id},data:{primaryOfferId:packagedOffer.offerId}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:packaged.id}})).baseUnitPrice),16);
-    const packagedQuote=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'documented-pack',quantity:16,unit:'г'},{itemId:'receipt-unknown-content',quantity:16,unit:'г'}]});
-    assert.equal(packagedQuote.rows[0].unitCost,16);
-    assert.equal(packagedQuote.rows[0].amount,256);
-    assert.equal(packagedQuote.rows[1].amount,null);
+    assert.equal(await rate(packaged,new Date('2012-01-01')),16);
+    assert.equal(await rate(unknownPiece,new Date('2012-01-01')),null);
     // Reproduce corrupted derived data. Rebuild from the actual source
     // using the same single writer used by price import and correction.
     await tx.inventoryUnitCostPeriod.updateMany({where:{tenantId,inventoryItemId:packaged.id},data:{unitCost:1360}});
@@ -59,8 +55,7 @@ try {
     for(const id of [packaged.id,bottle.id]){
       await tx.$queryRaw`SELECT 1 AS rebuilt FROM (SELECT inventory_capture_item_catalog_periods(${tenantId},${id})) AS rates`;
     }
-    const repairedQuote=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'documented-pack',quantity:16,unit:'г'},{itemId:'receipt-piece-bottle',quantity:10,unit:'мл'}]});
-    assert.deepEqual(repairedQuote.rows.map(({unitCost,amount})=>({unitCost,amount})),[{unitCost:16,amount:256},{unitCost:4,amount:40}]);
+    assert.deepEqual(await Promise.all([rate(packaged,new Date('2012-01-01')),rate(bottle,new Date('2012-01-01'))]),[16,4]);
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:packaged.id}})).baseUnitPrice),16,'A correct purchase rate is not modified by repair');
     // A supplier's nominal quantity never overrides the known net contents of one tube.
     await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:170}});
@@ -118,12 +113,7 @@ try {
     const historicalView=await transactionalService.recordConsumptionCosts(tenantId,'old-visit');
     assert.equal(historicalView.total,26.1177);
     assert.deepEqual(historicalView.rows.map(({quantity,unitCost,amount})=>({quantity,unitCost,amount})),[{quantity:3,unitCost:8.7059,amount:26.1177}]);
-    const quote=await transactionalService.quoteConsumptionCosts(tenantId,{rows:[{itemId:'tube',quantity:3,unit:'г'},{itemId:'tube',unit:'г'}]});
-    assert.equal(quote.total,36);
-    assert.equal(quote.rows[0].unitCost,12);
-    assert.equal(quote.rows[0].amount,36);
-    assert.equal(quote.rows[1].amount,null);
-    assert.equal(quote.complete,false);
+    assert.equal(await rate(card),12);
     // A dated catalog changes valuation for that date, not the physical or acquisition ledger.
     const revised=await makeCatalog('2012-01-01',4,900,true);
     await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_catalog_periods(${tenantId},${revised.list.id})) AS periods`;
@@ -134,16 +124,11 @@ try {
     assert.equal(await service.consumptionUnitCostInTx(tx,tenantId,await load(),new Date('2012-03-01')),10.5882);
     const revisedView=await transactionalService.recordConsumptionCosts(tenantId,'old-visit');
     assert.equal(revisedView.total,31.7646,'Saved visit uses the same corrected dated rate');
-    const datedQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2012-03-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
-    assert.equal(datedQuote.rows[0].amount,31.7646);
-    assert.equal(datedQuote.rows[0].pricePeriod.catalogId,revised.list.id);
-    assert.equal(datedQuote.rows[0].pricePeriod.effectiveFrom,'2012-01-01');
-    assert.equal(datedQuote.rows[0].pricePeriod.effectiveTo,'2012-07-01');
-    assert.deepEqual(revisedView.rows[0].pricePeriod,datedQuote.rows[0].pricePeriod);
-    const earliestQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2000-01-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
-    assert.equal(earliestQuote.rows[0].amount,31.7646);
-    const nextPeriodQuote=await transactionalService.quoteConsumptionCosts(tenantId,{date:'2012-07-01',rows:[{itemId:'tube',quantity:3,unit:'г'}]});
-    assert.equal(nextPeriodQuote.rows[0].amount,28.2354);
+    assert.equal(revisedView.rows[0].pricePeriod.catalogId,revised.list.id);
+    assert.equal(revisedView.rows[0].pricePeriod.effectiveFrom,'2012-01-01');
+    assert.equal(revisedView.rows[0].pricePeriod.effectiveTo,'2012-07-01');
+    assert.equal(await rate(card,new Date('2000-01-01')),10.5882);
+    assert.equal(await rate(card,new Date('2012-07-01')),9.4118);
     const second=await expense(3,new Date(now.getTime()+1));
     assert.equal(Number((await lineFor(second)).amount),36);
     assert.equal(Number((await lineFor(first)).amount),48);
@@ -161,11 +146,7 @@ try {
     const receiptOnly=await tx.inventoryItem.create({data:{tenantId,itemId:'receipt-only',name:'Receipt only',position:14,unit:'г'}});
     await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',lines:[{itemId:'receipt-only',quantity:20,unitCost:100}]});
     assert.equal(await tx.inventoryUnitCostPeriod.count({where:{tenantId,inventoryItemId:receiptOnly.id,unitCost:{not:null}}}),0,'An invoice receipt must not invent a price-list period');
-    const receiptQuote=await transactionalService.quoteConsumptionCosts(tenantId,{rows:[{itemId:'receipt-only',unit:'г',quantity:1}]});
-    assert.equal(receiptQuote.rows[0].amount,null);
-    const datedRecord=await tx.record.create({data:{tenantId,recordId:'dated-visit',data:{date:'2012-03-01'}}});
-    const authoritative=await transactionalService.quoteConsumptionCosts(tenantId,{recordId:datedRecord.recordId,date:'2099-01-01',rows:[{itemId:'tube',unit:'г',quantity:3}]});
-    assert.equal(authoritative.rows[0].amount,31.7646,'Record date, not device date or current price, determines the quote');
+    assert.equal(await rate(receiptOnly),null);
     await tx.inventorySupplierOffer.update({where:{id:offer.id},data:{listPrice:1275,discountPercent:20,agreementPriced:true}});
     assert.equal(Number((await load()).baseUnitPrice),12);
     await tx.inventorySupplierOffer.update({where:{id:offer.id},data:{unitsPerOffer:170}});
@@ -173,9 +154,7 @@ try {
     // A stored whole tube may be consumed in grams. Price must not round
     // the 1/85 physical conversion to three decimals before multiplication.
     const pieceTube=await tx.inventoryItem.create({data:{tenantId,itemId:'whole-piece-tube',name:'Whole piece tube',position:16,unit:'шт.',receiptUnit:'шт.',packageQuantity:1,grossWeight:100,tareWeight:15,nominalQuantity:85,nominalUnit:'г',consumeUnit:'г',referencePrice:1360,conversionRules:[{unit:'г',stockPerUnit:1/85}]}});
-    const pieceQuote=await transactionalService.quoteConsumptionCosts(tenantId,{rows:[{itemId:pieceTube.itemId,quantity:16,unit:'г'}]});
-    assert.equal(pieceQuote.rows[0].unitCost,16);
-    assert.equal(pieceQuote.rows[0].amount,256);
+    assert.equal(await rate(pieceTube),1360,'Stored stock rate stays per whole piece');
     const pieceCard=(await transactionalService.snapshot(tenantId)).items.find(item=>item.itemId===pieceTube.itemId);
     assert.equal(pieceCard.nominalQuantity,85);
     const persistedPiece=await tx.inventoryItem.findUniqueOrThrow({where:{id:pieceTube.id},select:{conversionRules:true}});

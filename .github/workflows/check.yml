@@ -88,7 +88,7 @@ jobs:
           root="$(mktemp -d)"
           export PROFESSIONAL_PAYMENT_TEST_ROOT="$root/professional"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git aeb17ad7458e8742abc38997f823c8df8c174f47
+          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 4f843c7e8a12f6d06f8c27363bc68171a10666b1
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
           export PROFESSIONAL_BROWSER_TOOLS="$root/browser"
           mkdir -p "$PROFESSIONAL_BROWSER_TOOLS"
@@ -947,9 +947,13 @@ jobs:
           candidate="$(mktemp -d)"
           trap 'rm -rf "$candidate"' EXIT
           git -C "$candidate" init -q
-          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git aeb17ad7458e8742abc38997f823c8df8c174f47
+          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 4f843c7e8a12f6d06f8c27363bc68171a10666b1
           git -C "$candidate" checkout --detach -q FETCH_HEAD
-          test "$(git -C "$candidate" rev-parse HEAD)" = "aeb17ad7458e8742abc38997f823c8df8c174f47"
+          if git -C "$candidate" grep -n -F '/inventory/consumption-costs/quote' -- core journal professional backend; then
+            echo "Professional still calls the retired Core expense quote"
+            exit 1
+          fi
+          test "$(git -C "$candidate" rev-parse HEAD)" = "4f843c7e8a12f6d06f8c27363bc68171a10666b1"
           cid="$(docker compose -f docker-compose.staging.yml ps -q backend)"
           docker exec "$cid" mkdir -p /app/server/professional-candidate
           for component in package.json backend professional core; do

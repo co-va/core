@@ -536,27 +536,6 @@ export class InventoryService {
       total:rows.some(row=>row.amount!=null)?Math.round(rows.reduce((sum,row)=>sum+(row.amount??0),0)*10000)/10000:null};
   }
 
-  async quoteConsumptionCosts(tenantId: string, body: unknown) {
-    const request=objectValue(body),input=request.rows;
-    if(!Array.isArray(input)||input.length>2000)throw new BadRequestException('Некорректный список расходников.');
-    const recordId=text(request.recordId);
-    const record=recordId?await this.prisma.record.findUnique({where:{tenantId_recordId:{tenantId,recordId}},select:{data:true}}):null;
-    const day=text(objectValue(record?.data).date||request.date).slice(0,10);
-    const date=day?new Date(day+'T00:00:00Z'):new Date();
-    if(!Number.isFinite(date.getTime())||(day&&date.toISOString().slice(0,10)!==day))
-      throw new BadRequestException('Некорректная дата расхода.');
-    const requested=input.map(objectValue);
-    const ids=[...new Set(requested.map(row=>text(row.itemId)))].filter(Boolean);
-    const [items,periods]=await Promise.all([
-      this.prisma.inventoryItem.findMany({where:{tenantId,itemId:{in:ids}}}),
-      this.pricePeriods(this.prisma,tenantId,ids,date.toISOString().slice(0,10)),
-    ]);
-    const byId=new Map(items.map(item=>[item.itemId,item]));
-    const rows=requested.map(row=>this.expenseCost(byId.get(text(row.itemId)),row,periods.get(text(row.itemId))));
-    return {rows,complete:rows.every(row=>row.amount!=null),
-      total:rows.some(row=>row.amount!=null)?Math.round(rows.reduce((sum,row)=>sum+(row.amount??0),0)*10000)/10000:null};
-  }
-
   async snapshot(tenantId: string) {
     const [items, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements] = await Promise.all([
       this.prisma.inventoryItem.findMany({

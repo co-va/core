@@ -21,6 +21,7 @@ const { InventoryCriteriaRecoveryService } = require('../dist/inventory/inventor
 const candidateEntry = resolve(process.argv[2] || './professional-candidate/backend/server.mjs');
 const { createProfessionalBackend } = await import(pathToFileURL(candidateEntry).href);
 const { resolveInventoryPurchaseDisplay } = await import(pathToFileURL(resolve(candidateEntry,'../../core/inventory/data.js')).href);
+const { quoteWarehousePurchase } = await import(pathToFileURL(resolve(candidateEntry,'../../core/inventory/warehouse-pricing.js')).href);
 
 const prisma = new PrismaClient();
 const jwt = new JwtService({ secret: 'isolated-paired-export-smoke-' + randomUUID() });
@@ -99,6 +100,11 @@ try {
   const rawResponse=await fetch(rawUrl,auth);
   assert.equal(rawResponse.status,200);
   const stockFacts=await rawResponse.json();
+  const retiredDraftQuote=await fetch(coreOrigin+'/inventory/consumption-costs/quote',{
+    method:'POST',headers:{...auth.headers,'Content-Type':'application/json'},
+    body:JSON.stringify({rows:[{itemId:'11N',quantity:1,unit:'г'}]}),
+  });
+  assert.equal(retiredDraftQuote.status,404,'Core must no longer calculate a draft recipe quote');
   const snapshotResponse=await fetch(coreOrigin+'/inventory',auth);
   assert.equal(snapshotResponse.status,200);
   const card=(await snapshotResponse.json()).items.find(row=>row.itemId==='11N');
@@ -106,6 +112,9 @@ try {
   assert.equal(card.baseUnitPrice,12.3592);
   assert.ok(['basePrice','basePriceSource','primarySupplier'].every(key=>!Object.hasOwn(card,key)),
     'Core snapshot must not choose the card purchase quote');
+  const quotedByProfessional=quoteWarehousePurchase(card,{purchasePrice:card.referencePrice,receiptUnit:card.receiptUnit},16,'г');
+  assert.equal(quotedByProfessional.unitCost,12.3592);
+  assert.equal(quotedByProfessional.amount,197.7471,'Professional calculates from original purchase and net weight');
   const projected=resolveInventoryPurchaseDisplay(card);
   assert.deepEqual([projected.basePrice,projected.basePriceSource,projected.baseUnitPrice],[1075.25,'reference',12.3592]);
   const changedQuote={...card,primaryOfferId:'linked',supplierOffers:[{offerId:'linked',effectivePrice:9999}]};
