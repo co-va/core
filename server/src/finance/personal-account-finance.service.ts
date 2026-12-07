@@ -1,3 +1,4 @@
+import { planProfessionalPersonalRefund, planProfessionalSettlementExecution } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -11,7 +12,7 @@ import {
   personalAccountDebtById,
   personalAccountMoney,
   personalAccountSnapshot,
-  personalAccountSpendAvailability,
+  personalAccountPaymentFacts,
   reducePersonalAccountDebt,
   syncPersonalAccountDebt,
 } from '../loyalty/personal-account-state';
@@ -329,20 +330,17 @@ export class PersonalAccountFinanceService {
     if (amount <= 0) throw new BadRequestException('Введите сумму списания');
 
     let nextDue = 0;
+    let fullyPaid = false;
     await this.serializable(async (tx) => {
       const settlement = await this.settlementWith(tx, tenantId, source, person, input.settlement, occurredAt);
       const planTotal = settlementPlanTotal(settlement);
-      if (planTotal <= 0) throw new BadRequestException('У оплаты отсутствует сумма к оплате');
       const paid = await this.serviceNet(tx, tenantId, source);
-      const due = Math.max(0, personalAccountMoney(planTotal - paid));
-      if (amount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
-
-      const availability = await personalAccountSpendAvailability(tx, tenantId, person.key, planTotal);
-      const used = await this.personalAccountUsed(tx, tenantId, source);
-      const fullLimit = personalAccountMoney(planTotal * availability.spendLimitPercent / 100);
-      const remainingLimit = Math.max(0, personalAccountMoney(fullLimit - used));
-      const allowed = Math.min(availability.balance, remainingLimit, due);
-      if (amount > allowed + 0.009) throw new BadRequestException(`С Личного счёта для этой операции доступно не более ${allowed}`);
+      const account = await personalAccountPaymentFacts(tx, tenantId, person.key);
+      const plan = await planProfessionalSettlementExecution({
+        planTotal, paid, serviceAmount:amount, personalAccountAmount:amount,
+        balance:account.balance, spendLimitPercent:account.spendLimitPercent,
+        alreadyUsed:await this.personalAccountUsed(tx, tenantId, source), requirePositivePlan:true, occurredAt,
+      });
 
       const operationId = randomUUID();
       const movement = await applyPersonalAccountMovement(tx, {
@@ -381,11 +379,12 @@ export class PersonalAccountFinanceService {
           } as Prisma.InputJsonValue,
         },
       });
-      nextDue = Math.max(0, personalAccountMoney(due - amount));
+      nextDue = plan.remainingDue;
+      fullyPaid = plan.fullyPaid;
     });
     return {
       account: await personalAccountSnapshot(this.prisma, tenantId, person.key),
-      payment: { due: nextDue, state: nextDue <= 0.009 ? 'paid' : 'partial' },
+      payment: { due: nextDue, state: fullyPaid ? 'paid' : 'partial' },
     };
   }
 
@@ -393,26 +392,24 @@ export class PersonalAccountFinanceService {
     const paymentOperationId = text(paymentOperationIdValue);
     const input = objectValue(body);
     const occurredAt = requiredOccurredAt(input.occurredAt);
-    const payment = await this.prisma.financeOperation.findUnique({
-      where: { tenantId_operationId: { tenantId, operationId: paymentOperationId } },
-    });
-    if (!payment || payment.kind !== 'payment' || payment.status !== 'completed') throw new NotFoundException('Оплата не найдена');
-    const paymentData = objectValue(payment.data);
-    const original = personalAccountMoney(paymentData.personalAccountAmount);
-    if (original <= 0) throw new BadRequestException('Эта оплата не использовала Личный счёт');
-    const refunds = await this.prisma.financeOperation.findMany({
-      where: { tenantId, kind: 'refund', originalOperationId: paymentOperationId, status: 'completed' },
-      select: { data: true },
-    });
-    const restored = personalAccountMoney(refunds.reduce((sum, row) => sum + personalAccountMoney(objectValue(row.data).personalAccountRestored), 0));
-    const remaining = Math.max(0, personalAccountMoney(original - restored));
-    const amount = Math.min(remaining, personalAccountMoney(input.amount == null ? remaining : input.amount));
-    if (amount <= 0) throw new BadRequestException('Оплата уже возвращена полностью');
-    const person = objectValue(paymentData.person);
-    const personKey = text(person.key || person.personKey || person.id);
-    if (!personKey) throw new BadRequestException('У оплаты отсутствует человек');
     const refundId = randomUUID();
+    let personKey = '';
     await this.serializable(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${paymentOperationId} FOR UPDATE`;
+      const payment = await tx.financeOperation.findUnique({
+        where: { tenantId_operationId: { tenantId, operationId: paymentOperationId } },
+      });
+      if (!payment || payment.kind !== 'payment' || payment.status !== 'completed') throw new NotFoundException('Оплата не найдена');
+      const paymentData = objectValue(payment.data);
+      const refunds = await tx.financeOperation.findMany({
+        where: { tenantId, kind: 'refund', originalOperationId: paymentOperationId, status: 'completed' },
+        select: { data: true },
+      });
+      const restored = personalAccountMoney(refunds.reduce((sum, row) => sum + personalAccountMoney(objectValue(row.data).personalAccountRestored), 0));
+      const amount = await planProfessionalPersonalRefund(paymentData.personalAccountAmount, restored, input.amount);
+      const person = objectValue(paymentData.person);
+      personKey = text(person.key || person.personKey || person.id);
+      if (!personKey) throw new BadRequestException('У оплаты отсутствует человек');
       await applyPersonalAccountMovement(tx, {
         eventId: `personal-account:${refundId}`,
         tenantId,
@@ -454,6 +451,7 @@ export class PersonalAccountFinanceService {
     if (!personKey) throw new BadRequestException('Не выбран человек');
     if (!source.type || !source.id) throw new BadRequestException('У задолженности отсутствует источник');
     let due = 0;
+    let fullyPaid = false;
     await this.serializable(async (tx) => {
       const stored = await tx.financeSettlement.findUnique({
         where: { tenantId_sourceType_sourceId: { tenantId, sourceType: source.type, sourceId: source.id } },
@@ -462,7 +460,9 @@ export class PersonalAccountFinanceService {
       const settlement = objectValue(stored.data);
       const total = settlementPlanTotal(settlement);
       const paid = await this.serviceNet(tx, tenantId, source);
-      due = Math.max(0, personalAccountMoney(total - paid));
+      const plan = await planProfessionalSettlementExecution({ planTotal:total, paid });
+      due = plan.remainingDue;
+      fullyPaid = plan.fullyPaid;
       await syncPersonalAccountDebt(tx, {
         tenantId,
         personKey,
@@ -475,7 +475,7 @@ export class PersonalAccountFinanceService {
     });
     return {
       account: await personalAccountSnapshot(this.prisma, tenantId, personKey),
-      debt: { outstandingAmount: due, state: due <= 0.009 ? 'closed' : 'open' },
+      debt: { outstandingAmount: due, state: fullyPaid ? 'closed' : 'open' },
     };
   }
 
