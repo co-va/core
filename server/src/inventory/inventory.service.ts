@@ -200,12 +200,16 @@ export class InventoryService {
   }
 
   async snapshot(tenantId: string) {
-    await this.prisma.$transaction((tx:Prisma.TransactionClient)=>flushProfessionalWarehouseCosts(tx,tenantId,[],20),{timeout:60000});
-    const [items, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements] = await Promise.all([
-      this.prisma.inventoryItem.findMany({
-        where: { tenantId, archivedAt: null },
-        orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }, { name: 'asc' }],
-      }),
+    // Serve confirmed facts consistently. New bulk changes that are still
+    // queued are not shown as if the old rate had already been recalculated.
+    const [priceSnapshot, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements] = await Promise.all([
+      this.prisma.$transaction([
+        this.prisma.inventoryItem.findMany({
+          where: { tenantId, archivedAt: null },
+          orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }, { name: 'asc' }],
+        }),
+        this.prisma.inventoryCostRefresh.findMany({ where: { tenantId }, select: { inventoryItemId: true } }),
+      ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }),
       this.prisma.inventoryLot.findMany({
         where: { tenantId, quantityRemaining: { gt: 0 } },
         orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }],
@@ -242,6 +246,9 @@ export class InventoryService {
       this.prisma.inventorySupplierClaimSettlement.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' } }),
     ]);
 
+
+    const [items, pendingPrices] = priceSnapshot;
+    const pending = new Set(pendingPrices.map(row=>row.inventoryItemId));
 
     // The UI requests only the latest 600 movements. Fetch line details
     // for those movements alone; old lines were already counted above.
@@ -339,10 +346,15 @@ export class InventoryService {
       offersByItem.set(offer.inventoryItemId, rows);
     });
 
+    const movementById = new Map(movements.map(movement=>[movement.id,movement]));
     const linesByMovement = new Map<string, AnyRecord[]>();
     lines.forEach((line: AnyRecord) => {
       const group = linesByMovement.get(line.inventoryMovementId) || [];
       const item = itemByInternal.get(line.inventoryItemId) as AnyRecord | undefined;
+      const movement = movementById.get(line.inventoryMovementId);
+      const refreshing = pending.has(line.inventoryItemId) && Boolean(movement?.recordId || movement?.sourceType==='record-consumption') &&
+        ((movement?.kind==='CONSUMPTION' && line.direction==='OUT') ||
+          (movement?.kind==='CORRECTION' && movement.sourceType==='record-consumption'));
       group.push({
         lineId: line.lineId,
         itemId: item?.itemId || '',
@@ -351,8 +363,8 @@ export class InventoryService {
         unit: item?.unit || '',
         direction: line.direction,
         quantity: decimalNumber(line.quantity),
-        unitCost: line.costKnown === false ? null : decimalNumber(line.unitCost),
-        amount: line.costKnown === false ? null : decimalNumber(line.amount),
+        unitCost: refreshing || line.costKnown === false ? null : decimalNumber(line.unitCost),
+        amount: refreshing || line.costKnown === false ? null : decimalNumber(line.amount),
         expectedQuantity: line.expectedQuantity == null ? null : decimalNumber(line.expectedQuantity),
         actualQuantity: line.actualQuantity == null ? null : decimalNumber(line.actualQuantity),
         containerDelta: line.containerDelta == null ? null : Number(line.containerDelta),
@@ -438,7 +450,8 @@ export class InventoryService {
           tareWeight,
           referencePrice: item.referencePrice == null ? null : decimalNumber(item.referencePrice),
           primaryOfferId: item.primaryOfferId || null,
-          baseUnitPrice: item.baseUnitPrice == null ? null : decimalNumber(item.baseUnitPrice),
+          baseUnitPrice: pending.has(item.id) || item.baseUnitPrice == null ? null : decimalNumber(item.baseUnitPrice),
+          pricingPending: pending.has(item.id),
           lastPurchasePrice: item.lastPurchasePrice == null ? null : decimalNumber(item.lastPurchasePrice),
           supplierOffers: itemOffers,
           trackLots: item.trackLots,

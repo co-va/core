@@ -105,7 +105,7 @@ export async function flushProfessionalWarehouseCosts(tx:Prisma.TransactionClien
   });
   // Lock the material facts before removal; later writes can mark a higher
   // generation and won’t be accidentally acknowledged by this request.
-  for(const entry of pending){
+  for(const entry of pending.sort((a,b)=>a.inventoryItemId.localeCompare(b.inventoryItemId))){
     await refreshProfessionalWarehouseCost(tx,tenantId,entry.inventoryItemId);
     await tx.inventoryCostRefresh.deleteMany({where:{tenantId,inventoryItemId:entry.inventoryItemId,generation:entry.generation}});
   }

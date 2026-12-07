@@ -1228,6 +1228,7 @@ model InventoryCostRefresh {
   queuedAt        DateTime @default(now()) @db.Timestamp(3)
   @@id([tenantId,inventoryItemId])
   @@index([tenantId,queuedAt])
+  @@index([queuedAt,tenantId,inventoryItemId], map: "InventoryCostRefresh_queuedAt_tenant_item_idx")
 }
 
 model InventoryUnitCostPeriod {
