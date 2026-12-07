@@ -26,11 +26,11 @@ const { InventoryCriteriaRecoveryService }=require('./dist/inventory/inventory-c
 const { InventoryOrderExportService }=require('./dist/inventory/inventory-order-export.service.js');
 const { JwtAuthGuard }=require('./dist/auth/jwt-auth.guard.js');
 const { FinanceService }=require('./dist/finance/finance.service.js');
-const { refreshProfessionalWarehouseCost }=require('./dist/inventory/professional-warehouse-cost-storage.js');
+const { ProfessionalWarehouseCostWorker }=require('./dist/inventory/professional-warehouse-cost-worker.js');
 
 test('warehouse moves through the published Core HTTP contract using only the paired Professional planner',async()=>{
   const db=new PrismaService(), actualFetch=globalThis.fetch;
-  let professional,core;
+  let professional,core,worker;
   try {
     const tenantId=(await db.tenant.create({data:{name:'Warehouse acceptance '+randomUUID()}})).id;
     const foreignId=(await db.tenant.create({data:{name:'Unrelated isolated tenant '+randomUUID()}})).id;
@@ -153,25 +153,32 @@ test('warehouse moves through the published Core HTTP contract using only the pa
       [['receipt-rejection',1,765],['supplier-return',1,765]]);
     assert.equal(await db.inventoryMovement.count({where:{tenantId,kind:'SUPPLIER_RETURN'}}),1);
 
-    // Check the persisted rate without relying on the web process's timer.
-    // Index and generations stay on the production worker code; direct call
-    // exercises the same stateless Professional calculation under a DB lock.
-    await db.$transaction(async tx=>{
-      const key={tenantId,inventoryItemId:item.id};
-      const queued=await tx.inventoryCostRefresh.findUnique({where:{tenantId_inventoryItemId:key}});
-      assert.ok(queued);
-      await refreshProfessionalWarehouseCost(tx,tenantId,item.id);
-      await tx.inventoryCostRefresh.deleteMany({where:{...key,generation:queued.generation}});
-    });
+    const changedOffer=await call('PUT','/items/colour/offers/'+offerId,{actualPrice:850});
+    const pending=changedOffer.items.find(entry=>entry.itemId==='colour');
+    assert.equal(pending.pricingPending,true);
+    assert.equal(pending.baseUnitPrice,null);
+    worker=new ProfessionalWarehouseCostWorker(db);
+    worker.onApplicationBootstrap();
+    const start=Date.now();
+    const key={tenantId,inventoryItemId:item.id};
+    let queued=await db.inventoryCostRefresh.findUnique({where:{tenantId_inventoryItemId:key}});
+    assert.ok(queued,'An offer change must enqueue durable recalculation');
+    while(queued && Date.now()-start<20000){
+      await new Promise(resolve=>setTimeout(resolve,200));
+      queued=await db.inventoryCostRefresh.findUnique({where:{tenantId_inventoryItemId:key}});
+    }
+    assert.equal(queued,null,'The automatic pricing worker clears the item only after committing its refreshed rate');
+    assert.equal(Number((await db.inventoryMovementLine.findFirst({where:{tenantId,inventoryMovementId:receipts[0].id}})).unitCost),9,
+      'Supplier quote changes must not rewrite a receipt price');
     const read=await call('GET','');
     const row=read.items.find(entry=>entry.itemId==='colour');
     assert.equal(row.balance,85);
     assert.equal(row.containerCount,1);
     assert.equal(row.pricingPending,false);
-    assert.equal(row.baseUnitPrice,9);
+    assert.equal(row.baseUnitPrice,10);
     const {projectStockItem}=await import(pathToFileURL(join(pro,'core/inventory/data.js')).href);
     const projection=projectStockItem(row);
-    assert.equal(projection.basePrice,765);
+    assert.equal(projection.basePrice,850);
     assert.equal(projection.balanceInThresholdUnit,1);
     assert.equal(projection.thresholdStockFactor,85);
 
@@ -192,6 +199,7 @@ test('warehouse moves through the published Core HTTP contract using only the pa
         'return','lot-rebuild','warehouse-timeline','stock-targets','storage-location','transfer','inventory-criteria'])
       assert.ok(requests.includes(expected),'Missing Professional decision: '+expected);
   } finally {
+    worker?.onModuleDestroy();
     globalThis.fetch=actualFetch;
     if(core)await core.close();
     if(professional)await new Promise(resolve=>professional.close(resolve));
