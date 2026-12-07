@@ -2115,77 +2115,38 @@ export class InventoryService {
 
   async correctMovement(tenantId: string, movementId: string, body: unknown) {
     const source = objectValue(body);
-    const original = await this.prisma.inventoryMovement.findFirst({
-      where: { tenantId, movementId },
-      include: { lines: { include: { item: true } } },
-    });
-    if (!original) throw new NotFoundException('Движение не найдено');
-    // A received purchase is a finalized order fact. A generic correction
-    // must not silently desynchronize its saved quantities from its receipt.
-    if (original.kind === 'TRANSFER') throw new BadRequestException('Перенос между местами нельзя корректировать обычной корректировкой.');
-    if (original.lines.some((line: AnyRecord) => (line.storageLocationId || PRIMARY_STORAGE) !== PRIMARY_STORAGE))
-      throw new BadRequestException('Движение по месту хранения исправляется отдельным компенсирующим движением.');
-    if (original.sourceType === 'record-consumption') throw new BadRequestException('Расход корректируется в записи.');
-    if (original.sourceType === 'inventory-purchase-order') {
-      throw new BadRequestException('Приход полученного заказа нельзя исправлять отдельно от заказа');
-    }
-    // A physically counted stocktake is an absolute observation. Editing it
-    // retroactively would silently invalidate later tube receipts/stocktakes.
-    if (original.lines.some((line: AnyRecord) => line.actualContainerCount != null)) {
-      throw new BadRequestException('Физическую инвентаризацию корректируйте новой инвентаризацией.');
-    }
-
-    const requestedIds=[...new Set((Array.isArray(source.lines)?source.lines:[]).map((row:AnyRecord)=>text(row.itemId)).filter(Boolean))];
-    const desiredItems = await this.prisma.inventoryItem.findMany({
-      where:{tenantId,itemId:{in:requestedIds},archivedAt:null},
-      select:{itemId:true,unit:true,receiptUnit:true,grossWeight:true,tareWeight:true,
-        packageQuantity:true,nominalQuantity:true,nominalUnit:true,conversionRules:true,containerCount:true},
-    });
-    const planned=await planProfessionalPurchaseOrder('physical-movement',{kind:original.kind,rows:source.lines,items:desiredItems,normalizeOnly:true});
-    const desired=planned.lines as PreparedLine[];
-    if(!Array.isArray(desired)||!desired.length)throw new BadRequestException('В корректировке нет позиций');
-
-    const currentByItem = new Map<string, { signed: number; unitCost: number; containers: number }>();
-    (original.lines as AnyRecord[]).forEach((line) => {
-      const itemId = String(line.item?.itemId || '');
-      const signed = line.direction === 'OUT' ? -decimalNumber(line.quantity) : decimalNumber(line.quantity);
-      const row = currentByItem.get(itemId) || { signed: 0, unitCost: decimalNumber(line.unitCost), containers: 0 };
-      row.signed += signed;
-      row.containers += line.containerDelta == null ? 0 : Number(line.containerDelta);
-      if (!row.unitCost) row.unitCost = decimalNumber(line.unitCost);
-      currentByItem.set(itemId, row);
-    });
-
-    const desiredByItem = new Map<string, { signed: number; unitCost: number | null; containers: number }>();
-    desired.forEach((line) => {
-      const signed = line.direction === 'OUT' ? -line.quantity : line.quantity;
-      const row = desiredByItem.get(line.itemId) || { signed: 0, unitCost: line.unitCost, containers: 0 };
-      row.signed += signed;
-      row.containers += line.containerDelta == null ? 0 : line.containerDelta;
-      if (row.unitCost == null && line.unitCost != null) row.unitCost = line.unitCost;
-      desiredByItem.set(line.itemId, row);
-    });
-
-    const itemIds = new Set([...currentByItem.keys(), ...desiredByItem.keys()]);
-    const deltaLines: AnyRecord[] = [];
-    itemIds.forEach((itemId) => {
-      const before = currentByItem.get(itemId)?.signed || 0;
-      const after = desiredByItem.get(itemId)?.signed || 0;
-      const delta = after - before;
-      const containerDelta = (desiredByItem.get(itemId)?.containers || 0) - (currentByItem.get(itemId)?.containers || 0);
-      if (Math.abs(delta) < EPSILON && containerDelta === 0) return;
-      deltaLines.push({
-        itemId,
-        quantity: delta,
-        ...(containerDelta !== 0 ? { containerDelta } : {}),
-        unitCost: delta > 0
-          ? (desiredByItem.get(itemId)?.unitCost ?? currentByItem.get(itemId)?.unitCost ?? null)
-          : null,
-      });
-    });
-    if (!deltaLines.length) return this.snapshot(tenantId);
-
     await this.prisma.$transaction(async (tx: Tx) => {
+      await tx.$queryRaw`SELECT id FROM "InventoryMovement"
+        WHERE "tenantId"=${tenantId} AND "movementId"=${movementId} FOR UPDATE`;
+      const original = await tx.inventoryMovement.findFirst({
+        where: { tenantId, movementId },
+        include: { lines: { include: { item: { select: { itemId: true } } } } },
+      });
+      if (!original) throw new NotFoundException('Движение не найдено');
+      const requestedIds = [...new Set<string>((Array.isArray(source.lines) ? source.lines : [])
+        .map((row: AnyRecord) => text(row?.itemId)).filter(Boolean))];
+      const touched = [...new Set<string>([...requestedIds, ...original.lines.map((row: AnyRecord) => row.item.itemId)])];
+      if (touched.length) await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId}
+        AND "itemId" IN (${Prisma.join(touched)}) ORDER BY id FOR UPDATE`;
+      const desiredItems = await tx.inventoryItem.findMany({
+        where: { tenantId, itemId: { in: requestedIds }, archivedAt: null },
+        select: { itemId: true, unit: true, receiptUnit: true, grossWeight: true, tareWeight: true,
+          packageQuantity: true, nominalQuantity: true, nominalUnit: true, conversionRules: true },
+      });
+      const facts = original.lines.map((row: AnyRecord) => ({
+        itemId: row.item.itemId, direction: row.direction, quantity: row.quantity, unitCost: row.unitCost,
+        storageLocationId: row.storageLocationId, containerDelta: row.containerDelta, actualContainerCount: row.actualContainerCount,
+      }));
+      const planned = await planProfessionalPurchaseOrder('movement-correction', {
+        kind: original.kind, sourceType: original.sourceType, facts, rows: source.lines, items: desiredItems,
+      });
+      const allowed = new Set(touched);
+      if (!Array.isArray(planned.lines) || planned.lines.some((row: AnyRecord) =>
+        !row || !allowed.delete(row.itemId) || !Number.isFinite(row.quantity) ||
+        (row.containerDelta != null && !Number.isSafeInteger(row.containerDelta)) ||
+        (row.unitCost !== null && (!Number.isFinite(row.unitCost) || row.unitCost < 0))))
+        throw new BadRequestException('Некорректный план корректировки.');
+      if (!planned.lines.length) return;
       await this.createMovementInTx(tx, tenantId, {
         kind: 'CORRECTION',
         sourceType: 'inventory-correction',
@@ -2198,9 +2159,9 @@ export class InventoryService {
         workplaceKey: original.workplaceKey,
         occurredAt: source.occurredAt || original.occurredAt,
         note: optionalText(source.note) || 'Корректировка движения',
-        lines: deltaLines,
+        lines: planned.lines,
       });
-    });
+    }, { timeout: 30000 });
 
     return this.snapshot(tenantId);
   }
