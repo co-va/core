@@ -166,15 +166,19 @@ function safeKind(value: unknown) {
 }
 
 export async function planProfessionalPriceCondition(
-  mode: 'automatic' | 'selected' | 'other', at: Date, depositRows: Row[], extraRows: Row[] = [],
+  mode: 'automatic' | 'selected' | 'other' | 'account', at: Date,
+  depositRows: Row[], extraRows: Row[] = [], personalRow: Row = {},
 ) {
   const identities = new Map<string, Row>();
   const deposits = depositRows.map((row, i) => {
     const ref = 'd' + i, terms = obj(row.terms);
+    const fundedTimestamp = mode === 'account' ? safeTimestamp(row.fundedAt) : '';
     identities.set(ref, { type: 'program', programType: 'deposit', depositId: row.depositId,
       programId: row.programId, name: row.programName || 'Депозит' });
     return { ref, state: ['active','expired','withdrawn'].includes(row.status) ? row.status : 'other',
-      fundedDay: safeDay(row.fundedAt), startDay: safeDay(terms.termStartDate),
+      fundedDay: safeDay(row.fundedAt),
+      ...(mode === 'account' ? { fundedAt: fundedTimestamp ? Date.parse(fundedTimestamp) : null } : {}),
+      startDay: safeDay(terms.termStartDate),
       endDay: safeDay(terms.termEndDate), termMode: safeKind(terms.termMode),
       benefitType: safeKind(terms.benefitType), percent: num(terms.benefitValue) };
   });
@@ -183,8 +187,16 @@ export async function planProfessionalPriceCondition(
     identities.set(ref, { ...row, type: text(row.type) || 'program', name: text(row.name) || 'Программа' });
     return { ref, percent: num(row.percent) };
   });
-  if (!deposits.length && !extra.length) return { percent: 0, conflict: false, unavailable: false, source: null, sources: [] };
-  const plan = await calculate('price-condition', { mode, visitDay: safeDay(at), today: safeDay(new Date()), deposits, extra });
+  const manualPercent = mode === 'account' ? num(personalRow.discountPercent) : 0;
+  let personal;
+  if (manualPercent > 0) {
+    const ref = 'x' + extra.length, assignedAt = safeTimestamp(personalRow.discountAssignedAt);
+    identities.set(ref, { type: 'personal', id: 'personal', name: 'Личные условия' });
+    personal = { ref, percent: manualPercent, assignedAt: assignedAt ? Date.parse(assignedAt) : null };
+  }
+  if (!deposits.length && !extra.length && !personal) return { percent: 0, conflict: false, unavailable: false, source: null, sources: [] };
+  const plan = await calculate('price-condition', { mode, visitDay: safeDay(at), today: safeDay(new Date()), deposits, extra,
+    ...(personal ? { personal } : {}) });
   if (!plan || !Array.isArray(plan.candidates) || typeof plan.conflict !== 'boolean' || typeof plan.unavailable !== 'boolean' ||
     typeof plan.percent !== 'number' || !Number.isFinite(plan.percent) || plan.percent < 0 || plan.percent > 100) throw unavailable();
   const byRef = new Map<string, Row>();

@@ -1,7 +1,7 @@
 import { BadRequestException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { DepositService } from '../loyalty/deposit.service';
-import { depositPriceSourcesFromRows, expireDepositInstances } from '../loyalty/deposit-state';
-import { resolvePersonPriceCondition } from '../../../core/loyalty/price-condition.js';
+import { expireDepositInstances } from '../loyalty/deposit-state';
+import { planProfessionalPriceCondition } from '../finance/professional-payment-plan';
 import { PersonalAccountService } from '../loyalty/personal-account.service';
 import { PrismaService } from '../prisma.service';
 import { RecordService } from '../record/record.service';
@@ -288,33 +288,17 @@ function personBelongsToAccount(personValue: unknown, accountId: string, account
   return Boolean(phone && [person.phone, ...arrayValue(person.phones)].map(canonicalPhone).includes(phone));
 }
 
-// Presentation contract only: percent and source are resolved by Core's existing
-// shared loyalty price rules; no separate discount calculation is performed here.
-function effectiveDiscountForPerson(personValue: unknown, depositRows: any[], at: Date) {
+// An authorized contact identity is resolved in Core; price precedence is not.
+async function effectiveDiscountForPerson(personValue: unknown, depositRows: any[], at: Date) {
   const person = objectValue(personValue);
   const personKey = text(person.key || person.id);
   if (!personKey) return null;
-  // A newly issued deposit supersedes a Personal discount granted before it.
-  // Keep historical deposits in this read so the old manual percentage cannot
-  // silently return when the program expires. An explicit later manual grant
-  // has discountAssignedAt and is independent until the next deposit.
-  const assignedAt = Date.parse(text(person.discountAssignedAt));
-  const superseded = depositRows.some((row) => {
-    if (text(row.personKey) !== personKey) return false;
-    const fundedAt = row.fundedAt instanceof Date ? row.fundedAt.getTime() : Date.parse(text(row.fundedAt));
-    return !Number.isFinite(assignedAt) || !Number.isFinite(fundedAt) || fundedAt >= assignedAt;
-  });
-  const effectivePerson = superseded ? { ...person, discountPercent: 0, discount: 0 } : person;
-  const condition = resolvePersonPriceCondition(
-    effectivePerson, depositPriceSourcesFromRows(depositRows, personKey, at),
-  );
+  const condition = await planProfessionalPriceCondition('account', at,
+    depositRows.filter(row => text(row.personKey) === personKey), [], person);
   if (condition.conflict || !condition.source || condition.percent <= 0) return null;
   const source = condition.source;
-  return {
-    percent: condition.percent,
-    source: source.type,
-    programName: source.type === 'program' ? text(source.name) : '',
-  };
+  return { percent: condition.percent, source: source.type,
+    programName: source.type === 'program' ? text(source.name) : '' };
 }
 
 function completedRecord(record: Record<string, any>) {
@@ -585,7 +569,7 @@ export class AccountContactsService {
   // Both list and detail use one batched read of canonical Person and deposit
   // sources. This does not expose another contact's discount by phone collision.
   private async accountDiscounts(accountId: string, accountPhone: string, tenantIds: string[]) {
-    const result = new Map<string, ReturnType<typeof effectiveDiscountForPerson>>();
+    const result = new Map<string, Awaited<ReturnType<typeof effectiveDiscountForPerson>>>();
     if (!tenantIds.length) return result;
     const [rows, deposits] = await Promise.all([
       this.prisma.person.findMany({
@@ -617,16 +601,16 @@ export class AccountContactsService {
       byTenant.set(deposit.tenantId, set);
     }
     const now = new Date();
-    for (const tenantId of tenantIds) {
+    await Promise.all(tenantIds.map(async tenantId => {
       const people = candidates.get(tenantId) || [];
       const linked = people.filter((item) => item.linked);
       const matches = linked.length ? linked : people;
       // An ambiguous identity must not leak a percentage from someone else.
       const person = matches.length === 1 ? matches[0].person : null;
-      result.set(tenantId, effectiveDiscountForPerson(
+      result.set(tenantId, await effectiveDiscountForPerson(
         person, byTenant.get(tenantId) || [], now,
       ));
-    }
+    }));
     return result;
   }
 

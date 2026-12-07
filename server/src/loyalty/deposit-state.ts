@@ -101,29 +101,6 @@ export function depositTermActiveAt(value: unknown, at: Date) {
   return day <= end;
 }
 
-// Historical visibility is based on effective date, not a present-day status.
-// Materialized balances/status may have been cleared by expiry after the visit.
-function depositWasFundedAt(row: { fundedAt?: Date | string }, at: Date) {
-  const funded = row.fundedAt && typeof (row.fundedAt as Date).toISOString === 'function'
-    ? (row.fundedAt as Date).toISOString() : text(row.fundedAt);
-  return !funded || funded.slice(0, 10) <= at.toISOString().slice(0, 10);
-}
-
-function depositPriceEligibleAt(row: { status: string; fundedAt?: Date | string; terms: unknown }, at: Date) {
-  const status = text(row.status);
-  // A previously expired deposit is valid for pricing a PAST visit inside
-  // its term, never for a visit today or in the future.
-  const today = new Date().toISOString().slice(0, 10);
-  const historical = at.toISOString().slice(0, 10) < today;
-  const end = text(objectValue(row.terms).termEndDate).slice(0, 10);
-  // A row expired before the end of its configured term is not a
-  // historically valid discount just because its visit date is in the past.
-  const naturallyExpired = /^\d{4}-\d{2}-\d{2}$/.test(end) && end < today;
-  return (status === 'active' || (historical && status === 'expired' && naturallyExpired))
-    && depositWasFundedAt(row, at)
-    && depositTermActiveAt(row.terms, at);
-}
-
 export function depositPersonKey(value: unknown) {
   const person = objectValue(value);
   return text(person.key ?? person.personKey ?? person.id);
@@ -187,72 +164,6 @@ export async function createDepositInstance(db: Db, tenantId: string, input: {
       fundingOperationId: input.fundingOperationId,
     },
   });
-}
-
-// One canonical projection of an active deposit into its price-condition source.
-// Shared by settlement and batched /account/contacts reads; never use visibility
-// flags here because a price condition is independent of deposit-card visibility.
-export function depositPriceSourcesFromRows(
-  rows: Array<{ personKey: string; status: string; fundedAt?: Date | string; terms: unknown; depositId: string; programId: string; programName: string }>,
-  personKey: string,
-  at: Date,
-) {
-  if (!personKey) return [];
-  return rows
-    .filter((row) => row.personKey === personKey
-      && depositPriceEligibleAt(row, at)
-      && depositBenefitMode(row.terms) === 'discount'
-      && depositBenefitRate(row.terms) > 0)
-    .map((row) => ({
-      type: 'program',
-      programType: 'deposit',
-      depositId: row.depositId,
-      programId: row.programId,
-      name: row.programName || 'Депозит',
-      percent: depositBenefitRate(row.terms),
-    }));
-}
-
-export async function activeDepositPriceSources(db: Db, tenantId: string, personKey: string, at: Date) {
-  if (!personKey) return [];
-  await expireDepositInstances(db, tenantId);
-  const historical = at.toISOString().slice(0, 10) < new Date().toISOString().slice(0, 10);
-  const rows = await db.loyaltyDepositInstance.findMany({
-    where: { tenantId, personKey, status: historical ? { in: ['active', 'expired'] } : 'active' },
-    orderBy: [{ fundedAt: 'asc' }, { createdAt: 'asc' }],
-  });
-  return depositPriceSourcesFromRows(rows, personKey, at);
-}
-
-export async function selectedDepositPriceSource(
-  db: Db,
-  tenantId: string,
-  personKey: string,
-  depositId: string,
-  at: Date,
-) {
-  const id = text(depositId);
-  if (!id) return null;
-  await expireDepositInstances(db, tenantId, id);
-  const row = await db.loyaltyDepositInstance.findUnique({
-    where: { tenantId_depositId: { tenantId, depositId: id } },
-  });
-  if (!row) throw new BadRequestException('Выбранный депозит не найден');
-  if (personKey && row.personKey !== personKey) throw new BadRequestException('Выбранный депозит принадлежит другому человеку');
-  if (!depositPriceEligibleAt(row, at)) {
-    throw new BadRequestException(`Депозит «${row.programName || 'Депозит'}» недоступен`);
-  }
-  if (depositBenefitMode(row.terms) !== 'discount') return null;
-  const rate = depositBenefitRate(row.terms);
-  if (rate <= 0) return null;
-  return {
-    type: 'program',
-    programType: 'deposit',
-    depositId: row.depositId,
-    programId: row.programId,
-    name: row.programName || 'Депозит',
-    percent: rate,
-  };
 }
 
 export async function consumeDepositAllocations(

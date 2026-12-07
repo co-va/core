@@ -273,9 +273,14 @@ await restoreDepositAllocations({loyaltyDepositInstance:{
 assert.equal(restored.principalBalance,0,'Bonus-only refund must not mint cash principal');
 assert.equal(restored.benefitBalance,110);
 assert.equal(restored.balance,110);
-const financeSource=readFileSync(new URL('../server/src/finance/finance.service.ts',import.meta.url),'utf8');
-assert.ok(financeSource.includes('const originalPrincipal = original.principalAmount;'));
-assert.ok(!financeSource.includes('original.principalAmount || original.amount'));
+const { planPaymentRefund } = await importProfessional('backend/finance/payment-funding-plan.mjs');
+const plannedBonusRefund = planPaymentRefund({
+  amount: 50, payment:{ serviceAmount: 100, depositAllocations: used(100,0,100) },
+  priorRefunds:[{serviceAmount:20,depositAllocations:used(20,0,20)}],
+});
+assert.deepEqual(plannedBonusRefund.restoredDeposits, used(50,0,50),
+  'Used Professional refund planner keeps an explicit zero principal');
+assert.equal(plannedBonusRefund.cashRefund,0,'Bonus-only refund is never refunded as cash');
 
 const { depositDiscountForPayment, depositDiscountForRefund } = runInNewContext(
   stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ depositDiscountForPayment, depositDiscountForRefund })',
