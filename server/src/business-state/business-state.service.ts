@@ -1,3 +1,4 @@
+import { deleteRecordRowsInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { normalizeUEI as normalizeUEIValue } from '../../../core/uei-format.js';
 import { normalizePhone } from '../../../core/phone/index.js';
@@ -376,10 +377,6 @@ export class BusinessStateService {
     return uei;
   }
 
-  async saveRecordConsumables(tenantId: string, recordId: string, body: unknown) {
-    return this.records.saveConsumables(tenantId, text(recordId), body);
-  }
-
   async upsertRecord(tenantId: string, recordId: string, body: unknown) {
     const id = text(recordId);
     if (!id) throw new BadRequestException('У записи отсутствует id');
@@ -396,15 +393,10 @@ export class BusinessStateService {
       // The existing BusinessRecord DELETE trigger captures the full OLD.data
       // in BusinessHistoryEvent. Supply the authenticated actor to that trigger
       // within this transaction instead of writing a second history system.
-      await tx.$queryRaw`SELECT set_config('co_va.history_actor_id', ${text(actor.platformAccountId)}, true)`;
-      await tx.$queryRaw`SELECT set_config('co_va.history_actor_role', ${text(actor.role)}, true)`;
+      await setRecordHistoryActorInTx(tx, actor);
       // Restore only inventory movements from this record, atomically with deletion.
       await this.records.releaseRecordSalesInTx(tx, tenantId, id);
-      const financeOperations = await tx.financeOperation.deleteMany({ where: { tenantId, sourceType: 'record', sourceId: id } });
-      const settlements = await tx.financeSettlement.deleteMany({ where: { tenantId, sourceType: 'record', sourceId: id } });
-      const events = await tx.recordEvent.deleteMany({ where: { tenantId, recordId: id } });
-      const record = await tx.record.deleteMany({ where: { tenantId, recordId: id } });
-      return { deleted: record.count, deletedEvents: events.count, deletedFinanceOperations: financeOperations.count, deletedSettlements: settlements.count };
+      return deleteRecordRowsInTx(tx, tenantId, id);
     });
   }
 

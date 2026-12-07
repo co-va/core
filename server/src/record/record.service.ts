@@ -621,41 +621,18 @@ export class RecordService {
 
   async releaseRecordSalesInTx(tx: Prisma.TransactionClient, tenantId: string, recordId: string) {
     await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId" = ${tenantId} AND "recordId" = ${recordId} FOR UPDATE`;
-    const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId } } });
+    // Storage invariant on the transport for non-recipe deletion: reject
+    // an outstanding stock debit instead of generating its reversal here.
+    const unreturned=await tx.$queryRaw<Array<{id:string}>>`
+      SELECT line."inventoryItemId" AS id
+      FROM "InventoryMovementLine" line JOIN "InventoryMovement" movement
+        ON movement.id=line."inventoryMovementId" AND movement."tenantId"=line."tenantId"
+      WHERE line."tenantId"=${tenantId} AND movement."sourceId"=${recordId}
+        AND movement."sourceType"='record-consumption'
+      GROUP BY line."inventoryItemId",movement."procedureKey"
+      HAVING SUM(CASE WHEN line.direction='OUT' THEN line.quantity ELSE -line.quantity END)<>0 LIMIT 1`;
+    if(unreturned.length)throw new ConflictException('Складской расход возвращается через Professional.');
     await this.inventory.syncRecordSalesInTx(tx, tenantId, recordId, []);
-    if (row && objectValue(row.data).consumablesPosted === true)
-      await this.inventory.syncRecordConsumptionInTx(tx, tenantId, objectValue(row.data), [], true);
-  }
-
-  async saveConsumables(tenantId: string, recordId: string, body: unknown) {
-    const input = objectValue(body);
-    return this.prisma.$transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId" = ${tenantId} AND "recordId" = ${recordId} FOR UPDATE`;
-      const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId } } });
-      if (!row) throw new BadRequestException('Запись не найдена.');
-      const record = objectValue(row.data);
-      const events = await tx.recordEvent.findMany({ where: { tenantId, recordId }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] });
-      const lifecycle = this.projectLifecycle(record, events.map(event => objectValue(event.data)));
-      if (lifecycle.status === 'cancelled' || lifecycle.attendance === 'no-show') throw new BadRequestException('Посещение не состоялось.');
-      const settlement = await tx.financeSettlement.findUnique({
-        where: { tenantId_sourceType_sourceId: { tenantId, sourceType: 'record', sourceId: recordId } },
-      });
-      const payment = await this.finance.recordSettlementPaymentState(tenantId, recordId, settlement ? objectValue(settlement.data) : null, tx);
-      const post = record.consumablesPosted === true || (payment.state === 'paid' &&
-        (payment.paid > 0 || events.some(event => text(objectValue(event.data).type) === 'completed')));
-      // One optional note belongs to the actual expense of this visit,
-      // not the person, the procedure definition or the general record note.
-      // An older client which omits it must not erase a saved note.
-      const note = Object.prototype.hasOwnProperty.call(input, 'note')
-        ? (input.note == null ? '' : input.note)
-        : (typeof record.consumablesNote === 'string' ? record.consumablesNote : '');
-      if (typeof note !== 'string') throw new BadRequestException('Примечание должно быть текстом.');
-      const templates = await this.inventory.syncRecordConsumptionInTx(tx, tenantId, record, input.templates, post);
-      const posted = post && templates.length > 0;
-      await tx.record.update({ where: { id: row.id }, data: { data: json({ ...record,
-        consumableTemplates: templates, consumablesPosted: posted, consumablesNote: note }) } });
-      return { recordId, templates, posted, note };
-    }, { timeout: 60000 });
   }
 
   async upsertFromOwner(tenantId: string, recordId: string, body: unknown) {
