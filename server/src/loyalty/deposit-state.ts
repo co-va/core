@@ -2,7 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
 import { depositHistoricalLedger } from './deposit-history';
-import { planProfessionalDepositExpiry, planProfessionalDepositOpening } from '../finance/professional-payment-plan';
+import { planProfessionalDepositExpiry, planProfessionalDepositHistory, planProfessionalDepositOpening } from '../finance/professional-payment-plan';
 
 type JsonObject = Record<string, any>;
 type Db = PrismaService | Prisma.TransactionClient;
@@ -574,14 +574,9 @@ export async function closeDepositForRefund(db: Db, tenantId: string, depositId:
     where: { tenantId_depositId: { tenantId, depositId } },
   });
   if (!row) throw new BadRequestException('Депозит не найден');
-  if (row.status !== 'active' || !depositTermActiveAt(row.terms, at)) throw new BadRequestException('Возврат по этому депозиту недоступен');
   const operations = depositBenefitMode(row.terms) === 'discount'
-    ? await db.financeOperation.findMany({ where: { tenantId, status: 'completed', kind: { in: ['deposit-funding','deposit-withdrawal','deposit-import-spend','payment', 'refund'] } } }) : [];
-  const quote = depositRefundQuote(row, operations);
-  if (!quote.accountingComplete) throw new BadRequestException('Невозможно подтвердить денежную и бонусную части исторических операций депозита. Возврат заблокирован до сверки.');
-  const requested = depositMoney(amount);
-  if (requested <= 0 || Math.abs(requested - quote.refundableAmount) > 0.009)
-    throw new BadRequestException('Сумма возврата должна соответствовать остатку после аннулирования выгоды');
+    ? await db.financeOperation.findMany({ where: { tenantId, status: 'completed', kind: { in: ['deposit-funding','deposit-withdrawal','deposit-import-spend','payment','refund'] } } }) : [];
+  const { quote } = await planProfessionalDepositHistory(row, operations, { amount, at });
   await db.loyaltyDepositInstance.update({
     where: { id: row.id },
     data: {
