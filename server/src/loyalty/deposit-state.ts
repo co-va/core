@@ -2,6 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
 import { depositHistoricalLedger } from './deposit-history';
+import { planProfessionalDepositExpiry, planProfessionalDepositOpening } from '../finance/professional-payment-plan';
 
 type JsonObject = Record<string, any>;
 type Db = PrismaService | Prisma.TransactionClient;
@@ -272,27 +273,15 @@ function normalizedDepositAllocations(values: unknown) {
 
 export async function expireDepositInstances(db: Db, tenantId: string, depositId = '') {
   const rows = await db.loyaltyDepositInstance.findMany({
-    where: {
-      tenantId,
-      status: 'active',
-      ...(depositId ? { depositId } : {}),
-    },
+    where: { tenantId, status: 'active', ...(depositId ? { depositId } : {}) },
+    select: { id: true, terms: true, updatedAt: true },
   });
-  const now = new Date();
-  for (const row of rows) {
-    const terms = objectValue(row.terms);
-    const mode = text(terms.termMode).toLowerCase();
-    const end = text(terms.termEndDate).slice(0, 10);
-    const today = now.toISOString().slice(0, 10);
-    // A future start is NOT expiry. "По" is inclusive: expire only
-    // after its last day; keep money untouched and block use until start.
-    if (!['dated', 'fixed'].includes(mode)
-      || !/^\d{4}-\d{2}-\d{2}$/.test(end)
-      || today <= end) continue;
-    await db.loyaltyDepositInstance.update({
-      where: { id: row.id },
-      // An ended term disables NEW use; it does not spend or erase the
-      // unconsumed balance. The amount remains an auditable financial fact.
+  const expired = await planProfessionalDepositExpiry(rows, new Date());
+  for (const row of expired) {
+    // Update only the unchanged scoped row. A concurrent extension wins over
+    // this old plan; expiration never erases balances.
+    await db.loyaltyDepositInstance.updateMany({
+      where: { tenantId, id: row.id, status: 'active', updatedAt: row.updatedAt },
       data: { status: 'expired' },
     });
   }
@@ -308,11 +297,7 @@ export async function createDepositInstance(db: Db, tenantId: string, input: {
   occurredAt: Date;
   fundingOperationId: string;
 }) {
-  const amount = depositMoney(input.amount);
-  const mode = depositBenefitMode(input.terms);
-  const benefit = mode === 'accrual'
-    ? depositMoney(amount * depositBenefitRate(input.terms) / 100)
-    : 0;
+  const opening = await planProfessionalDepositOpening(input.amount, input.terms);
   return db.loyaltyDepositInstance.create({
     data: {
       id: input.depositId,
@@ -323,10 +308,7 @@ export async function createDepositInstance(db: Db, tenantId: string, input: {
       personKey: depositPersonKey(input.person),
       person: input.person as Prisma.InputJsonValue,
       terms: input.terms as Prisma.InputJsonValue,
-      initialAmount: amount,
-      principalBalance: amount,
-      benefitBalance: benefit,
-      balance: depositMoney(amount + benefit),
+      ...opening,
       status: 'active',
       fundedAt: input.occurredAt,
       fundingOperationId: input.fundingOperationId,
