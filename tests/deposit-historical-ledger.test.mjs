@@ -265,9 +265,11 @@ await restoreDepositAllocations({loyaltyDepositInstance:{
 assert.equal(restored.principalBalance,0,'Bonus-only refund must not mint cash principal');
 assert.equal(restored.benefitBalance,110);
 assert.equal(restored.balance,110);
-const financeSource=readFileSync(new URL('../server/src/finance/finance.service.ts',import.meta.url),'utf8');
-assert.ok(financeSource.includes('const originalPrincipal = original.principalAmount;'));
-assert.ok(!financeSource.includes('original.principalAmount || original.amount'));
+const refundSource=readFileSync(new URL('../server/src/finance/payment-settlement.service.ts',import.meta.url),'utf8');
+assert.ok(refundSource.includes('const originalPrincipal = original.principalAmount;'));
+assert.ok(!refundSource.includes('original.principalAmount || original.amount'));
+const financeStorage=readFileSync(new URL('../server/src/finance/finance.service.ts',import.meta.url),'utf8');
+assert.doesNotMatch(financeStorage,/async (?:recordPayment|recordRefund)\(/,'The older duplicate public handlers must not return');
 
 const { depositDiscountForPayment, depositDiscountForRefund, depositRefundQuote } = runInNewContext(
   stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ depositDiscountForPayment, depositDiscountForRefund, depositRefundQuote })',

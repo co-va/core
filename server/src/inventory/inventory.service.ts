@@ -766,8 +766,6 @@ export class InventoryService {
         const itemOffers = offersByItem.get(item.id) || [];
         const pricePeriod=currentPeriods.get(item.itemId);
         const basePricing = resolveInventoryBasePricing({...item,baseUnitPrice:pricePeriod?.unitCost??null}, itemOffers);
-        const expenseUnit=item.consumeUnit||canonicalInventoryUnit(item.unit);
-        const consumeUnitPrice=this.expenseCost(item,{itemId:item.itemId,unit:expenseUnit,quantity:1},pricePeriod).unitCost;
         return {
           itemId: item.itemId,
           code: item.code,
@@ -816,8 +814,6 @@ export class InventoryService {
           referencePrice: item.referencePrice == null ? null : decimalNumber(item.referencePrice),
           primaryOfferId: item.primaryOfferId || null,
           ...basePricing,
-          consumeUnitPrice,
-          pricePeriod:pricePeriod||null,
           lastPurchasePrice: item.lastPurchasePrice == null ? null : decimalNumber(item.lastPurchasePrice),
           supplierOffers: itemOffers,
           trackLots: item.trackLots,

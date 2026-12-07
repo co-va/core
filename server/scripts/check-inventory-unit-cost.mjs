@@ -25,8 +25,10 @@ try {
     const stockView = await new InventoryService(tx,null,new InventoryCriteriaService(tx)).snapshot(tenantId);
     const displayedTube = stockView.items.find(item => item.itemId === 'receipt-piece-tube');
     assert.ok(displayedTube);
-    assert.equal(displayedTube.consumeUnitPrice, tubeQuote.rows[0].unitCost, 'Card and current expenses use the same rate');
-    assert.equal(displayedTube.consumeUnitPrice, 16.35, 'One tube is not one gram');
+    assert.equal(displayedTube.receiptUnit,'шт.');
+    assert.equal(displayedTube.grossWeight-displayedTube.tareWeight,85,'The stock API still exposes the physical facts for the card calculation');
+    assert.ok(!Object.hasOwn(displayedTube,'consumeUnitPrice'));
+    assert.ok(!Object.hasOwn(displayedTube,'pricePeriod'));
     await tx.inventorySupplierOffer.update({where:{id:tubeOffer.id},data:{unitsPerOffer:1}});
     assert.equal(Number((await tx.inventoryItem.findUnique({where:{id:tube.id}})).baseUnitPrice),16.35,'Legacy one piece is not one gram');
     const onePrice=await new InventoryService(tx,null,new InventoryCriteriaService(tx)).quoteConsumptionCosts(tenantId,{date:'2012-01-01',rows:[{itemId:'receipt-piece-tube',quantity:32,unit:'г'}]});
@@ -173,7 +175,9 @@ try {
     assert.equal(pieceQuote.rows[0].unitCost,16);
     assert.equal(pieceQuote.rows[0].amount,256);
     const pieceCard=(await transactionalService.snapshot(tenantId)).items.find(item=>item.itemId===pieceTube.itemId);
-    assert.equal(pieceCard.consumeUnitPrice,16);
+    assert.equal(pieceCard.nominalQuantity,85);
+    assert.deepEqual(pieceCard.conversionRules,[{unit:'г',stockPerUnit:1/85}]);
+    assert.ok(!Object.hasOwn(pieceCard,'consumeUnitPrice'));
     // Stale movement money is not an alternative price source.
     await tx.inventoryMovementLine.update({where:{id:(await lineFor(importedMovement)).id},data:{unitCost:1360,amount:4080}});
     assert.equal((await transactionalService.recordConsumptionCosts(tenantId,'old-visit')).total,31.7646);
