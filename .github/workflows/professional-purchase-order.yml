@@ -1,0 +1,50 @@
+name: Professional purchase order transfer proof
+on:
+  push:
+    branches: [staging]
+    paths:
+      - '.github/workflows/professional-purchase-order.yml'
+      - 'tests/professional-purchase-order-postgres.test.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired-purchase-orders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Fetch exact main-based candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d)"
+          git fetch --no-tags --depth=1 origin 933699b28bb3eb4ef7f35c722cf0b11bb6b92634
+          git worktree add --detach "$root/core" 933699b28bb3eb4ef7f35c722cf0b11bb6b92634
+          git init -q "$root/professional"
+          git -C "$root/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 02c6842e83fe0a415023b642bf11e7ca27471cce
+          git -C "$root/professional" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$root/professional" rev-parse HEAD)" = "02c6842e83fe0a415023b642bf11e7ca27471cce"
+          echo "CORE_RECIPE_TEST_ROOT=$root/core" >> "$GITHUB_ENV"
+          echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$root/professional" >> "$GITHUB_ENV"
+      - name: Build Core and verify order storage with PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$CORE_RECIPE_TEST_ROOT/server"
+          (cd "$CORE_RECIPE_TEST_ROOT/server" && npm run prisma:generate && npm run build)
+          compose=(docker compose -p recipe_auto -f "$CORE_RECIPE_TEST_ROOT/docker-compose.staging.yml")
+          "${compose[@]}" up -d db
+          trap '"${compose[@]}" down -v' EXIT
+          for attempt in $(seq 1 30); do
+            if "${compose[@]}" exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
+          (cd "$CORE_RECIPE_TEST_ROOT/server" && npx prisma migrate deploy)
+          node --test tests/professional-purchase-order-postgres.test.mjs
