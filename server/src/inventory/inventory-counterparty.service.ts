@@ -60,22 +60,6 @@ function normal(value: unknown) {
 export class InventoryCounterpartyService {
   constructor(private readonly prisma: PrismaService, private readonly access: SaasAccessService) {}
 
-  private discount(value: unknown): number | null {
-    if (value == null || String(value).trim() === '') return null;
-    const result = Number(String(value).replace(',', '.'));
-    if (!Number.isFinite(result) || result < 0 || result > 100)
-      throw new BadRequestException('Скидка должна быть от 0 до 100%.');
-    return Math.round(result * 10000) / 10000;
-  }
-
-  private nonnegativePrice(value: unknown): number | null {
-    if (value == null || String(value).trim() === '') return null;
-    const result = Number(String(value).replace(',', '.'));
-    if (!Number.isFinite(result) || result < 0 || result > 1e9)
-      throw new BadRequestException('Цена должна быть неотрицательной.');
-    return Math.round((result + Number.EPSILON) * 100) / 100;
-  }
-
   private appliedDiscount(row: {discountPercent?: unknown}, agreement: unknown): number {
     return Number(row.discountPercent ?? agreement ?? 0);
   }
@@ -101,14 +85,14 @@ export class InventoryCounterpartyService {
     return latest;
   }
 
-  private async refreshOfferForRow(tx: any, tenantId: string, id: string,
-    row: {id: string; supplierSku: string; listPrice: unknown; discountPercent: unknown}, agreement: unknown) {
+  private async persistCatalogOfferPatch(tx: any, tenantId: string, id: string, rowId: string, patch: any) {
+    if (patch === null) return;
+    if (!patch || typeof patch.supplierSku !== 'string' || patch.agreementPriced !== true ||
+        ['listPrice','discountPercent'].some(key => patch[key] !== null && (!Number.isFinite(patch[key]) || patch[key] < 0)))
+      throw new BadRequestException('Некорректный план цены поставщика.');
     await tx.inventorySupplierOffer.updateMany({
-      where: { tenantId, counterpartyId: id, catalogItemId: row.id, isActive: true },
-      data: { listPrice: row.listPrice as any, supplierSku: row.supplierSku,
-        discountPercent: row.discountPercent != null || agreement != null
-          ? this.appliedDiscount(row, agreement) : null,
-        agreementPriced: true },
+      where: { tenantId, counterpartyId: id, catalogItemId: rowId, isActive: true },
+      data: { listPrice: patch.listPrice, supplierSku: patch.supplierSku, discountPercent: patch.discountPercent, agreementPriced: true },
     });
   }
 
@@ -535,39 +519,27 @@ export class InventoryCounterpartyService {
       items: items.map(row => listId?{...row,effectivePrice:effectiveSupplierOfferPrice({...row,listPrice:row.listPrice?.toString(),actualPrice:row.actualPrice?.toString(),discountPercent:row.discountPercent?.toString(),agreementPriced:false})}:this.catalogView(row, company.discountPercent)) };
   }
   // Shared validation for individual and selected supplier catalog updates.
-  private catalogRowChanges(input: Record<string, unknown>) {
-    const changes: Record<string, any> = {};
-    const fields: Record<string, number> = {
-      name: 300, shortName: 300, manufacturer: 160, brand: 160, category: 200,
-      supplierNote: 2000, supplierSku: 160, barcode: 160, unit: 24,
-    };
-    for (const [field, limit] of Object.entries(fields)) {
-      if (Object.prototype.hasOwnProperty.call(input, field))
-        changes[field] = plain(input[field]).slice(0, limit);
-    }
-    if ('name' in changes && !changes.name)
-      throw new BadRequestException('Наименование поставщика не может быть пустым.');
-    if (Object.prototype.hasOwnProperty.call(input, 'supplierAvailable')) {
-      const value = input.supplierAvailable;
-      if (value !== null && typeof value !== 'boolean')
-        throw new BadRequestException('Наличие должно быть логическим значением.');
-      changes.supplierAvailable = value;
-    }
-    if (Object.prototype.hasOwnProperty.call(input, 'listPrice'))
-      changes.listPrice = this.nonnegativePrice(input.listPrice);
-    if (Object.prototype.hasOwnProperty.call(input, 'retailPrice'))
-      changes.retailPrice = this.nonnegativePrice(input.retailPrice);
-    if (Object.prototype.hasOwnProperty.call(input, 'discountPercent'))
-      changes.discountPercent = this.discount(input.discountPercent);
-    if (Object.prototype.hasOwnProperty.call(input, 'packageQuantity')) {
-      const raw = input.packageQuantity;
-      const quantity = raw == null || raw === '' ? null : Number(String(raw).replace(',', '.'));
-      if (quantity !== null && (!Number.isFinite(quantity) || quantity <= 0 || quantity > 1e9))
-        throw new BadRequestException('Неверный номинал поставщика.');
-      changes.packageQuantity = quantity;
-    }
-    if (!Object.keys(changes).length) throw new BadRequestException('Нет изменений.');
-    return changes;
+  private catalogPatch(raw: any) {
+    const textKeys = new Set(['name','shortName','manufacturer','brand','category','supplierNote','supplierSku','barcode','unit']);
+    const numberKeys = new Set(['listPrice','retailPrice','discountPercent','packageQuantity']);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Object.keys(raw).length ||
+      Object.entries(raw).some(([key,value]) => textKeys.has(key) ? typeof value !== 'string'
+        : numberKeys.has(key) ? value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
+          : key !== 'supplierAvailable' || (value !== null && typeof value !== 'boolean')))
+      throw new BadRequestException('Некорректный план правки прайса.');
+    return raw;
+  }
+
+  private catalogPlanRows(rows: Array<{id:string;name:string;supplierSku:string;listPrice:unknown;discountPercent:unknown}>) {
+    return rows.map(({id,name,supplierSku,listPrice,discountPercent}) => ({id,name,supplierSku,listPrice,discountPercent}));
+  }
+
+  private catalogWrites(plan: any, rows: {id:string}[]) {
+    const allowed = new Set(rows.map(row => row.id));
+    if (!Array.isArray(plan.writes) || plan.writes.length !== allowed.size ||
+        plan.writes.some((row: any) => !row || !allowed.delete(row.id)))
+      throw new BadRequestException('Некорректный план строк прайса.');
+    return plan.writes as Array<{id:string;offer:any;patch?:any}>;
   }
 
   async editCatalogRow(tenantId: string, id: string, rowId: string, input: Record<string, unknown>) {
@@ -580,14 +552,13 @@ export class InventoryCounterpartyService {
         where: { tenantId, id: rowId, priceListId: latest.id, excludedAt: null },
       });
       if (!row) throw new NotFoundException('Позиция отсутствует в текущем прайсе.');
-      const changes = this.catalogRowChanges(input);
-      const updated = await tx.inventoryCounterpartyCatalogItem.update({
-        where: { id: row.id }, data: changes,
+      const plan = await planProfessionalPurchaseOrder('supplier-catalog-edit', {
+        operation: 'edit', input, rows: this.catalogPlanRows([row]), agreement: company.discountPercent,
       });
-      if ('listPrice' in changes || 'discountPercent' in changes || 'supplierSku' in changes) {
-        await this.refreshOfferForRow(tx, tenantId, id, updated, company.discountPercent);
-      }
-      return this.catalogView(updated, company.discountPercent);
+      const [write] = this.catalogWrites(plan,[row]);
+      const updated = await tx.inventoryCounterpartyCatalogItem.update({ where: { id: row.id }, data: this.catalogPatch(plan.patch) });
+      await this.persistCatalogOfferPatch(tx,tenantId,id,row.id,write.offer);
+      return this.catalogView(updated,company.discountPercent);
     }, { timeout: 60000 });
   }
 
@@ -598,26 +569,22 @@ export class InventoryCounterpartyService {
     if (!rowIds.length || rowIds.length > 100 || rowIds.some(value => !value)
         || new Set(rowIds).size !== rowIds.length)
       throw new BadRequestException('Выберите от 1 до 100 разных позиций прайса.');
-    const field = plain(body?.field);
-    const allowed = new Set(['name','shortName','manufacturer','brand','category','supplierNote',
-      'supplierSku','barcode','unit','listPrice','retailPrice','discountPercent','packageQuantity','supplierAvailable']);
-    if (!allowed.has(field)) throw new BadRequestException('Выберите характеристику прайса.');
-    const changes = this.catalogRowChanges({ [field]: body?.value });
     return this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}),hashtext(${id}))) AS guard`;
       const latest = await this.latestCatalogInTx(tx, tenantId, id);
       const where = { tenantId, priceListId: latest.id, excludedAt: null, id: { in: rowIds } };
-      const found = await tx.inventoryCounterpartyCatalogItem.count({ where });
-      if (found !== rowIds.length)
-        throw new BadRequestException('Состав прайса изменился. Обновите список.');
-      const updated = await tx.inventoryCounterpartyCatalogItem.updateMany({ where, data: changes });
-      if (updated.count !== rowIds.length)
-        throw new BadRequestException('Не все позиции прайса удалось изменить.');
       const rows = await tx.inventoryCounterpartyCatalogItem.findMany({ where, orderBy: { position: 'asc' } });
-      // Supplier offer pricing remains owned by the existing canonical helper.
-      if ('listPrice' in changes || 'discountPercent' in changes || 'supplierSku' in changes)
-        for (const row of rows) await this.refreshOfferForRow(tx, tenantId, id, row, company.discountPercent);
-      return { items: rows.map(row => this.catalogView(row, company.discountPercent)) };
+      if (rows.length !== rowIds.length) throw new BadRequestException('Состав прайса изменился. Обновите список.');
+      const plan = await planProfessionalPurchaseOrder('supplier-catalog-edit', {
+        operation: 'batch', input: { field: plain(body?.field), value: body?.value },
+        rows: this.catalogPlanRows(rows), agreement: company.discountPercent,
+      });
+      const writes = this.catalogWrites(plan,rows);
+      const updated = await tx.inventoryCounterpartyCatalogItem.updateMany({ where, data: this.catalogPatch(plan.patch) });
+      if (updated.count !== rowIds.length) throw new BadRequestException('Не все позиции прайса удалось изменить.');
+      for (const row of writes) await this.persistCatalogOfferPatch(tx,tenantId,id,row.id,row.offer);
+      const current = await tx.inventoryCounterpartyCatalogItem.findMany({ where, orderBy: { position: 'asc' } });
+      return { items: current.map(row => this.catalogView(row,company.discountPercent)) };
     }, { timeout: 120000 });
   }
 
@@ -629,38 +596,26 @@ export class InventoryCounterpartyService {
     const ids = Array.isArray(input?.rowIds) ? [...new Set(input.rowIds)] : [];
     if (!ids.length || ids.length > 1000 || ids.some(x => typeof x !== 'string' || !x))
       throw new BadRequestException('Выберите от 1 до 1000 позиций.');
-    if (input.mode !== 'percent' && input.mode !== 'amount')
-      throw new BadRequestException('Выберите изменение в процентах или рублях.');
-    const value = Number(input.value);
-    if (!Number.isFinite(value)
-      || input.mode === 'percent' && (value < -100 || value > 1000)
-      || input.mode === 'amount' && Math.abs(value) > 1e9)
-      throw new BadRequestException('Проверьте размер изменения цены.');
     return this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}),hashtext(${id}))) AS guard`;
       const latest = await this.latestCatalogInTx(tx, tenantId, id);
       const rows = await tx.inventoryCounterpartyCatalogItem.findMany({
         where: { tenantId, priceListId: latest.id, excludedAt: null, id: { in: ids } },
       });
-      if (rows.length !== ids.length)
-        throw new BadRequestException('Выбор устарел. Обновите ассортимент.');
-      // Validate every price before changing any row; transaction rolls back on failure.
-      const proposed = rows.map(row => {
-        if (row.listPrice == null)
-          throw new BadRequestException('У позиции «' + row.name + '» не указана цена.');
-        const oldPrice = Number(row.listPrice);
-        const changed = input.mode === 'percent' ? oldPrice * (1 + value / 100) : oldPrice + value;
-        if (!Number.isFinite(changed) || changed < 0 || changed > 1e9)
-          throw new BadRequestException('Некорректная новая цена: ' + row.name);
-        return { row, price: Math.round((changed + Number.EPSILON) * 100) / 100 };
+      if (rows.length !== ids.length) throw new BadRequestException('Выбор устарел. Обновите ассортимент.');
+      const plan = await planProfessionalPurchaseOrder('supplier-catalog-edit', {
+        operation: 'prices', input: { mode: input.mode, value: input.value }, rows: this.catalogPlanRows(rows),
+        agreement: company.discountPercent,
       });
-      for (const { row, price } of proposed) {
-        const updated = await tx.inventoryCounterpartyCatalogItem.update({
-          where: { id: row.id }, data: { listPrice: price },
-        });
-        await this.refreshOfferForRow(tx, tenantId, id, updated, company.discountPercent);
+      const writes = this.catalogWrites(plan,rows);
+      for (const row of writes) {
+        const patch = this.catalogPatch(row.patch);
+        if (typeof patch.listPrice !== 'number' || Object.keys(patch).length !== 1)
+          throw new BadRequestException('Некорректный план смены цены.');
+        await tx.inventoryCounterpartyCatalogItem.update({ where: { id: row.id }, data: { listPrice: patch.listPrice } });
+        await this.persistCatalogOfferPatch(tx,tenantId,id,row.id,row.offer);
       }
-      return { updated: proposed.length };
+      return { updated: writes.length };
     }, { timeout: 60000 });
   }
 
@@ -770,28 +725,27 @@ export class InventoryCounterpartyService {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
       const item = await tx.inventoryItem.findFirst({ where: { tenantId, itemId, archivedAt: null } });
       if (!item) throw new NotFoundException('Складская единица не найдена.');
-      const supplierSku = Object.prototype.hasOwnProperty.call(input, 'supplierSku')
-        ? plain(input.supplierSku).slice(0, 160) : item.sku;
-      const listPrice = this.nonnegativePrice(input.listPrice);
-      const discountPercent = this.discount(input.discountPercent);
       const existing = await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true },
+        select: { offerId: true, catalogItemId: true, supplierSku: true, listPrice: true, discountPercent: true, actualPrice: true },
       });
-      if (existing) {
-        const numeric = (value: unknown) => value == null ? null : Number(value);
-        if (!existing.catalogItemId && existing.supplierSku === supplierSku &&
-            numeric(existing.listPrice) === listPrice && numeric(existing.discountPercent) === discountPercent &&
-            existing.actualPrice == null) return { itemId, offerId: existing.offerId };
-        throw new BadRequestException('Контрагент уже связан с позицией. Откройте его мини-карту.');
-      }
+      const userInput = Object.fromEntries(['supplierSku','listPrice','discountPercent'].filter(key=>key in input).map(key=>[key,input[key]]));
+      const proposed = await planProfessionalPurchaseOrder('supplier-catalog-edit', {
+        operation: 'manual-offer', input: userInput, existing, stock: { sku: item.sku, packageQuantity: item.packageQuantity },
+      });
+      if (proposed.reuse === true && existing) return { itemId, offerId: existing.offerId };
+      const fields = proposed.offer;
+      if (existing || !fields || typeof fields.supplierSku !== 'string' || fields.actualPrice !== null ||
+        ['listPrice','discountPercent','unitsPerOffer'].some(key=>fields[key]!==null && (!Number.isFinite(fields[key]) || fields[key]<0)))
+        throw new BadRequestException('Некорректный план ручного предложения.');
       const offerId = randomUUID();
       await tx.inventorySupplierOffer.create({
         data: { tenantId, inventoryItemId: item.id, offerId, supplier: company.name,
-          counterpartyId: id, supplierSku, listPrice, discountPercent, actualPrice: null,
-          unitsPerOffer: item.packageQuantity, isActive: true },
+          counterpartyId: id, supplierSku: fields.supplierSku, listPrice: fields.listPrice, discountPercent: fields.discountPercent,
+          actualPrice: null, unitsPerOffer: fields.unitsPerOffer, isActive: true },
       });
       return { itemId, offerId };
-    });
+    }, { timeout: 15000 });
   }
 
   async link(tenantId: string, id: string, rowId: string, itemId: string, requestedUnits?: number, code?: string) {
