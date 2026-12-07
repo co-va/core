@@ -314,6 +314,37 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.equal(uiStockSaved.data.consumablesPosted,false);
 
     assert.deepEqual((await editDocs()).filter(l=>l.direction==='IN').map(l=>[Number(l.quantity),l.containerDelta]),[[170,2]]);
+
+    const salePayRecord='visit-mixed-wallet';
+    await db.record.create({data:{tenantId:tenant.id,recordId:salePayRecord,data:{id:salePayRecord,
+      person:{key:personKey},date:visitDate,from:'12:00',to:'13:00',
+      procedures:[{id:'cut',name:'Стрижка',cost:1200}]}}});
+    const salePayEdit=saleUrl.replace('/'+saleRecord+'/','/'+salePayRecord+'/');
+    const saleSaved=await fetch(salePayEdit,{method:'PUT',headers,body:JSON.stringify({products:[{
+      id:retailId,inventoryItemId:retailId,name:'Товар',unit:'шт.',quantity:1,cost:300,
+    }]})});
+    assert.equal(saleSaved.status,200,await saleSaved.clone().text());
+    const mixedCount=()=>db.inventoryMovement.count({where:{tenantId:tenant.id,sourceId:salePayRecord,sourceType:'record-sale'}});
+    assert.equal(await mixedCount(),1);
+    const mixedUrl=url.split('/finance/')[0]+'/finance/journal-cash/'+salePayRecord;
+    const mixedCharge=await fetch(mixedUrl,{method:'POST',headers,body:JSON.stringify(chargeBody(1500))});
+    assert.equal(mixedCharge.status,200,await mixedCharge.clone().text());
+    const mixedReceipt=await mixedCharge.json();
+    assert.equal(mixedReceipt.due,0);
+    const storedMixed=await db.financeOperation.findUniqueOrThrow({where:{tenantId_operationId:{
+      tenantId:tenant.id,operationId:mixedReceipt.operationId}}});
+    assert.deepEqual(storedMixed.data.positionMovements.map(p=>[p.positionType,p.route,p.amount]),[
+      ['procedure','SERVICE_REVENUE',1200],['product','PRODUCT_REVENUE',300],
+    ]);
+    const mixedRefund=await fetch(mixedUrl+'/refunds/'+encodeURIComponent(mixedReceipt.operationId),{method:'POST',headers,
+      body:JSON.stringify({requestId:randomUUID(),amount:1500,walletId:'cash',occurredAt:now.toISOString(),reason:'Test mixed'})});
+    assert.equal(mixedRefund.status,200,await mixedRefund.clone().text());
+    const storedRefund=await db.financeOperation.findUniqueOrThrow({where:{tenantId_operationId:{
+      tenantId:tenant.id,operationId:(await mixedRefund.json()).operationId}}});
+    assert.deepEqual(storedRefund.data.positionMovements.map(p=>[p.positionType,p.route,p.amount]),[
+      ['procedure','SERVICE_REFUND',1200],['product','PRODUCT_REFUND',300],
+    ]);
+    assert.equal(await mixedCount(),1,'Money refund is not a physical return');
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
     await api.close();
