@@ -1,7 +1,7 @@
 import { planProfessionalCashComponents,
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
   planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
-  planProfessionalSpecialFinance,
+  planProfessionalSpecialFinance, planProfessionalRepricedSettlement,
 } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -9,7 +9,6 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
-import { calculateSettlement as calculateCanonicalSettlement, repriceSettlement as repriceCanonicalSettlement } from '../../../core/finance/rules.js';
 import {
   closeDepositForRefund,
   consumeDepositAllocations,
@@ -132,7 +131,7 @@ function validSettlement(value: unknown) {
   return settlement.items.length > 0 || settlement.planTotal > 0 ? settlement : null;
 }
 
-function canonicalSettlementInput(value: unknown, pricePercent: number) {
+async function canonicalSettlementInput(value: unknown, pricePercent: number) {
   const requested = validSettlement(value);
   if (!requested) throw new BadRequestException('У оплаты отсутствует расчёт');
   const items = requested.items.map((item) => ({
@@ -142,7 +141,7 @@ function canonicalSettlementInput(value: unknown, pricePercent: number) {
     planAmount: undefined,
     correctedPrice: undefined,
   }));
-  return calculateCanonicalSettlement(items, { pricePercent });
+  return planProfessionalRepricedSettlement('calculate',items,pricePercent);
 }
 
 function allocationsValue(value: unknown) {
@@ -373,7 +372,7 @@ export class FinanceService {
   }
 
   repriceSettlement(items: JsonObject[], current: unknown, pricePercent: unknown = 0) {
-    return repriceCanonicalSettlement(items, current, { pricePercent });
+    return planProfessionalRepricedSettlement('reprice',items,pricePercent,current);
   }
 
   private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
@@ -1162,7 +1161,7 @@ export class FinanceService {
     const occurredAt = requiredOccurredAt(input.occurredAt);
     await this.serializable(async (tx) => {
       const condition = await resolvePersonPricePercent(tx, tenantId, input.person, occurredAt);
-      const settlement = canonicalSettlementInput(requestedSettlement, condition.percent);
+      const settlement = await canonicalSettlementInput(requestedSettlement, condition.percent);
       const paid = Math.max(0, await this.serviceNet(tx, tenantId, source.type, source.id));
       const due = Math.max(0, money(settlement.planTotal - paid));
       if (serviceAmount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
@@ -1189,7 +1188,7 @@ export class FinanceService {
   async importRecordSettlement(tenantId: string, recordId: string, procedures: JsonObject[], tx: Prisma.TransactionClient) {
     // Actual work price and historical catalog price are independent input facts.
     if (!procedures.length || procedures.some(item => item.cost == null || item.cost === '')) return;
-    const settlement = this.calculateSettlement(procedures.map(item => ({ ...item, sourceType: 'procedure', sourceId: item.id })), 0);
+    const settlement = await this.calculateSettlement(procedures.map(item => ({ ...item, sourceType: 'procedure', sourceId: item.id })), 0);
     await this.saveSettlementWith(tx, tenantId, 'record', recordId, settlement);
   }
 
