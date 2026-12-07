@@ -4,7 +4,6 @@ import { readProfessionalRecordStockFacts } from '../inventory/professional-reco
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
-import { calculateSettlement as calculateCanonicalSettlement } from '../../../core/finance/rules.js';
 import { PrismaService } from '../prisma.service';
 import {
   consumeDepositAllocations,
@@ -25,6 +24,7 @@ import {
   planProfessionalPaymentFunding,
   planProfessionalPaymentRefund,
   planProfessionalSettlementExecution,
+  planProfessionalCanonicalSettlement,
 } from './professional-payment-plan';
 import { splitCashByComponent } from './position-movements';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
@@ -36,9 +36,6 @@ function objectValue(value: unknown): JsonObject {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};
 }
 
-function arrayValue(value: unknown): any[] {
-  return Array.isArray(value) ? value : [];
-}
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
@@ -61,9 +58,6 @@ function money(value: unknown) {
   return Math.round(Math.max(0, numberValue(value)) * 100) / 100;
 }
 
-function percent(value: unknown) {
-  return Math.max(0, Math.min(100, numberValue(value)));
-}
 
 function requiredOccurredAt(value: unknown) {
   const raw = text(value);
@@ -88,29 +82,6 @@ function personKey(value: unknown) {
   return text(person.key ?? person.personKey ?? person.id);
 }
 
-function canonicalSettlementInput(value: unknown, pricePercent: number) {
-  const source = objectValue(value);
-  const rows = arrayValue(source.items);
-  if (!rows.length) throw new BadRequestException('У оплаты отсутствует расчёт');
-  const items = rows.map((value) => {
-    const row = objectValue(value);
-    const price = money(row.price ?? row.cost);
-    const correctionModeValue = text(row.correctionMode);
-    const correctionMode = ['percent', 'money', 'none'].includes(correctionModeValue) ? correctionModeValue : 'none';
-    const correctionPercent = percent(row.correctionPercent);
-    const correctionMoney = Math.min(price, money(row.correctionMoney));
-    return {
-      sourceType: text(row.sourceType) || 'procedure',
-      sourceId: text(row.sourceId ?? row.id),
-      name: text(row.name),
-      price,
-      correctionMode,
-      correctionPercent,
-      correctionMoney,
-    };
-  });
-  return calculateCanonicalSettlement(items, { pricePercent });
-}
 
 function splitCashComponents(allocations: JsonObject[], serviceAmount: number, tips: number) {
   const entries=splitCashByComponent(allocations,serviceAmount,tips);
@@ -275,7 +246,7 @@ export class PaymentSettlementService {
       } else {
         condition = await resolvePersonPricePercent(tx, tenantId, person, occurredAt);
       }
-      const settlement = canonicalSettlementInput(input.settlement, condition.percent);
+      const settlement = await planProfessionalCanonicalSettlement(input.settlement, condition.percent);
       const paid = await this.serviceNet(tx, tenantId, source);
       const account = personalAccountAmount > 0 ? await personalAccountPaymentFacts(tx, tenantId, ownerKey) : null;
       const plan = await planProfessionalSettlementExecution({
@@ -475,7 +446,7 @@ export class PaymentSettlementService {
       if (input.finalizeDebt === true && ownerKey) {
         const settlement = objectValue(paymentData.settlement);
         const net = await this.serviceNet(tx, tenantId, { type: payment.sourceType, id: payment.sourceId });
-        const due = Math.max(0, money(settlement.planTotal - net));
+        const { remainingDue:due } = await planProfessionalSettlementExecution({ planTotal:settlement.planTotal, paid:net, occurredAt });
         await syncPersonalAccountDebt(tx, {
           tenantId,
           personKey: ownerKey,
