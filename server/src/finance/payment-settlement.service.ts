@@ -20,7 +20,6 @@ import {
 import { FinanceService } from './finance.service';
 import { splitCashByComponent } from './position-movements';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
-import { InventoryService } from '../inventory/inventory.service';
 
 type JsonObject = Record<string, any>;
 type Source = { type: string; id: string };
@@ -144,7 +143,6 @@ export class PaymentSettlementService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly finance: FinanceService,
-    private readonly inventory: InventoryService,
   ) {}
 
   private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
@@ -371,11 +369,8 @@ export class PaymentSettlementService {
         const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
         const record = objectValue(row?.data);
         if (row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
-          if(persistRecipe)await persistRecipe(tx,source.id);
-          else {
-            await this.inventory.syncRecordConsumptionInTx(tx,tenantId,record,record.consumableTemplates,true);
-            await tx.record.update({where:{id:row.id},data:{data:json({...record,consumablesPosted:true})}});
-          }
+          if (!persistRecipe) throw new ConflictException('Оплата с расходниками проводится через Professional.');
+          await persistRecipe(tx,source.id);
         }
       }
       await this.saveSettlement(tx, tenantId, source, settlement);
