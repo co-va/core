@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
-const {projectPositionMovements,splitCashByComponent,detailDepositPositionComponents}=await import('data:text/javascript;base64,'+Buffer.from(stripTypeScriptTypes(readFileSync(new URL('../server/src/finance/position-movements.ts',import.meta.url),'utf8'))).toString('base64'));
+import { importProfessional } from './warehouse-planner-fixture.mjs';
+const { splitCashByComponent } = await importProfessional('backend/finance/cash-component-plan.mjs');
+const {projectPositionMovements,detailDepositPositionComponents}=await import('data:text/javascript;base64,'+Buffer.from(stripTypeScriptTypes(readFileSync(new URL('../server/src/finance/position-movements.ts',import.meta.url),'utf8'))).toString('base64'));
 const item=(id,name,amount,type='procedure')=>({sourceId:id,sourceType:type,name,planAmount:amount});
 const invoice=[item('hair','Стрижка',4000),item('colour','Окрашивание',8000),item('product','Товар',6000,'product')];
 const op=(id,n,items,serviceAmount,more={})=>({id,operationId:id,sourceType:'record',sourceId:'visit',kind:'payment',status:'completed',createdAt:n,occurredAt:n,data:{settlement:{items},serviceAmount,tips:0,...more}});
