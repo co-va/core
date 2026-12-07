@@ -36,9 +36,6 @@ type PreparedLine = {
   note: string;
 };
 
-const OUT_KINDS = new Set(['CONSUMPTION', 'SALE', 'WRITE_OFF', 'SUPPLIER_RETURN']);
-const IN_KINDS = new Set(['RECEIPT', 'RETURN']);
-const MOVEMENT_KINDS = new Set([...OUT_KINDS, ...IN_KINDS, 'ADJUSTMENT', 'CORRECTION']);
 const EPSILON = 0.000001;
 
 function objectValue(value: unknown): AnyRecord {
@@ -66,11 +63,6 @@ function nullableNonNegative(value: unknown): number | null {
   if (value == null || value === '') return null;
   const parsed = numberValue(value, NaN);
   return Number.isFinite(parsed) ? Math.max(0, parsed) : null;
-}
-
-function nullablePercent(value: unknown): number | null {
-  const parsed = nullableNonNegative(value);
-  return parsed == null ? null : Math.min(100, parsed);
 }
 
 function optionalOfferAmount(value: unknown, label: string, maximum = Infinity): number | null {
@@ -115,42 +107,6 @@ function dateValue(value: unknown, fallback = new Date()): Date {
   return Number.isNaN(parsed.getTime()) ? fallback : parsed;
 }
 
-function movementDirection(kind: string, quantity: number, explicit = ''): 'IN' | 'OUT' {
-  if (explicit === 'IN' || explicit === 'OUT') return explicit;
-  if (IN_KINDS.has(kind)) return 'IN';
-  if (OUT_KINDS.has(kind)) return 'OUT';
-  return quantity < 0 ? 'OUT' : 'IN';
-}
-
-function normalizedMovementLines(kind: string, value: unknown): PreparedLine[] {
-  const rows = Array.isArray(value) ? value : [];
-  return rows.map((raw) => {
-    const row = objectValue(raw);
-    const signed = numberValue(row.quantity, 0);
-    const direction = movementDirection(kind, signed, text(row.direction).toUpperCase());
-    return {
-      itemId: text(row.itemId),
-      quantity: Math.abs(signed),
-      storageLocationId: text(row.storageLocationId) || PRIMARY_STORAGE,
-      quantityUnit: text(row.quantityUnit),
-      direction,
-      unitCost: nullableNonNegative(row.unitCost ?? row.actualPrice),
-      expectedQuantity: nullableNonNegative(row.expectedQuantity),
-      actualQuantity: nullableNonNegative(row.actualQuantity),
-      containerDelta: optionalContainerInteger(row.containerDelta, 'Изменение тюбиков', false),
-      expectedContainerCount: optionalContainerInteger(row.expectedContainerCount, 'Учётные тюбики'),
-      actualContainerCount: optionalContainerInteger(row.actualContainerCount, 'Фактические тюбики'),
-      supplier: optionalText(row.supplier),
-      offerId: text(row.offerId),
-      listPrice: nullableNonNegative(row.listPrice),
-      discountPercent: nullablePercent(row.discountPercent),
-      note: optionalText(row.note),
-    };
-  }).filter((row) => row.itemId && (row.quantity > 0
-    || row.containerDelta !== null && row.containerDelta !== 0
-    || kind === 'ADJUSTMENT' && row.actualContainerCount !== null));
-}
-
 function optionalUsageUnit(value: unknown): string | null {
   if (value == null || value === '') return null;
   const unit = canonicalInventoryUnit(value);
@@ -168,30 +124,6 @@ function optionalDate(value: unknown, title: string): Date | null {
   if (Number.isNaN(result.getTime())) throw new BadRequestException(title + ': неверная дата.');
   return result;
 }
-function applyMovementQuantityUnits(lines: PreparedLine[], items: AnyRecord[]) {
-  const byId = new Map(items.map(item => [item.itemId, item]));
-  for (const line of lines) {
-    if (!line.quantityUnit) continue;
-    const item = byId.get(line.itemId);
-    if (!item) throw new BadRequestException('Продукт не найден: ' + line.itemId);
-    try {
-      const unit = canonicalInventoryUnit(line.quantityUnit);
-      line.quantity = stockQuantityForUnit({
-        unit: item.unit, receiptUnit: item.receiptUnit,
-        packageQuantity: item.packageQuantity,
-        netPackageWeight: item.grossWeight != null
-          ? decimalNumber(item.grossWeight) - decimalNumber(item.tareWeight) : null,
-        nominalQuantity: item.nominalQuantity, nominalUnit: item.nominalUnit,
-        conversionRules: item.conversionRules,
-      }, line.quantity, line.quantityUnit);
-      if (unit === 'шт.' && canonicalInventoryUnit(item.unit) === 'шт.' && !Number.isSafeInteger(line.quantity))
-        throw new Error('Количество штук должно быть целым');
-    } catch (error) {
-      throw new BadRequestException(String(error instanceof Error ? error.message : error));
-    }
-  }
-}
-
 function decimalNumber(value: unknown): number {
   const parsed = Number(value ?? 0);
   return Number.isFinite(parsed) ? parsed : 0;
@@ -2230,12 +2162,15 @@ export class InventoryService {
       throw new BadRequestException('Физическую инвентаризацию корректируйте новой инвентаризацией.');
     }
 
-    const desired = normalizedMovementLines(original.kind, source.lines);
-    if (!desired.length) throw new BadRequestException('В корректировке нет позиций');
+    const requestedIds=[...new Set((Array.isArray(source.lines)?source.lines:[]).map((row:AnyRecord)=>text(row.itemId)).filter(Boolean))];
     const desiredItems = await this.prisma.inventoryItem.findMany({
-      where: { tenantId, itemId: { in: desired.map(line => line.itemId) }, archivedAt: null },
+      where:{tenantId,itemId:{in:requestedIds},archivedAt:null},
+      select:{itemId:true,unit:true,receiptUnit:true,grossWeight:true,tareWeight:true,
+        packageQuantity:true,nominalQuantity:true,nominalUnit:true,conversionRules:true,containerCount:true},
     });
-    applyMovementQuantityUnits(desired, desiredItems as AnyRecord[]);
+    const planned=await planProfessionalPurchaseOrder('physical-movement',{kind:original.kind,rows:source.lines,items:desiredItems,normalizeOnly:true});
+    const desired=planned.lines as PreparedLine[];
+    if(!Array.isArray(desired)||!desired.length)throw new BadRequestException('В корректировке нет позиций');
 
     const currentByItem = new Map<string, { signed: number; unitCost: number; containers: number }>();
     (original.lines as AnyRecord[]).forEach((line) => {
@@ -2569,29 +2504,29 @@ export class InventoryService {
     if (text(raw.sourceType) === 'record-consumption' && !options.allowRecordConsumption)
       throw new BadRequestException('Расход изменяется в записи.');
     const kind = text(raw.kind).toUpperCase();
-    if (!MOVEMENT_KINDS.has(kind)) throw new BadRequestException('Неизвестный тип складского движения');
-    const lines = normalizedMovementLines(kind, raw.lines);
-    if (!lines.length) throw new BadRequestException('Добавьте хотя бы одну позицию');
-
-    const requestedIds = [...new Set(lines.map((line) => line.itemId))];
-    const items = await tx.inventoryItem.findMany({
-      where: { tenantId, itemId: { in: requestedIds },
-        // Allow an original record sale to be returned after product archiving.
-        ...((options.allowRecordSale && kind === 'RETURN') || (options.allowRecordConsumption && kind === 'CORRECTION') ? {} : { archivedAt: null }) },
+    const requestedIds=[...new Set<string>((Array.isArray(raw.lines)?raw.lines:[]).map((row:AnyRecord)=>text(row.itemId)).filter(Boolean))];
+    const scope={tenantId,itemId:{in:requestedIds},
+      ...((options.allowRecordSale&&kind==='RETURN')||(options.allowRecordConsumption&&kind==='CORRECTION')?{}:{archivedAt:null})};
+    const initial=await tx.inventoryItem.findMany({where:scope,select:{id:true},orderBy:{id:'asc'}});
+    for(const row of initial)await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id=${row.id} AND "tenantId"=${tenantId} FOR UPDATE`;
+    const items=await tx.inventoryItem.findMany({where:scope});
+    const itemById=new Map<string,AnyRecord>(items.map((item:AnyRecord)=>[item.itemId,item]));
+    const plan=await planProfessionalPurchaseOrder('physical-movement',{
+      kind,rows:raw.lines,items:items.map((item:AnyRecord)=>({itemId:item.itemId,unit:item.unit,receiptUnit:item.receiptUnit,
+        grossWeight:item.grossWeight,tareWeight:item.tareWeight,packageQuantity:item.packageQuantity,nominalQuantity:item.nominalQuantity,
+        nominalUnit:item.nominalUnit,conversionRules:item.conversionRules,containerCount:item.containerCount})),
     });
-    const itemById = new Map((items as AnyRecord[]).map((item) => [item.itemId, item]));
-    if (itemById.size !== requestedIds.length) throw new BadRequestException('Одна из позиций склада не найдена');
-    const pricedConsumption = kind === 'CONSUMPTION' && !raw.historicalTransfer;
-    if (pricedConsumption) {
-      // Serialize new allocations and read the rate after the item lock.
-      for (const item of [...items].sort((a: AnyRecord, b: AnyRecord) => String(a.itemId).localeCompare(String(b.itemId)))) {
-        await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${item.id} AND "tenantId" = ${tenantId} FOR UPDATE`;
-      }
-      const refreshed = await tx.inventoryItem.findMany({ where: { tenantId, itemId: { in: requestedIds }, archivedAt: null } });
-      if (refreshed.length !== requestedIds.length) throw new BadRequestException('Одна из позиций склада не найдена');
-      for (const item of refreshed) itemById.set(item.itemId, item);
+    if(!Array.isArray(plan.lines)||!plan.lines.length)throw new BadRequestException('Добавьте хотя бы одну позицию');
+    const lines: Array<PreparedLine & { beforeContainers:number|null; nextContainers:number|null;plannedContainerDelta:number|null }> = plan.lines;
+    for(const line of lines){
+      if(!line||!itemById.has(line.itemId)||!['IN','OUT'].includes(line.direction)||
+        !Number.isFinite(line.quantity)||line.quantity<0||!text(line.storageLocationId)||
+        (line.unitCost!==null&&(!Number.isFinite(line.unitCost)||line.unitCost<0))||
+        (line.nextContainers!==null&&(!Number.isSafeInteger(line.nextContainers)||line.nextContainers<0))||
+        (line.plannedContainerDelta!==null&&!Number.isSafeInteger(line.plannedContainerDelta)))
+        throw new BadRequestException('Некорректный план движения.');
     }
-    applyMovementQuantityUnits(lines, items as AnyRecord[]);
+    const pricedConsumption=kind==='CONSUMPTION'&&!raw.historicalTransfer;
     await this.assertStorageLocations(tx, tenantId, lines.map((line) => line.storageLocationId));
     // Protect named locations against negative stock, including multiple lines
     // for the same item in one movement. Legacy primary behaviour is unchanged.
@@ -2660,37 +2595,15 @@ export class InventoryService {
     for (let position = 0; position < lines.length; position += 1) {
       const line = lines[position];
       const item = itemById.get(line.itemId) as AnyRecord;
-      // Count is a separately audited physical dimension. For an unknown legacy
-      // count, a delta alone must never invent a total number of containers.
-      const beforeContainers = item.containerCount == null ? null : Number(item.containerCount);
-      let nextContainers = beforeContainers;
-      let containerDelta = line.containerDelta;
-      if (containerDelta !== null && line.actualContainerCount === null) {
-        if (kind === 'RECEIPT' && containerDelta < 0) throw new BadRequestException('Приход не может уменьшать число тюбиков.');
-        if (['CONSUMPTION', 'SALE', 'WRITE_OFF'].includes(kind) && containerDelta > 0)
-          throw new BadRequestException('Расход не может увеличивать число тюбиков.');
+      const beforeContainers=item.containerCount==null?null:Number(item.containerCount);
+      if(beforeContainers!==line.beforeContainers)
+        throw new BadRequestException('Количество тюбиков изменилось. Повторите операцию.');
+      if(line.nextContainers!==beforeContainers){
+        await tx.inventoryItem.update({where:{id:item.id},data:{containerCount:line.nextContainers}});
+        item.containerCount=line.nextContainers;
       }
-      if (kind === 'ADJUSTMENT' && line.actualContainerCount !== null) {
-        if (line.expectedContainerCount !== beforeContainers)
-          throw new BadRequestException('Количество тюбиков изменилось. Повторите инвентаризацию.');
-        nextContainers = line.actualContainerCount;
-        containerDelta = beforeContainers === null ? null : nextContainers - beforeContainers;
-      } else if (line.actualContainerCount !== null) {
-        throw new BadRequestException('Фактическое число тюбиков задаётся только инвентаризацией.');
-      } else if (containerDelta !== null && beforeContainers !== null) {
-        nextContainers = beforeContainers + containerDelta;
-        if (nextContainers < 0) throw new BadRequestException('Нельзя списать больше тюбиков, чем числится.');
-      }
-      if (nextContainers !== beforeContainers) {
-        await tx.inventoryItem.update({ where: { id: item.id }, data: { containerCount: nextContainers } });
-        item.containerCount = nextContainers;
-      }
-      const physical = {
-        containerDelta,
-        expectedContainerCount: kind === 'ADJUSTMENT' && line.actualContainerCount !== null
-          ? beforeContainers : line.expectedContainerCount,
-        actualContainerCount: line.actualContainerCount,
-      };
+      const physical={containerDelta:line.plannedContainerDelta,expectedContainerCount:line.expectedContainerCount,
+        actualContainerCount:line.actualContainerCount};
       if (line.quantity === 0) {
         // Tube-only stocktake changes no mass, lot, purchase cost, or allocation.
         await tx.inventoryMovementLine.create({ data: {
