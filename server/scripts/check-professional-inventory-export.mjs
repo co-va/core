@@ -18,7 +18,9 @@ const { InventoryService } = require('../dist/inventory/inventory.service.js');
 const { InventoryOrderExportService } = require('../dist/inventory/inventory-order-export.service.js');
 const { InventoryCriteriaService } = require('../dist/inventory/inventory-criteria.service.js');
 const { InventoryCriteriaRecoveryService } = require('../dist/inventory/inventory-criteria-recovery.service.js');
-const { createProfessionalBackend } = await import(pathToFileURL(resolve(process.argv[2] || './professional-candidate/backend/server.mjs')).href);
+const candidateEntry = resolve(process.argv[2] || './professional-candidate/backend/server.mjs');
+const { createProfessionalBackend } = await import(pathToFileURL(candidateEntry).href);
+const { resolveInventoryPurchaseDisplay } = await import(pathToFileURL(resolve(candidateEntry,'../../core/inventory/data.js')).href);
 
 const prisma = new PrismaClient();
 const jwt = new JwtService({ secret: 'isolated-paired-export-smoke-' + randomUUID() });
@@ -97,6 +99,15 @@ try {
   const rawResponse=await fetch(rawUrl,auth);
   assert.equal(rawResponse.status,200);
   const stockFacts=await rawResponse.json();
+  const snapshotResponse=await fetch(coreOrigin+'/inventory',auth);
+  assert.equal(snapshotResponse.status,200);
+  const card=(await snapshotResponse.json()).items.find(row=>row.itemId==='11N');
+  assert.equal(card.referencePrice,1075.25);
+  assert.equal(card.baseUnitPrice,12.3592);
+  assert.ok(['basePrice','basePriceSource','primarySupplier'].every(key=>!Object.hasOwn(card,key)),
+    'Core snapshot must not choose the card purchase quote');
+  const projected=resolveInventoryPurchaseDisplay(card);
+  assert.deepEqual([projected.basePrice,projected.basePriceSource,projected.baseUnitPrice],[1075.25,'reference',12.3592]);
   assert.equal(stockFacts.item.unit,'г');
   assert.equal(stockFacts.item.receiptUnit,'шт.');
   assert.equal(Number(stockFacts.item.grossWeight),107);
