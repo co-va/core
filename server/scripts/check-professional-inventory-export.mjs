@@ -108,6 +108,10 @@ try {
     'Core snapshot must not choose the card purchase quote');
   const projected=resolveInventoryPurchaseDisplay(card);
   assert.deepEqual([projected.basePrice,projected.basePriceSource,projected.baseUnitPrice],[1075.25,'reference',12.3592]);
+  const changedQuote={...card,primaryOfferId:'linked',supplierOffers:[{offerId:'linked',effectivePrice:9999}]};
+  assert.equal(resolveInventoryPurchaseDisplay(changedQuote).baseUnitPrice,12.3592,'A new quote does not recalculate the persisted rate on read');
+  assert.equal(resolveInventoryPurchaseDisplay({...changedQuote,baseUnitPrice:null}).baseUnitPrice,null);
+  assert.equal(resolveInventoryPurchaseDisplay({...changedQuote,baseUnitPrice:0}).baseUnitPrice,0);
   assert.equal(stockFacts.item.unit,'г');
   assert.equal(stockFacts.item.receiptUnit,'шт.');
   assert.equal(Number(stockFacts.item.grossWeight),107);
