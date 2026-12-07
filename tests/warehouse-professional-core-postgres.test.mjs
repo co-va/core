@@ -47,7 +47,7 @@ test('warehouse moves through the published Core HTTP contract using only the pa
         {provide:InventoryCounterpartyService,useValue:new InventoryCounterpartyService(db,{resolveCapability:async()=>({enabled:true})})},
         {provide:InventoryCriteriaService,useValue:criteria},
         {provide:InventoryCriteriaRecoveryService,useValue:{}},
-        {provide:InventoryOrderExportService,useValue:{}},
+        {provide:InventoryOrderExportService,useValue:new InventoryOrderExportService(db)},
       ],
     }).overrideGuard(JwtAuthGuard).useValue({canActivate(context) {
       const request=context.switchToHttp().getRequest();
@@ -59,13 +59,19 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     await core.listen(0,'127.0.0.1');
     const endpoint=await core.getUrl();
     const {startProfessionalBackend}=await import(pathToFileURL(join(pro,'backend/server.mjs')).href);
-    professional=await startProfessionalBackend({port:0});
+    professional=await startProfessionalBackend({port:0,coreOrigin:endpoint});
     const host='http://127.0.0.1:'+professional.address().port;
     let down=null;
     const requests=[];
     globalThis.fetch=(input,init)=>{
       const url=String(input),prefix='https://prof.va-tools.ru/api/professional/inventory/';
       if(!url.startsWith(prefix))return actualFetch(input,init);
+      if(url.includes('/orders/')&&url.includes('/export/')) {
+        requests.push('order-export');
+        assert.equal(new Headers(init.headers).get('authorization'),'Bearer '+fixtureToken);
+        assert.equal(init.redirect,'error');
+        return actualFetch(host+'/inventory/'+url.slice(prefix.length),init);
+      }
       const body=JSON.parse(init.body);
       requests.push(body.intent);
       assert.equal(init.redirect,'error');
@@ -107,6 +113,26 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     await call('POST','/orders',{lines:products(2)});
     let order=await find(), orderPath='/orders/'+order.orderId;
     assert.deepEqual(order.lines.map(x=>[x.name,x.offerId,x.packages,Number(x.packPrice),x.sku]),[['Краситель',offerId,2,765,'OLD']]);
+    const csvScope=await call('GET',orderPath+'/export-data');
+    assert.deepEqual(csvScope.lines,[{article:'OLD',name:'Краситель',packages:2}]);
+    for(const format of ['xlsx','pdf']){
+      const response=await actualFetch(endpoint+'/inventory'+orderPath+'/export/'+format,{
+        headers:{authorization:'Bearer '+fixtureToken},
+      });
+      assert.equal(response.status,200,await response.clone().text());
+      assert.equal(response.headers.get('cache-control'),'private, no-store');
+      const bytes=Buffer.from(await response.arrayBuffer());
+      if(format==='pdf')assert.equal(bytes.subarray(0,5).toString(),'%PDF-');
+      else {
+        const workbook=new ExcelJS.Workbook();
+        await workbook.xlsx.load(bytes);
+        const sheet=workbook.getWorksheet('Заказ');
+        assert.equal(sheet.getCell('A2').value,'OLD');
+        assert.equal(sheet.getCell('B2').value,'Краситель');
+        assert.equal(sheet.getCell('C2').value,2);
+        assert.equal(sheet.columnCount,3,'Export must not leak stock or prices');
+      }
+    }
     await call('POST',orderPath+'/counterparty',{counterpartyId:party});
     await call('PUT',orderPath,{supplier:'Поставка',note:'Проверка',lines:products(3)});
     await call('PUT',orderPath,{supplier:'Другой',lines:products(3)},/Поставщик не соответствует/);
@@ -237,7 +263,7 @@ test('warehouse moves through the published Core HTTP contract using only the pa
 
     for(const expected of ['stock-card','stock-ranks','stock-supplier-offer','purchase-order-change','lines','supplier','pay','receipt',
         'return','lot-rebuild','warehouse-timeline','stock-targets','storage-location','transfer','inventory-criteria',
-        'catalog-file','catalog-link','catalog-period','supplier-catalog-date','supplier-catalog-prices-read','supplier-catalog-edit'])
+        'order-export','catalog-file','catalog-link','catalog-period','supplier-catalog-date','supplier-catalog-prices-read','supplier-catalog-edit'])
       assert.ok(requests.includes(expected),'Missing Professional decision: '+expected);
   } finally {
     worker?.onModuleDestroy();

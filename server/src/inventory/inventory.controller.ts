@@ -222,6 +222,11 @@ export class InventoryController {
   }
 
   // Download/share only a saved, tenant-owned supplier document.
+  @Get('orders/:orderId/export-data')
+  orderExportData(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string) {
+    return this.documents.supplierDocument(request.auth!.tenantId, orderId);
+  }
+
   @Get('orders/:orderId/export/:format')
   async exportOrder(
     @Req() request: AuthenticatedRequest,
@@ -229,19 +234,13 @@ export class InventoryController {
     @Param('format') format: string,
     @Res() response: import('express').Response,
   ) {
-    if (format !== 'pdf' && format !== 'xlsx') {
-      throw new BadRequestException('Формат: PDF или Excel');
-    }
-    const order = await this.documents.supplierDocument(request.auth!.tenantId, orderId);
-    const bytes = format === 'pdf'
-      ? await this.documents.pdf(order)
-      : await this.documents.excel(order);
-    const label = String(orderId).replaceAll('-', '').slice(0, 12).toUpperCase();
-    response.setHeader('Content-Type', format === 'pdf' ? 'application/pdf'
-      : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    if (format !== 'pdf' && format !== 'xlsx') throw new BadRequestException('Формат: PDF или Excel');
+    const file = await this.documents.download(orderId, format, request.get('authorization'));
+    const label = String(orderId).replaceAll('-', '').slice(0, 12).toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+    response.setHeader('Content-Type', file.contentType);
     response.setHeader('Content-Disposition', `attachment; filename="zakaz_${label}.${format}"`);
     response.setHeader('Cache-Control', 'private, no-store');
-    response.send(bytes);
+    response.send(file.bytes);
   }
 
   @Post('orders/:orderId/pay')

@@ -78,6 +78,7 @@ jobs:
             tests/inventory-receipt-supplier-runtime.test.mjs \
             tests/inventory-package-units.test.mjs \
             tests/inventory-universal-card.test.mjs \
+            tests/inventory-order-export.test.mjs \
             tests/inventory-purchase-orders.test.mjs \
             tests/inventory-position-order.test.mjs \
             tests/inventory-counterparty-catalog.test.mjs \
