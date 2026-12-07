@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: 02ff0f0d3be1899471ce91ea5df5987b9dd28bd3
+      PROFESSIONAL_CANDIDATE_SHA: 4ac938807d9d3759a60d145f43599e39c8a8d52d
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,6 +29,7 @@ jobs:
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
           test "$(git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" rev-parse HEAD)" = "$PROFESSIONAL_CANDIDATE_SHA"
       - name: Build both complete warehouse candidates
+        id: paired-build
         shell: bash
         run: |
           set -euo pipefail
@@ -40,12 +41,15 @@ jobs:
         run: |
           set -euo pipefail
           cd "$PROFESSIONAL_PAYMENT_TEST_ROOT"
+          failed=0
           for test in scripts/ci/*.mjs; do
             echo "::group::$test"
-            node "$test"
+            if ! node "$test"; then failed=1; fi
             echo "::endgroup::"
           done
+          exit "$failed"
       - name: Apply migrations and verify the whole paired warehouse flow on isolated PostgreSQL
+        if: always() && steps.paired-build.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail

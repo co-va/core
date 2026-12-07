@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-warehouse-fixture"
-          sha="02ff0f0d3be1899471ce91ea5df5987b9dd28bd3"
+          sha="4ac938807d9d3759a60d145f43599e39c8a8d52d"
           git init -q "$fixture"
           git -C "$fixture" fetch --no-tags --depth=1 https://github.com/co-va/professional.git "$sha"
           git -C "$fixture" checkout --detach -q FETCH_HEAD
