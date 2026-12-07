@@ -2,7 +2,7 @@ import { planProfessionalCashComponents,
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
   planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
   planProfessionalSpecialFinance, planProfessionalRepricedSettlement, planProfessionalStoredSettlement,
-  planProfessionalDepositDiscountPayment, planProfessionalDepositDiscountRefund,
+  planProfessionalDepositDiscountPayment, planProfessionalDepositDiscountRefund, planProfessionalImportedFinance,
 } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -222,17 +222,13 @@ export class FinanceService {
     const paid=objectValue(payment.data);
     if(depositAllocationsValue(paid.depositAllocations).length)
       throw new BadRequestException('Возврат депозита загрузите в разделе «Депозиты»');
-    const amount=money(input.financeAmount),tips=money(input.tips);
-    if(amount<=0||tips>amount)throw new BadRequestException('Проверьте сумму возврата и чаевые');
     const prior=await tx.financeOperation.findMany({
       where:{tenantId,kind:'refund',status:'completed',originalOperationId:originalId},
     });
-    const refundedService=money(prior.reduce((total,row)=>total+money(objectValue(row.data).serviceAmount),0));
-    const refundedTips=money(prior.reduce((total,row)=>total+money(objectValue(row.data).tips),0));
-    const serviceAmount=money(amount-tips);
-    if(serviceAmount-money(paid.serviceAmount-refundedService)>0.009 ||
-      tips-money(paid.tips-refundedTips)>0.009)
-      throw new BadRequestException('Сумма возврата превышает не возвращённую часть оплаты');
+    const { total:amount,tips,serviceAmount }=await planProfessionalImportedFinance({
+      mode:'refund',total:input.financeAmount,tips:input.tips,payment:paid,
+      priorRefunds:prior.map(row=>objectValue(row.data)),
+    });
     const wallet=await this.resolveTransferredWallet(tenantId,input,tx);
     const occurredAt=requiredOccurredAt(input.occurredAt);
     if(targetId)throw new BadRequestException('Изменение связанного возврата выполняется через ДДС');
@@ -1093,34 +1089,27 @@ export class FinanceService {
 
   async importPayment(tenantId: string, input: JsonObject, targetId: string, tx: Prisma.TransactionClient) {
     const operationId = targetId || randomUUID();
-    const amount = Number(input.amount);
-    if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('Сумма имеет неверный формат');
     const fromDeposit=input.paymentSource==='Депозит';
     if (!fromDeposit && !text(input.walletId)) throw new BadRequestException('Не указан кошелёк оплаты');
     const occurredAt = requiredOccurredAt(input.occurredAt);
     const source = input.recordId ? { type: 'record', id: text(input.recordId) } : { type: 'payment', id: operationId };
+    const requested=Array.isArray(input.allocations) && input.allocations.length
+      ? input.allocations : [{walletId:input.walletId,walletName:input.walletName,amount:input.amount}];
+    const allocations:JsonObject[]=[];
+    if(!fromDeposit)for(const item of requested){
+      const wallet=await this.resolveTransferredWallet(tenantId,{
+        walletId:text(item.walletId),wallet:text(item.wallet || item.walletName),
+      },tx);
+      allocations.push({walletId:wallet.id,walletName:wallet.name,amount:money(item.amount)});
+    }
+    const plan=await planProfessionalImportedFinance({mode:'payment',total:input.amount,tips:input.tips,fromDeposit,allocations});
+    const {total:amount,tips,serviceAmount}=plan;
     let depositAllocations: JsonObject[]=[];
     if(fromDeposit) {
       if(targetId && await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}}))throw new BadRequestException('Оплата депозитом уже выполнена. Есть зависимые данные.');
       const deposit=await this.resolveHistoricalDeposit(tenantId,{...input,personKey:input.person?.key},tx);
       depositAllocations=await consumeDepositAllocations(tx,tenantId,[{depositId:deposit.depositId,amount}],text(input.person?.key),occurredAt,true);
     }
-    const tips=money(input.tips);
-    if(tips>amount || fromDeposit && tips>0)throw new BadRequestException('Чаевые превышают сумму оплаты');
-    const serviceAmount=money(amount-tips);
-    const requested=Array.isArray(input.allocations) && input.allocations.length
-      ? input.allocations : [{walletId:input.walletId,walletName:input.walletName,amount}];
-    const allocations:JsonObject[]=[];
-    if(!fromDeposit)for(const item of requested){
-      const wallet=await this.resolveTransferredWallet(tenantId,{
-        walletId:text(item.walletId),wallet:text(item.wallet || item.walletName),
-      },tx);
-      const allocationAmount=money(item.amount);
-      if(allocationAmount<=0)throw new BadRequestException('Сумма по кошельку должна быть больше нуля');
-      allocations.push({walletId:wallet.id,walletName:wallet.name,amount:allocationAmount});
-    }
-    if(!fromDeposit && Math.abs(money(allocations.reduce((sum,item)=>sum+item.amount,0))-amount)>0.009)
-      throw new BadRequestException('Сумма по кошелькам не совпадает с общей суммой оплаты');
     // Invoice quotation is a historical source fact. It is NOT current
     // catalog pricing and must not be multiplied by split wallet movements.
     const sourceQuote = input.purpose && input.invoiceDate ? {
@@ -1135,16 +1124,8 @@ export class FinanceService {
       cashTotal: fromDeposit?0:amount,cashServiceAmount:fromDeposit?0:serviceAmount,
       total: amount,serviceAmount,tips,depositAllocations,
       ...(sourceQuote ? {sourceQuote} : {}) };
-    let tipsLeft=tips;
-    const entries:JsonObject[]=[];
-    for(let i=allocations.length-1;i>=0;i--){
-      const entry=allocations[i];
-      const tipAmount=Math.min(tipsLeft,entry.amount);
-      tipsLeft=money(tipsLeft-tipAmount);
-      const paidService=money(entry.amount-tipAmount);
-      if(paidService>0)entries.unshift({...entry,amount:paidService,component:'service',direction:'IN',economicType:'SERVICE_REVENUE'});
-      if(tipAmount>0)entries.push({...entry,amount:tipAmount,component:'tips',direction:'IN',economicType:'TIPS'});
-    }
+    const entries=plan.entries.map(entry=>({...entry,direction:'IN',
+      economicType:entry.component==='tips'?'TIPS':'SERVICE_REVENUE'}));
     const existing = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId } } });
     if (targetId && !existing && !fromDeposit) throw new NotFoundException('Перенесённая оплата не найдена');
     if (existing) {

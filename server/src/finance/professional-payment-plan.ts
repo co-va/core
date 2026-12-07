@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -653,4 +653,29 @@ export async function planProfessionalStoredSettlement(value: unknown) {
   });
   const result = await calculate('stored-settlement',{ pricePercent:optionalNumber(snapshot.pricePercent),items:facts });
   return decodeProfessionalSettlement(result,identities,items.length);
+}
+
+
+export async function planProfessionalImportedFinance(input: {
+  mode:'payment'|'refund'; total:unknown; tips:unknown; fromDeposit?:boolean; allocations?:Row[]; payment?:Row; priorRefunds?:Row[];
+}) {
+  const identities=new Map<string,{walletId:string;walletName:string}>();
+  const allocations=(input.allocations||[]).map((row,i)=>{
+    const ref='w'+i;
+    identities.set(ref,{walletId:text(row.walletId),walletName:text(row.walletName)});
+    return {walletId:ref,amount:num(row.amount)};
+  });
+  const fact=(row:Row)=>({serviceAmount:num(row.serviceAmount),tips:num(row.tips)});
+  const sourceTotal=input.mode==='payment'?Number(input.total):num(input.total);
+  const plan=await calculate('imported-finance',{mode:input.mode,total:Number.isFinite(sourceTotal)?sourceTotal:null,
+    tips:num(input.tips),fromDeposit:input.fromDeposit===true,allocations,
+    ...(input.payment?{payment:fact(input.payment),priorRefunds:(input.priorRefunds||[]).map(fact)}:{})});
+  if(!plan||typeof plan.total!=='number'||!Number.isFinite(plan.total)||plan.total<=0||
+    !validMoney(plan.tips)||!validMoney(plan.serviceAmount)||!Array.isArray(plan.entries))throw unavailable();
+  const entries=plan.entries.map(value=>{
+    const row=obj(value), wallet=identities.get(row.walletId);
+    if(!wallet||!validMoney(row.amount)||row.amount<=0||!['service','tips'].includes(row.component))throw unavailable();
+    return {...wallet,amount:row.amount,component:row.component};
+  });
+  return {total:plan.total,tips:plan.tips,serviceAmount:plan.serviceAmount,entries};
 }
