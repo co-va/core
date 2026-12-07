@@ -1232,39 +1232,25 @@ export class InventoryService {
   private async assertItemsCanBeArchived(tx: Tx, tenantId: string, items: AnyRecord[]) {
     if (!items.length) return;
     const ids = items.map(item => item.id);
-    // Aggregate in PostgreSQL: avoid loading every historical movement line
-    // into Node just to decide whether an item can be archived.
-    const totals = await tx.inventoryMovementLine.groupBy({
-      by: ['inventoryItemId', 'storageLocationId', 'direction'],
-      where: { tenantId, inventoryItemId: { in: ids } },
-      _sum: { quantity: true, containerDelta: true },
+    // SQL produces facts only. Professional decides whether these facts allow archive.
+    const [totals, orders] = await Promise.all([
+      tx.inventoryMovementLine.groupBy({
+        by: ['inventoryItemId', 'storageLocationId', 'direction'],
+        where: { tenantId, inventoryItemId: { in: ids } },
+        _sum: { quantity: true, containerDelta: true },
+      }),
+      tx.$queryRaw`SELECT DISTINCT ord.status FROM "InventoryPurchaseOrderLine" AS line
+        JOIN "InventoryPurchaseOrder" AS ord ON ord.id=line."purchaseOrderId" AND ord."tenantId"=line."tenantId"
+        WHERE line."tenantId"=${tenantId} AND line."itemId" IN (${Prisma.join(items.map(item => item.itemId))})`,
+    ]);
+    const result = await planProfessionalPurchaseOrder('archive-stock-items', {
+      items: items.map(item => ({ id: item.id, name: item.name, containerCount: item.containerCount })),
+      totals: totals.map((row: AnyRecord) => ({ inventoryItemId: row.inventoryItemId,
+        storageLocationId: row.storageLocationId, direction: row.direction,
+        quantity: row._sum.quantity, containerDelta: row._sum.containerDelta })),
+      orderStatuses: orders.map((row: AnyRecord) => row.status),
     });
-    const balances = new Map<string, number>();
-    const containers = new Map<string, number>();
-    for (const row of totals as AnyRecord[]) {
-      const key = row.inventoryItemId + ':' + (row.storageLocationId || PRIMARY_STORAGE);
-      const quantity = decimalNumber(row._sum.quantity);
-      const signed = row.direction === 'OUT' ? -quantity : quantity;
-      balances.set(key, (balances.get(key) || 0) + signed);
-      containers.set(key, (containers.get(key) || 0) + Number(row._sum.containerDelta || 0));
-    }
-    const occupied = items.filter(item =>
-      [...balances].some(([key, amount]) => key.startsWith(item.id + ':') && Math.abs(amount) > EPSILON)
-      || [...containers].some(([key, count]) => key.startsWith(item.id + ':') && count !== 0)
-      || item.containerCount != null && Number(item.containerCount) > 0);
-    if (occupied.length)
-      throw new BadRequestException('Нельзя удалить товары с остатками. Сначала оформите движение: ' +
-        occupied.slice(0, 4).map(item => item.name).join(', '));
-    // One indexed relationship query instead of loading every order line.
-    const activeOrder = await tx.inventoryPurchaseOrderLine.findFirst({
-      where: {
-        tenantId, itemId: { in: items.map(item => item.itemId) },
-        order: { is: { tenantId, status: { in: ['formed', 'paid'] } } },
-      },
-      select: { itemId: true },
-    });
-    if (activeOrder)
-      throw new BadRequestException('Нельзя удалить позицию из не полученного заказа.');
+    if (result.archive !== true) throw new BadRequestException('Некорректный план архива товаров.');
   }
 
   // One server request for selected product characteristics; no N repeated full
@@ -1335,7 +1321,8 @@ export class InventoryService {
       await tx.$queryRaw`SELECT id FROM "InventoryItem"
         WHERE id IN (${Prisma.join(active.map((item: AnyRecord) => item.id))})
         ORDER BY id FOR UPDATE`;
-      await this.assertItemsCanBeArchived(tx, tenantId, active);
+      const lockedItems = await tx.inventoryItem.findMany({ where: { tenantId, id: { in: active.map((row: AnyRecord) => row.id) } } });
+      await this.assertItemsCanBeArchived(tx, tenantId, lockedItems);
       const updated = await tx.inventoryItem.updateMany({
         where: { tenantId, itemId: { in: active.map((item: AnyRecord) => item.itemId) }, archivedAt: null },
         data: { archivedAt: new Date() },
