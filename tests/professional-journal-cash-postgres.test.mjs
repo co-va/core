@@ -257,6 +257,34 @@ test('posting a paid recipe, editing by delta and reversing all use the same dat
     assert.deepEqual([reversed.movement.kind,Number(reversed.quantity),Number(reversed.unitCost),Number(reversed.amount)],['CORRECTION',14,16,224]);
     await db.$transaction(tx=>records.releaseRecordSalesInTx(tx,tenantId,recordId));
     assert.equal((await savedLines()).length,3,'Repeated reversal must be a no-op');
+
+    // Exercise the new storage primitive with an explicit unknown rate for
+    // an older visit. The legacy selector would have used the future first rate.
+    const delegated='recipe-delegated',early=dated(4);
+    await db.record.create({data:{tenantId,recordId:delegated,data:{...record,id:delegated,date:early}}});
+    const factsFor=()=>db.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,delegated,[itemId]),
+      {isolationLevel:'RepeatableRead'});
+    const commit=p=>db.$transaction(tx=>inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,delegated,[itemId],p),
+      {isolationLevel:'Serializable'});
+    const facts=await factsFor();
+    const planned={recordId:delegated,stockVersion:facts.stockVersion,
+      recipe:{templates:templates(3),posted:true,note:'Атомарно'},
+      movements:[{kind:'CONSUMPTION',procedureKey:procedureId,occurredAt:early+'T12:00:00Z',
+        lines:[{itemId,quantity:3,direction:'OUT',unitCost:null}]}]};
+    await commit(planned);
+    await assert.rejects(commit(planned),/Склад или запись изменились/);
+    const saved=await factsFor();
+    assert.equal(saved.record.consumablesNote,'Атомарно');
+    assert.equal(saved.movements.length,1);
+    assert.deepEqual(saved.movements[0].lines.map(l=>[l.direction,l.costKnown,String(l.unitCost),String(l.amount)]),
+      [['OUT',false,'0','0']]);
+    await commit({recordId:delegated,stockVersion:saved.stockVersion,recipe:null,
+      movements:[{...planned.movements[0],kind:'CORRECTION',
+        lines:[{itemId,quantity:3,direction:'IN',unitCost:null}]}]});
+    const undone=await factsFor();
+    assert.equal(undone.record.consumablesNote,'Атомарно');
+    assert.deepEqual(undone.movements.flatMap(m=>m.lines).map(l=>[l.direction,l.costKnown]).sort(),
+      [['IN',false],['OUT',false]]);
   } finally {
     await db.$disconnect();
   }
