@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: d177c2ae58cb4dfe7a5c0a197c6a766b7ab242ce
+      PROFESSIONAL_CANDIDATE_SHA: 86cfaf06e34ad114bf984cf3925e67953b4e6e0d
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -55,6 +55,7 @@ jobs:
           node scripts/ci/professional-settlement-execution-smoke.mjs
           node scripts/ci/professional-operation-change-smoke.mjs
           node scripts/ci/professional-canonical-settlement-smoke.mjs
+          node scripts/ci/professional-finance-repricing-smoke.mjs
           node scripts/ci/professional-manual-finance-smoke.mjs
           node scripts/ci/professional-special-finance-smoke.mjs
           node scripts/ci/professional-wallet-z-report-smoke.mjs
