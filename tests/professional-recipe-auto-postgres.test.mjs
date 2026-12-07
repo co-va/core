@@ -263,6 +263,24 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     });
     const saleRefund=await db.financeOperation.findFirst({where:{tenantId:programTenant.id,kind:'refund',originalOperationId:saleOp.operationId},include:{ledgerEntries:true}});
     assert.deepEqual(saleRefund.ledgerEntries.map(entry=>[entry.direction,Number(entry.amount)]),[['OUT',44.99]]);
+    const manualArticle='private-history-manual';
+    await db.financeArticle.create({data:{tenantId:programTenant.id,articleId:manualArticle,name:'Private name',
+      direction:'OUT',economicType:'OPERATING_EXPENSE'}});
+    const manual={direction:'OUT',articleId:manualArticle,requestId:'private-history-request-0001',occurredAt:new Date().toISOString(),
+      lines:[{name:'Private name',quantity:2,unitPrice:12.50},{name:'Private price service',quantity:1,unitPrice:5.01}],
+      allocations:[{walletId:'cash',walletName:'Private name',amount:10},{walletId:'cashless',walletName:'Private name',amount:20.01}],
+    };
+    const manualFinance=new FinanceService(db,null);
+    await assert.rejects(manualFinance.recordManualOperation(programTenant.id,{...manual,allocations:[
+      {walletId:'cash',amount:10},{walletId:'cash',amount:20.01},
+    ]}),/разные кошельки/);
+    await manualFinance.recordManualOperation(programTenant.id,manual);
+    await manualFinance.recordManualOperation(programTenant.id,manual);
+    const documents=await db.financeOperation.findMany({where:{tenantId:programTenant.id,sourceId:'manual-'+manual.requestId},orderBy:{operationId:'asc'},
+      include:{ledgerEntries:true}});
+    assert.deepEqual(documents.map(doc=>[doc.data.walletId,doc.data.total]),[['cash',10],['cashless',20.01]]);
+    assert.equal(documents[0].ledgerEntries[0].data.positionQuantity,2);
+    assert.deepEqual(documents[1].ledgerEntries.map(entry=>Number(entry.amount)).sort((a,b)=>a-b),[5.01,15]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
