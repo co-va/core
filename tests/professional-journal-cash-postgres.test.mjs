@@ -13,6 +13,11 @@ const candidateRoot=process.env.PROFESSIONAL_PAYMENT_TEST_ROOT;
 assert.ok(candidateRoot);
 const req=createRequire(new URL('../server/package.json',import.meta.url));
 const {PrismaService}=req('./dist/prisma.service.js');
+const {RecordService}=req('./dist/record/record.service.js');
+const {FinanceService}=req('./dist/finance/finance.service.js');
+const {PaymentSettlementService}=req('./dist/finance/payment-settlement.service.js');
+const {InventoryService}=req('./dist/inventory/inventory.service.js');
+const {InventoryCriteriaService}=req('./dist/inventory/inventory-criteria.service.js');
 const {JwtAuthGuard}=req('./dist/auth/jwt-auth.guard.js');
 const {ProfessionalJournalCashController}=req('./dist/finance/professional-journal-cash.controller.js');
 const {Module}=req('@nestjs/common');
@@ -168,5 +173,71 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
     await api.close();
+  }
+});
+
+test('posting a paid recipe, editing by delta and reversing all use the same dated ledger exactly once',async()=>{
+  const db=new PrismaService();
+  try {
+    const tenant=await db.tenant.create({data:{name:'Paired recipe lifecycle '+randomUUID()}});
+    const tenantId=tenant.id,recordId='recipe-lifecycle',itemId='lifecycle-colour',procedureId='dye',personKey='lifecycle-client';
+    const finance=new FinanceService(db,null);
+    const inventory=new InventoryService(db,finance,new InventoryCriteriaService(db));
+    const records=new RecordService(db,null,finance,null,inventory);
+    const settlement=new PaymentSettlementService(db,finance,inventory);
+    const now=new Date();
+    const dated=days=>new Date(now.getTime()-days*86400000).toISOString().slice(0,10);
+    const visitDay=dated(2);
+    await db.person.create({data:{tenantId,key:personKey,data:{key:personKey}}});
+    await db.businessAuxiliaryState.create({data:{tenantId,data:{wallets:[{id:'cash',name:'Касса'}]}}});
+    const record={id:recordId,person:{key:personKey},date:visitDay,from:'12:00',to:'13:00',
+      procedures:[{id:procedureId,name:'Окрашивание',cost:1200}]};
+    await db.record.create({data:{tenantId,recordId,data:record}});
+    const item=await db.inventoryItem.create({data:{tenantId,itemId,name:'Окрашивание',position:1,
+      unit:'г',receiptUnit:'шт.',consumeUnit:'г',grossWeight:100,tareWeight:15,nominalQuantity:85,nominalUnit:'г'}});
+    await db.inventoryUnitCostPeriod.createMany({data:[
+      {tenantId,inventoryItemId:item.id,effectiveFrom:new Date(visitDay+'T00:00:00Z'),unitCost:16},
+      {tenantId,inventoryItemId:item.id,effectiveFrom:new Date(dated(1)+'T00:00:00Z'),unitCost:20},
+    ]});
+    await db.$transaction(tx=>inventory.createMovementInTx(tx,tenantId,{kind:'RECEIPT',occurredAt:dated(3)+'T12:00:00Z',
+      lines:[{itemId,quantity:100,unitCost:12}]}));
+    const source={tenantId,sourceType:'record-consumption',sourceId:recordId};
+    const savedLines=()=>db.inventoryMovementLine.findMany({
+      where:{tenantId,movement:source},include:{movement:true},orderBy:[{createdAt:'asc'},{id:'asc'}],
+    });
+    const templates=quantity=>[{procedureId,groups:[{name:'Корни',items:[{itemId,unit:'г',quantity}]}]}];
+    const net=async()=> (await savedLines()).reduce((sum,row)=>sum+pDirection(row)*Number(row.quantity),0);
+    const pDirection=row=>row.direction==='OUT'?1:-1;
+    const draft=await records.saveConsumables(tenantId,recordId,{templates:templates(10),note:'Сохранить примечание'});
+    assert.equal(draft.posted,false);
+    assert.deepEqual(await savedLines(),[],'Unpaid draft does not touch stock');
+    await settlement.recordPayment(tenantId,{
+      source:{type:'record',id:recordId},person:{key:personKey},
+      settlement:{items:[{sourceType:'procedure',sourceId:procedureId,name:'Окрашивание',price:1200}]},
+      allocations:[{walletId:'cash',walletName:'Касса',amount:1200}],serviceAmount:1200,paymentTiming:'settlement',
+      occurredAt:now.toISOString(),
+    });
+    const first=await savedLines();
+    assert.equal(first.length,1);
+    assert.deepEqual([first[0].movement.kind,first[0].direction,Number(first[0].quantity),Number(first[0].unitCost),Number(first[0].amount)],
+      ['CONSUMPTION','OUT',10,16,160]);
+    assert.equal(first[0].movement.occurredAt.toISOString().slice(0,10),visitDay);
+    const same=await records.saveConsumables(tenantId,recordId,{templates:templates(10)});
+    assert.equal(same.posted,true);
+    assert.equal(same.note,'Сохранить примечание');
+    assert.equal((await savedLines()).length,1,'Same recipe must not post again');
+    await records.saveConsumables(tenantId,recordId,{templates:templates(14)});
+    assert.equal(await net(),14);
+    assert.deepEqual((await savedLines()).map(row=>Number(row.quantity)).sort((a,b)=>a-b),[4,10]);
+    await db.$transaction(tx=>records.releaseRecordSalesInTx(tx,tenantId,recordId));
+    assert.equal(await net(),0);
+    const afterRelease=await savedLines();
+    assert.equal(afterRelease.length,3);
+    const reversed=afterRelease.find(row=>row.direction==='IN');
+    assert.deepEqual([reversed.movement.kind,Number(reversed.quantity),Number(reversed.unitCost),Number(reversed.amount)],['CORRECTION',14,16,224]);
+    await db.$transaction(tx=>records.releaseRecordSalesInTx(tx,tenantId,recordId));
+    assert.equal((await savedLines()).length,3,'Repeated reversal must be a no-op');
+  } finally {
+    await db.$disconnect();
   }
 });
