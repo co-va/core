@@ -2,6 +2,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
+import { importProfessional } from './warehouse-planner-fixture.mjs';
+const { depositDiscountAccounting, depositRefundQuote } = await importProfessional('backend/finance/deposit-history-plan.mjs');
+const { planDepositExpiry } = await importProfessional('backend/finance/deposit-lifecycle-plan.mjs');
+const planProfessionalDepositExpiry = async (rows, now) => {
+  const deposits = rows.map((row, i) => ({ ref: 'd' + i, state: 'active', termMode: row.terms.termMode, endDay: row.terms.termEndDate }));
+  return planDepositExpiry({ today: now.toISOString().slice(0, 10), deposits }).expired.map(ref => rows[Number(ref.slice(1))]);
+};
 const source = readFileSync(new URL('../server/src/loyalty/deposit-history.ts', import.meta.url), 'utf8')
   .replaceAll('export ', '');
 const { depositHistoricalLedger } = runInNewContext(
@@ -79,7 +86,7 @@ const body = state.slice(state.indexOf('function objectValue('),
   state.indexOf('export async function restoreDepositAllocations(')).replaceAll('export ', '');
 const { consumeDepositAllocations, expireDepositInstances } = runInNewContext(
   stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ consumeDepositAllocations, expireDepositInstances })',
-  { depositHistoricalLedger, Error, BadRequestException: class extends Error {} },
+  { depositHistoricalLedger, planProfessionalDepositExpiry, Error, BadRequestException: class extends Error {} },
 );
 let updates = 0;
 const autoExpiryWrites = [];
@@ -91,7 +98,7 @@ const oldDeposit = {
 const expiryDb = {
   loyaltyDepositInstance: {
     findMany: async () => [oldDeposit],
-    update: async (value) => { autoExpiryWrites.push(value.data); },
+    updateMany: async (value) => { autoExpiryWrites.push(value.data); },
   },
 };
 await expireDepositInstances(expiryDb, 'tenant-1', deposit);
@@ -104,7 +111,7 @@ await expireDepositInstances({
       ...oldDeposit,
       terms: { ...oldDeposit.terms, termStartDate: '2099-01-01', termEndDate: '2099-12-31' },
     }],
-    update: async (value) => { autoExpiryWrites.push(value.data); },
+    updateMany: async (value) => { autoExpiryWrites.push(value.data); },
   },
 }, 'tenant-1', deposit);
 assert.equal(autoExpiryWrites.length, 0, 'A future start must not be confused with expiration');
@@ -269,8 +276,8 @@ const financeSource=readFileSync(new URL('../server/src/finance/finance.service.
 assert.ok(financeSource.includes('const originalPrincipal = original.principalAmount;'));
 assert.ok(!financeSource.includes('original.principalAmount || original.amount'));
 
-const { depositDiscountForPayment, depositDiscountForRefund, depositRefundQuote } = runInNewContext(
-  stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ depositDiscountForPayment, depositDiscountForRefund, depositRefundQuote })',
+const { depositDiscountForPayment, depositDiscountForRefund } = runInNewContext(
+  stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ depositDiscountForPayment, depositDiscountForRefund })',
   { depositHistoricalLedger, Error, BadRequestException: class extends Error {} },
 );
 const sourceCondition = {programType:'deposit',depositId:deposit,percent:20};
@@ -299,7 +306,6 @@ await assert.rejects(restoreDepositAllocations({
   financeOperation:{findFirst:async()=>({id:'terminated'})},
 },'tenant-1',used(8000),new Date('2026-11-27T12:00:00Z')),/расторгнут/);
 
-const { depositDiscountAccounting }=runInNewContext(stripTypeScriptTypes(body,{mode:'strip'})+'\n({depositDiscountAccounting})',{depositHistoricalLedger,Error,BadRequestException:class extends Error{}});
 const funding={operationId:'fund',kind:'deposit-funding',status:'completed',sourceType:'deposit',sourceId:deposit,occurredAt:'2026-11-01T10:00:00Z',data:{amount:50000}};
 const paidOp={...pRow,occurredAt:'2026-11-02T10:00:00Z',data:{...pData,depositAllocations:used(8000)}};
 const project=depositDiscountAccounting([funding,paidOp],deposit);
