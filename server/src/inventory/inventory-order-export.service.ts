@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
 
-type SupplierLine = { article: string; name: string; packages: number };
+type SupplierLine = { savedArticle: string | null; itemArticle: string | null; name: string; packages: number };
 type SupplierOrder = { orderId: string; createdAt: Date; lines: SupplierLine[] };
 
 @Injectable()
@@ -21,14 +21,15 @@ export class InventoryOrderExportService {
       where: { tenantId, itemId: { in: ids } },
       select: { itemId: true, sku: true },
     }) : [];
-    const articles = new Map(items.map(item => [item.itemId, String(item.sku || '').trim()]));
+    const articles = new Map(items.map(item => [item.itemId, item.sku]));
     return {
       orderId: order.orderId,
       createdAt: order.createdAt,
       lines: order.lines.map(line => ({
-        article: line.sku ?? (articles.get(line.itemId) || ''),
-        name: String(line.name || ''),
-        packages: Number(line.packages),
+        savedArticle: line.sku,
+        itemArticle: articles.get(line.itemId) ?? null,
+        name: line.name,
+        packages: line.packages,
       })),
     };
   }

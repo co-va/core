@@ -129,9 +129,9 @@ try {
   const facts = await fetch(base+'/export-data',auth);
   assert.equal(facts.status,200);
   assert.deepEqual((await facts.json()).lines,[
-    {article:'A001',name:'Сохранённое название',packages:5},
-    {article:'',name:'',packages:2},
-    {article:'CURRENT',name:'Резервный артикул',packages:1},
+    {savedArticle:'A001',itemArticle:'CURRENT',name:'Сохранённое название',packages:5},
+    {savedArticle:'',itemArticle:'CURRENT',name:'',packages:2},
+    {savedArticle:null,itemArticle:'CURRENT',name:'Резервный артикул',packages:1},
   ]);
   const x = await fetch(base+'/export/xlsx',auth);
   assert.equal(x.status,200,x.ok?undefined:await x.text());
