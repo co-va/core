@@ -1649,124 +1649,50 @@ export class InventoryService {
     context: { personKey?: string; workplaceKey?: string } = {},
   ) {
     const sourceType = 'record-sale';
-    const requested = (Array.isArray(products) ? products : []).filter(row => text(row?.inventoryItemId));
-    const movementsBefore = await tx.inventoryMovement.findMany({
-      where: { tenantId, sourceType, sourceId: recordId },
-      include: { lines: { include: { item: true } } },
-    });
-    const affected = new Set<string>(requested.map(row => text(row.inventoryItemId)));
-    for (const movement of movementsBefore as AnyRecord[]) {
-      for (const line of movement.lines as AnyRecord[]) affected.add(text(line.item?.itemId));
-    }
-    if (!affected.size) return;
-    const ids = [...affected].filter(Boolean).sort();
-    const catalog = await tx.inventoryItem.findMany({
-      where: { tenantId, itemId: { in: ids } },
-      orderBy: { itemId: 'asc' },
-    });
+    const requested = (Array.isArray(products) ? products : []).filter(row => text(row?.inventoryItemId))
+      .map(row => ({ inventoryItemId: text(row.inventoryItemId), quantity: row.quantity, unit: row.unit }));
+    const previousScope = { tenantId, movement: { tenantId, sourceType, sourceId: recordId } };
+    const previousSelect = { item: { select: { itemId: true } }, direction: true, quantity: true, containerDelta: true };
+    const initial = await tx.inventoryMovementLine.findMany({ where: previousScope, select: previousSelect });
+    const ids = [...new Set<string>([...requested.map(row => row.inventoryItemId),
+      ...initial.map((row: AnyRecord) => row.item.itemId)])].filter(Boolean).sort();
+    if (!ids.length) return;
+    await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId}
+      AND "itemId" IN (${Prisma.join(ids)}) ORDER BY id FOR UPDATE`;
+    const [catalog, previous] = await Promise.all([
+      tx.inventoryItem.findMany({
+        where: { tenantId, itemId: { in: ids } },
+        select: { id: true, itemId: true, unit: true, saleUnit: true, receiptUnit: true, name: true, canSell: true,
+          archivedAt: true, packageQuantity: true, grossWeight: true, tareWeight: true, nominalQuantity: true,
+          nominalUnit: true, conversionRules: true },
+      }),
+      tx.inventoryMovementLine.findMany({ where: previousScope, select: previousSelect }),
+    ]);
     if (catalog.length !== ids.length) throw new BadRequestException('Складская позиция продажи не найдена');
-    // Serialize movement and stock reads for the same product, including
-    // concurrent retries of a single record's sale.
-    for (const item of catalog as AnyRecord[]) {
-      await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${item.id} FOR UPDATE`;
-    }
-    const byId = new Map((catalog as AnyRecord[]).map(row => [text(row.itemId), row]));
-    const movements = await tx.inventoryMovement.findMany({
-      where: { tenantId, sourceType, sourceId: recordId },
-      include: { lines: { include: { item: true } } },
+    const internalIds = catalog.map((row: AnyRecord) => row.id);
+    const balanceRows = await tx.$queryRaw`SELECT "inventoryItemId" AS id,
+      sum(CASE WHEN direction='OUT' THEN -quantity ELSE quantity END) AS balance
+      FROM "InventoryMovementLine" WHERE "tenantId"=${tenantId}
+      AND "inventoryItemId" IN (${Prisma.join(internalIds)}) GROUP BY "inventoryItemId"`;
+    const balances = new Map<string, unknown>(balanceRows.map((row: AnyRecord) => [row.id, row.balance]));
+    const items = catalog.map(({ id, ...row }: AnyRecord) => ({ ...row, balance: balances.get(id) ?? 0 }));
+    const plan = await planProfessionalPurchaseOrder('record-sale-stock', {
+      ids, items, requested, previous: previous.map(({ item, ...row }: AnyRecord) => ({ ...row, itemId: item.itemId })),
     });
-    const previous = new Map<string, number>();
-    const previousContainers = new Map<string, number>();
-    for (const movement of movements as AnyRecord[]) {
-      for (const line of movement.lines as AnyRecord[]) {
-        const id = text(line.item?.itemId);
-        if (!id) continue;
-        const direction = line.direction === 'OUT' ? 1 : -1;
-        previous.set(id, (previous.get(id) || 0) + direction * decimalNumber(line.quantity));
-        previousContainers.set(id, (previousContainers.get(id) || 0) - Number(line.containerDelta || 0));
-      }
+    for (const lines of [plan.sale, plan.returns]) {
+      const allowed = new Set(ids);
+      if (!Array.isArray(lines) || lines.some((row: AnyRecord) => !row || !allowed.delete(row.itemId) ||
+        !Number.isFinite(row.quantity) || row.quantity < 0 ||
+        (row.containerDelta != null && !Number.isSafeInteger(row.containerDelta))))
+        throw new BadRequestException('Некорректный план складской части продажи.');
     }
-    const desired = new Map<string, number>();
-    const desiredContainers = new Map<string, number>();
-    for (const sale of requested) {
-      const id = text(sale.inventoryItemId);
-      const item = byId.get(id) as AnyRecord | undefined;
-      if (!item)
-        throw new BadRequestException('Товар не найден: ' + id);
-      const amount = Number(sale.quantity);
-      if (!Number.isFinite(amount) || amount <= 0)
-        throw new BadRequestException('Укажите количество продажи: ' + item.name);
-      const requestedUnit = text(sale.unit) || text(item.saleUnit) || text(item.unit);
-      if (item.saleUnit && requestedUnit !== text(item.saleUnit))
-        throw new BadRequestException('Единица продажи изменилась. Откройте товар повторно.');
-      let stockAmount: number;
-      try {
-        stockAmount = stockQuantityForUnit({
-          unit: item.unit, receiptUnit: item.receiptUnit,
-          packageQuantity: item.packageQuantity,
-          netPackageWeight: item.grossWeight != null
-            ? decimalNumber(item.grossWeight) - decimalNumber(item.tareWeight) : null,
-          nominalQuantity: item.nominalQuantity, nominalUnit: item.nominalUnit,
-          conversionRules: item.conversionRules,
-        }, amount, requestedUnit);
-      } catch (error) {
-        throw new BadRequestException(error instanceof Error ? error.message : 'Неверная единица продажи');
-      }
-      desired.set(id, (desired.get(id) || 0) + stockAmount);
-      const physicalUnit = canonicalInventoryUnit(item.unit);
-      if (['шт.', 'уп.'].includes(requestedUnit) && (physicalUnit === 'г' || physicalUnit === 'мл')) {
-        desiredContainers.set(id, (desiredContainers.get(id) || 0) + amount);
-      }
-    }
-    const saleLines: AnyRecord[] = [];
-    const returnLines: AnyRecord[] = [];
-    for (const id of ids) {
-      const item = byId.get(id) as AnyRecord;
-      const diff = Math.round(((desired.get(id) || 0) - (previous.get(id) || 0)) * 1000) / 1000;
-      const countDiff = (desiredContainers.get(id) || 0) - (previousContainers.get(id) || 0);
-      if (diff > EPSILON && (item.archivedAt || item.canSell !== true))
-        throw new BadRequestException('Товар недоступен для продажи: ' + item.name);
-      if (diff > EPSILON || countDiff > 0)
-        saleLines.push({ itemId: id, quantity: Math.max(0, diff),
-          ...(countDiff > 0 ? { containerDelta: -countDiff } : {}) });
-      if (diff < -EPSILON || countDiff < 0)
-        returnLines.push({ itemId: id, quantity: Math.max(0, -diff),
-          ...(countDiff < 0 ? { containerDelta: -countDiff } : {}) });
-    }
-    if (!saleLines.length && !returnLines.length) return;
-    // Reject negative stock before creating an outbound sale. Existing
-    // manual movements retain their existing semantics.
-    if (saleLines.length) {
-      const internalIds = saleLines.map(line => (byId.get(line.itemId) as AnyRecord).id);
-      const stockLines = await tx.inventoryMovementLine.findMany({
-        where: { tenantId, inventoryItemId: { in: internalIds } },
-      });
-      const balances = new Map<string, number>();
-      for (const line of stockLines as AnyRecord[]) {
-        balances.set(line.inventoryItemId, (balances.get(line.inventoryItemId) || 0)
-          + (line.direction === 'OUT' ? -1 : 1) * decimalNumber(line.quantity));
-      }
-      for (const line of saleLines) {
-        const key = (byId.get(line.itemId) as AnyRecord).id;
-        const amount = balances.get(key) || 0;
-        const credit = returnLines.find(row => row.itemId === line.itemId)?.quantity || 0;
-        if (amount + credit + EPSILON < line.quantity)
-          throw new BadRequestException('Недостаточный остаток: ' + (byId.get(line.itemId) as AnyRecord).name);
-      }
-    }
-    const metadata = {
-      sourceType, sourceId: recordId, recordId, personKey: text(context.personKey),
-      workplaceKey: text(context.workplaceKey),
-    };
-    // Restore before the additional sale so that corrections can be
-    // applied without transient negative stock within one transaction.
-    if (returnLines.length) await this.createMovementInTx(tx, tenantId, {
-      ...metadata, kind: 'RETURN', lines: returnLines,
-      note: 'Корректировка продажи по записи',
+    const metadata = { sourceType, sourceId: recordId, recordId, personKey: text(context.personKey),
+      workplaceKey: text(context.workplaceKey) };
+    if (plan.returns.length) await this.createMovementInTx(tx, tenantId, {
+      ...metadata, kind: 'RETURN', lines: plan.returns, note: 'Корректировка продажи по записи',
     }, { allowRecordSale: true });
-    if (saleLines.length) await this.createMovementInTx(tx, tenantId, {
-      ...metadata, kind: 'SALE', lines: saleLines,
-      note: 'Продажа по записи',
+    if (plan.sale.length) await this.createMovementInTx(tx, tenantId, {
+      ...metadata, kind: 'SALE', lines: plan.sale, note: 'Продажа по записи',
     }, { allowRecordSale: true });
   }
 
