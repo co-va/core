@@ -129,10 +129,6 @@ function decimalNumber(value: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-function compareDates(left: unknown, right: unknown): number {
-  return new Date(String(left)).getTime() - new Date(String(right)).getTime();
-}
-
 @Injectable()
 export class InventoryService {
   transferState(tx: Prisma.TransactionClient, tenantId: string) { return captureOwnedState(tx, tenantId, ['InventoryClassificationGroup', 'InventoryItem', 'InventorySupplierOffer', 'InventoryLot', 'InventoryMovement', 'InventoryMovementLine', 'InventoryMovementAllocation', 'InventoryPurchaseOrder', 'InventoryPurchaseOrderLine']); }
@@ -2305,165 +2301,83 @@ export class InventoryService {
     return readProfessionalWarehouseRate(tx as Prisma.TransactionClient,tenantId,item.id,occurredAt);
   }
 
-  // Allocate physical lots only. The expense's money has already been
-  // saved from the card rate; lot acquisition prices do not reprice it.
+  private validLotAllocation(row: AnyRecord) {
+    return row && Number.isFinite(row.quantity) && row.quantity > 0 &&
+      Number.isFinite(row.unitCost) && row.unitCost >= 0 && Number.isFinite(row.amount) && row.amount >= 0;
+  }
+
   private async allocateCurrentConsumptionInTx(tx: Tx, tenantId: string, itemId: string, lineId: string, quantity: number, occurredAt: Date) {
     const lots = await tx.inventoryLot.findMany({
       where: { tenantId, inventoryItemId: itemId, quantityRemaining: { gt: 0 }, receivedAt: { lte: occurredAt } },
-      orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }],
+      select: { id: true, quantityRemaining: true, unitCost: true },
+      orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
     });
-    let remaining = quantity;
-    for (const lot of lots) {
-      if (remaining <= EPSILON) break;
-      const used = Math.min(remaining, decimalNumber(lot.quantityRemaining));
-      if (used <= EPSILON) continue;
-      const unitCost = decimalNumber(lot.unitCost);
-      await tx.inventoryMovementAllocation.create({ data: {
-        tenantId, inventoryMovementLineId: lineId, inventoryLotId: lot.id,
-        allocationId: randomUUID(), quantity: used, unitCost, amount: used * unitCost,
-      } });
-      await tx.inventoryLot.update({ where: { id: lot.id }, data: { quantityRemaining: { decrement: used } } });
-      remaining -= used;
-    }
+    if (!lots.length) return;
+    const plan = await planProfessionalPurchaseOrder('lot-append', { quantity, lots });
+    const allowed = new Map<string, number>(lots.map((lot: AnyRecord) => [lot.id, decimalNumber(lot.quantityRemaining)]));
+    if (!Array.isArray(plan.allocations) || plan.allocations.some((row: AnyRecord) =>
+      !this.validLotAllocation(row) || !allowed.has(row.lotId) || row.quantity > (allowed.get(row.lotId) ?? 0) + EPSILON ||
+      !allowed.delete(row.lotId)) || plan.allocations.reduce((sum: number, row: AnyRecord) => sum + row.quantity, 0) > quantity + EPSILON)
+      throw new BadRequestException('Некорректный план списания партий.');
+    if (plan.allocations.length) await tx.inventoryMovementAllocation.createMany({ data: plan.allocations.map((row: AnyRecord) => ({
+      tenantId, inventoryMovementLineId: lineId, inventoryLotId: row.lotId, allocationId: randomUUID(),
+      quantity: row.quantity, unitCost: row.unitCost, amount: row.amount,
+    })) });
+    for (const row of plan.allocations) await tx.inventoryLot.updateMany({
+      where: { tenantId, inventoryItemId: itemId, id: row.lotId }, data: { quantityRemaining: { decrement: row.quantity } },
+    });
   }
 
   private async rebuildItemCostingInTx(tx: Tx, tenantId: string, inventoryItemId: string, preserveCosts = false) {
-    const item = await tx.inventoryItem.findFirst({ where: { tenantId, id: inventoryItemId } });
+    await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId} AND id=${inventoryItemId} FOR UPDATE`;
+    const item = await tx.inventoryItem.findFirst({ where: { tenantId, id: inventoryItemId }, select: { id: true } });
     if (!item) return;
-
     const lines = await tx.inventoryMovementLine.findMany({
       where: { tenantId, inventoryItemId, movement: { kind: { not: 'TRANSFER' } } },
+      select: { id: true, inventoryMovementId: true, direction: true, position: true, quantity: true, costKnown: true },
     });
     if (!lines.length) return;
-
-    const movementIds = [...new Set((lines as AnyRecord[]).map((line) => line.inventoryMovementId))];
-    const lineIds = (lines as AnyRecord[]).map((line) => line.id);
-    const [movements, lots, allocations] = await Promise.all([
-      tx.inventoryMovement.findMany({
-        where: { tenantId, id: { in: movementIds } },
-        select: { id: true, occurredAt: true, createdAt: true, kind: true },
-      }),
-      tx.inventoryLot.findMany({
-        where: { tenantId, inventoryItemId },
-        orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }],
-      }),
-      tx.inventoryMovementAllocation.findMany({
-        where: { tenantId, inventoryMovementLineId: { in: lineIds } },
-      }),
+    const movementIds = [...new Set((lines as AnyRecord[]).map(line => line.inventoryMovementId))];
+    const inIds = (lines as AnyRecord[]).filter(line => line.direction === 'IN').map(line => line.id);
+    const outIds = (lines as AnyRecord[]).filter(line => line.direction === 'OUT').map(line => line.id);
+    const [movements, lots, inbound] = await Promise.all([
+      tx.inventoryMovement.findMany({ where: { tenantId, id: { in: movementIds } },
+        select: { id: true, occurredAt: true, createdAt: true, kind: true } }),
+      tx.inventoryLot.findMany({ where: { tenantId, inventoryItemId },
+        select: { id: true, receivedAt: true, createdAt: true, quantityReceived: true, unitCost: true, costKnown: true },
+        orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }] }),
+      tx.inventoryMovementAllocation.findMany({ where: { tenantId, inventoryMovementLineId: { in: inIds } },
+        select: { inventoryMovementLineId: true, inventoryLotId: true }, orderBy: { id: 'asc' } }),
     ]);
-
-    const movementById = new Map((movements as AnyRecord[]).map((movement) => [movement.id, movement]));
-    const lineById = new Map((lines as AnyRecord[]).map((line) => [line.id, line]));
-    const lotById = new Map((lots as AnyRecord[]).map((lot) => [lot.id, lot]));
-    const inboundLotByLine = new Map<string, string>();
-    for (const allocation of allocations as AnyRecord[]) {
-      const line = lineById.get(allocation.inventoryMovementLineId) as AnyRecord | undefined;
-      if (line?.direction === 'IN') inboundLotByLine.set(line.id, allocation.inventoryLotId);
-    }
-
-    const outLineIds = (lines as AnyRecord[])
-      .filter((line) => line.direction === 'OUT')
-      .map((line) => line.id);
-    if (outLineIds.length) {
-      await tx.inventoryMovementAllocation.deleteMany({
-        where: { tenantId, inventoryMovementLineId: { in: outLineIds } },
-      });
-    }
-
-    const remainingByLot = new Map<string, number>();
-    for (const lot of lots as AnyRecord[]) remainingByLot.set(lot.id, 0);
-
-    // Unallocated physical stock uses the one saved rate, never a maximum
-    // of unrelated supplier pack quotes or a scan of historical prices.
-    const currentUnitCost = (await this.consumptionUnitCostInTx(tx,tenantId,item,new Date()))??0;
-
-    const chronological = [...(lines as AnyRecord[])].sort((left, right) => {
-      const leftMovement = movementById.get(left.inventoryMovementId) as AnyRecord;
-      const rightMovement = movementById.get(right.inventoryMovementId) as AnyRecord;
-      const byFact = compareDates(leftMovement.occurredAt, rightMovement.occurredAt);
-      if (byFact !== 0) return byFact;
-      if (left.direction !== right.direction) return left.direction === 'IN' ? -1 : 1;
-      const byAudit = compareDates(leftMovement.createdAt, rightMovement.createdAt);
-      if (byAudit !== 0) return byAudit;
-      const byPosition = Number(left.position || 0) - Number(right.position || 0);
-      return byPosition !== 0 ? byPosition : String(left.id).localeCompare(String(right.id));
+    const currentUnitCost = preserveCosts ? null : await this.consumptionUnitCostInTx(tx, tenantId, item, new Date());
+    const plan = await planProfessionalPurchaseOrder('lot-rebuild', { lines, movements, lots, inbound, preserveCosts, currentUnitCost });
+    const lotIds = new Set<string>(lots.map((row: AnyRecord) => row.id)), outSet = new Set(outIds);
+    const balances = new Set(lotIds), prices = new Set(outIds);
+    if (!Array.isArray(plan.allocations) || !Array.isArray(plan.balances) || !Array.isArray(plan.prices)
+        || plan.allocations.some((row: AnyRecord) => !this.validLotAllocation(row) || !lotIds.has(row.lotId) || !outSet.has(row.lineId))
+        || plan.balances.length !== lotIds.size || plan.balances.some((row: AnyRecord) =>
+          !row || !balances.delete(row.lotId) || !Number.isFinite(row.quantityRemaining) || row.quantityRemaining < 0)
+        || plan.prices.some((row: AnyRecord) => !row || preserveCosts || !prices.delete(row.lineId) ||
+          !Number.isFinite(row.unitCost) || row.unitCost < 0 || !Number.isFinite(row.amount) || row.amount < 0)
+        || (plan.lastPurchasePrice !== null && (preserveCosts || !Number.isFinite(plan.lastPurchasePrice) || plan.lastPurchasePrice < 0)))
+      throw new BadRequestException('Некорректный план пересчёта партий.');
+    if (outIds.length) await tx.inventoryMovementAllocation.deleteMany({
+      where: { tenantId, inventoryMovementLineId: { in: outIds } },
     });
-
-    for (const line of chronological) {
-      if (line.direction === 'IN') {
-        const lotId = inboundLotByLine.get(line.id);
-        const lot = lotId ? lotById.get(lotId) as AnyRecord | undefined : undefined;
-        if (lot) remainingByLot.set(lot.id, decimalNumber(lot.quantityReceived));
-        continue;
-      }
-
-      let remaining = decimalNumber(line.quantity);
-      let totalCost = 0;
-      const movement = movementById.get(line.inventoryMovementId) as AnyRecord;
-      const keepSavedCost = preserveCosts || movement.kind === 'CONSUMPTION';
-      const eligibleLots = (lots as AnyRecord[]).filter((lot) => {
-        const available = remainingByLot.get(lot.id) || 0;
-        return available > EPSILON && compareDates(lot.receivedAt, movement.occurredAt) <= 0;
-      });
-
-      for (const lot of eligibleLots) {
-        if (remaining <= EPSILON) break;
-        const available = remainingByLot.get(lot.id) || 0;
-        const quantity = Math.min(remaining, available);
-        const unitCost = decimalNumber(lot.unitCost);
-        await tx.inventoryMovementAllocation.create({
-          data: {
-            tenantId,
-            inventoryMovementLineId: line.id,
-            inventoryLotId: lot.id,
-            allocationId: randomUUID(),
-            quantity,
-            unitCost,
-            amount: quantity * unitCost,
-          },
-        });
-        remainingByLot.set(lot.id, available - quantity);
-        if (!keepSavedCost) totalCost += quantity * unitCost;
-        remaining -= quantity;
-      }
-
-      if (!keepSavedCost) {
-        if (remaining > EPSILON) totalCost += remaining * currentUnitCost;
-        const quantity = decimalNumber(line.quantity);
-        const unitCost = quantity > 0 ? totalCost / quantity : 0;
-        await tx.inventoryMovementLine.update({
-          where: { id: line.id },
-          data: { unitCost, amount: totalCost },
-        });
-      }
-    }
-
-    for (const lot of lots as AnyRecord[]) {
-      await tx.inventoryLot.update({
-        where: { id: lot.id },
-        data: { quantityRemaining: Math.max(0, remainingByLot.get(lot.id) || 0) },
-      });
-    }
-
-    // Returns, stocktakes and other inbound movements are not new purchase prices.
-    const pricedReceiptLots = new Set<string>();
-    for (const [lineId, lotId] of inboundLotByLine) {
-      const line = lineById.get(lineId) as AnyRecord;
-      const receipt = movementById.get(line.inventoryMovementId) as AnyRecord;
-      if (receipt?.kind === 'RECEIPT' && line.costKnown !== false && lotById.get(lotId)?.costKnown !== false)
-        pricedReceiptLots.add(lotId);
-    }
-    const latestLot = (lots as AnyRecord[]).filter(lot => pricedReceiptLots.has(lot.id)).sort((left, right) => {
-      const byFact = compareDates(right.receivedAt, left.receivedAt);
-      if (byFact !== 0) return byFact;
-      return compareDates(right.createdAt, left.createdAt);
-    })[0];
-    if (latestLot && !preserveCosts) {
-      await tx.inventoryItem.update({
-        where: { id: item.id },
-        data: { lastPurchasePrice: decimalNumber(latestLot.unitCost) },
-      });
-    }
+    for (let offset = 0; offset < plan.allocations.length; offset += 1000)
+      await tx.inventoryMovementAllocation.createMany({ data: plan.allocations.slice(offset, offset + 1000).map((row: AnyRecord) => ({
+        tenantId, inventoryMovementLineId: row.lineId, inventoryLotId: row.lotId, allocationId: randomUUID(),
+        quantity: row.quantity, unitCost: row.unitCost, amount: row.amount,
+      })) });
+    for (const row of plan.prices) await tx.inventoryMovementLine.updateMany({
+      where: { tenantId, inventoryItemId, id: row.lineId }, data: { unitCost: row.unitCost, amount: row.amount },
+    });
+    for (const row of plan.balances) await tx.inventoryLot.updateMany({
+      where: { tenantId, inventoryItemId, id: row.lotId }, data: { quantityRemaining: row.quantityRemaining },
+    });
+    if (plan.lastPurchasePrice !== null) await tx.inventoryItem.updateMany({
+      where: { tenantId, id: item.id }, data: { lastPurchasePrice: plan.lastPurchasePrice },
+    });
   }
 
   private async createMovementInTx(tx: Tx, tenantId: string, raw: AnyRecord,

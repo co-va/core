@@ -78,7 +78,7 @@ const costingSource=readFileSync('server/src/inventory/inventory.service.ts','ut
  // actual PostgreSQL by server/scripts/check-inventory-unit-cost.mjs.
  // Do not prohibit sharing a resolver or pin the read/write implementation.
 assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
-assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
+assert.match(costingSource,/planProfessionalPurchaseOrder\('lot-rebuild'/);
 console.log('PASS: inventory price and quantity invariants; dated amounts covered by PostgreSQL smoke');
 
 // Old deployed clients may still ask for a recovery preview. It must not
