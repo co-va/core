@@ -39,6 +39,10 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
   try {
     await api.listen(0,'127.0.0.1');
     const db=api.get(PrismaService),jwt=api.get(JwtService);
+    const inventory=api.get(InventoryService);
+    const seedLegacySale=inventory.syncRecordSalesInTx.bind(inventory);
+    inventory.syncRecordSalesInTx=()=>{throw Error('Legacy Core sale policy is disabled for this HTTP fixture');};
+    inventory.syncRecordConsumptionInTx=()=>{throw Error('Legacy Core expense policy is disabled for this HTTP fixture');};
     const s=randomUUID();
     const tenant=await db.tenant.create({data:{name:'Ordinary Journal cash proof '+s}});
     const actor=await db.platformAccount.create({data:{email:s+'@example.invalid',passwordHash:'fixture'}});
@@ -242,11 +246,10 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     const retailId='stock-http-retail';
     await db.inventoryItem.create({data:{tenantId:tenant.id,itemId:retailId,name:'Товар',position:2,
       unit:'г',grossWeight:100,tareWeight:15,saleUnit:'шт.',canSell:true,containerCount:0}});
-    const inventory=api.get(InventoryService);
     await db.$transaction(async tx=>{
       await inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:'2026-12-01T10:00:00Z',
         lines:[{itemId:retailId,quantity:170,containerDelta:2,unitCost:12.1}]});
-      await inventory.syncRecordSalesInTx(tx,tenant.id,expenseId,[{inventoryItemId:retailId,unit:'шт.',quantity:1}]);
+      await seedLegacySale(tx,tenant.id,expenseId,[{inventoryItemId:retailId,unit:'шт.',quantity:1}]);
     });
     const readReturns=()=>db.inventoryMovementLine.findMany({where:{tenantId:tenant.id,
       movement:{tenantId:tenant.id,sourceType:'record-sale',sourceId:expenseId,kind:'RETURN'}}});
