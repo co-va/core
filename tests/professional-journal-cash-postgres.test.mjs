@@ -18,7 +18,6 @@ const candidateRoot=process.env.PROFESSIONAL_PAYMENT_TEST_ROOT;
 assert.ok(candidateRoot);
 const req=createRequire(new URL('../server/package.json',import.meta.url));
 const {PrismaService}=req('./dist/prisma.service.js');
-const {RecordService}=req('./dist/record/record.service.js');
 const {FinanceService}=req('./dist/finance/finance.service.js');
 const {PaymentSettlementService}=req('./dist/finance/payment-settlement.service.js');
 const {InventoryService}=req('./dist/inventory/inventory.service.js');
@@ -47,7 +46,7 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     const inventory=api.get(InventoryService);
     const seedLegacySale=inventory.syncRecordSalesInTx.bind(inventory);
     inventory.syncRecordSalesInTx=()=>{throw Error('Legacy Core sale policy is disabled for this HTTP fixture');};
-    inventory.syncRecordConsumptionInTx=()=>{throw Error('Legacy Core expense policy is disabled for this HTTP fixture');};
+    assert.equal(typeof inventory.syncRecordConsumptionInTx,'undefined');
     const s=randomUUID();
     const tenant=await db.tenant.create({data:{name:'Ordinary Journal cash proof '+s}});
     const actor=await db.platformAccount.create({data:{email:s+'@example.invalid',passwordHash:'fixture'}});
@@ -356,15 +355,14 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
   }
 });
 
-test('remaining legacy payment and deletion plus explicit storage facts preserve the dated ledger',async()=>{
+test('Core cannot pay a recipe without a Professional plan and stores explicit unknown rates',async()=>{
   const db=new PrismaService();
   try {
     const tenant=await db.tenant.create({data:{name:'Paired recipe lifecycle '+randomUUID()}});
     const tenantId=tenant.id,recordId='recipe-lifecycle',itemId='lifecycle-colour',procedureId='dye',personKey='lifecycle-client';
     const finance=new FinanceService(db,null);
     const inventory=new InventoryService(db,finance,new InventoryCriteriaService(db));
-    const records=new RecordService(db,null,finance,null,inventory);
-    const settlement=new PaymentSettlementService(db,finance,inventory);
+    const settlement=new PaymentSettlementService(db,finance);
     const now=new Date();
     const dated=days=>new Date(now.getTime()-days*86400000).toISOString().slice(0,10);
     const visitDay=dated(2);
@@ -390,44 +388,22 @@ test('remaining legacy payment and deletion plus explicit storage facts preserve
       where:{tenantId,movement:source},include:{movement:true},orderBy:[{createdAt:'asc'},{id:'asc'}],
     });
     const templates=quantity=>[{procedureId,groups:[{name:'Корни',items:[{itemId,unit:'г',quantity}]}]}];
-    const net=async()=> (await savedLines()).reduce((sum,row)=>sum+pDirection(row)*Number(row.quantity),0);
-    const pDirection=row=>row.direction==='OUT'?1:-1;
     // Seed a previously saved recipe. The public Core editor was removed;
     // the real Professional browser editor is verified in the test above.
     await db.record.update({where:{tenantId_recordId:{tenantId,recordId}},data:{data:{
       ...record,consumableTemplates:templates(10),consumablesNote:'Сохранить примечание',consumablesPosted:false,
     }}});
     assert.deepEqual(await savedLines(),[],'Unpaid draft does not touch stock');
-    await settlement.recordPayment(tenantId,{
+    await assert.rejects(settlement.recordPayment(tenantId,{
       source:{type:'record',id:recordId},person:{key:personKey},
       settlement:{items:[{sourceType:'procedure',sourceId:procedureId,name:'Окрашивание',price:1200}]},
       allocations:[{walletId:'cash',walletName:'Касса',amount:1200}],serviceAmount:1200,paymentTiming:'settlement',
       occurredAt:now.toISOString(),
-    });
-    // Expose the confirmed source even though the item has no current
-    // supplier relationship to that catalog.
+    }),/Оплата с расходниками проводится через Professional/);
+    assert.deepEqual(await savedLines(),[]);
+    assert.equal(await db.financeOperation.count({where:{tenantId,sourceId:recordId}}),0);
     const snapshot=await inventory.snapshot(tenantId);
     assert.deepEqual(snapshot.items.find(row=>row.itemId===itemId).purchaseCatalogIds,[oldList.id]);
-    const stockFacts=()=>db.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,[]),
-      {isolationLevel:'RepeatableRead'});
-    const stockFirst=await stockFacts();
-    assert.deepEqual(stockFirst.items[0].unitCostPeriods.map(p=>String(p.unitCost)),['16','20']);
-    assert.equal(stockFirst.record.consumablesNote,'Сохранить примечание');
-    assert.deepEqual(stockFirst.movements[0].lines.map(l=>[l.direction,String(l.quantity),String(l.unitCost)]),[['OUT','10','16']]);
-    assert.equal((await stockFacts()).stockVersion,stockFirst.stockVersion);
-    const first=await savedLines();
-    assert.equal(first.length,1);
-    assert.deepEqual([first[0].movement.kind,first[0].direction,Number(first[0].quantity),Number(first[0].unitCost),Number(first[0].amount)],
-      ['CONSUMPTION','OUT',10,16,160]);
-    assert.equal(first[0].movement.occurredAt.toISOString().slice(0,10),visitDay);
-    await db.$transaction(tx=>records.releaseRecordSalesInTx(tx,tenantId,recordId));
-    assert.equal(await net(),0);
-    const afterRelease=await savedLines();
-    assert.equal(afterRelease.length,2);
-    const reversed=afterRelease.find(row=>row.direction==='IN');
-    assert.deepEqual([reversed.movement.kind,Number(reversed.quantity),Number(reversed.unitCost),Number(reversed.amount)],['CORRECTION',10,16,160]);
-    await db.$transaction(tx=>records.releaseRecordSalesInTx(tx,tenantId,recordId));
-    assert.equal((await savedLines()).length,2,'Repeated reversal must be a no-op');
 
     // Exercise the new storage primitive with an explicit unknown rate for
     // an older visit. The legacy selector would have used the future first rate.

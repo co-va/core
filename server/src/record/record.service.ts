@@ -621,10 +621,18 @@ export class RecordService {
 
   async releaseRecordSalesInTx(tx: Prisma.TransactionClient, tenantId: string, recordId: string) {
     await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId" = ${tenantId} AND "recordId" = ${recordId} FOR UPDATE`;
-    const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId } } });
+    // Storage invariant on the transport for non-recipe deletion: reject
+    // an outstanding stock debit instead of generating its reversal here.
+    const unreturned=await tx.$queryRaw<Array<{id:string}>>`
+      SELECT line."inventoryItemId" AS id
+      FROM "InventoryMovementLine" line JOIN "InventoryMovement" movement
+        ON movement.id=line."inventoryMovementId" AND movement."tenantId"=line."tenantId"
+      WHERE line."tenantId"=${tenantId} AND movement."sourceId"=${recordId}
+        AND movement."sourceType"='record-consumption'
+      GROUP BY line."inventoryItemId",movement."procedureKey"
+      HAVING SUM(CASE WHEN line.direction='OUT' THEN line.quantity ELSE -line.quantity END)<>0 LIMIT 1`;
+    if(unreturned.length)throw new ConflictException('Складской расход возвращается через Professional.');
     await this.inventory.syncRecordSalesInTx(tx, tenantId, recordId, []);
-    if (row && objectValue(row.data).consumablesPosted === true)
-      await this.inventory.syncRecordConsumptionInTx(tx, tenantId, objectValue(row.data), [], true);
   }
 
   async upsertFromOwner(tenantId: string, recordId: string, body: unknown) {
