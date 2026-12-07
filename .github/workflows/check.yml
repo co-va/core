@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-warehouse-fixture"
-          sha="de2061cc761042d213af6da4effbfadf9e3e9b1a"
+          sha="4bbf908c2b9d816a81f97ae6c7acb5a1188393da"
           git init -q "$fixture"
           git -C "$fixture" remote add origin https://github.com/co-va/professional.git
           git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
@@ -934,7 +934,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-db-smoke"
-          sha="de2061cc761042d213af6da4effbfadf9e3e9b1a"
+          sha="4bbf908c2b9d816a81f97ae6c7acb5a1188393da"
           git init -q "$fixture"
           git -C "$fixture" remote add origin https://github.com/co-va/professional.git
           git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
