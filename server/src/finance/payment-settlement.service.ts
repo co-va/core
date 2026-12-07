@@ -248,7 +248,8 @@ export class PaymentSettlementService {
     return operation;
   }
 
-  async recordPayment(tenantId: string, body: unknown) {
+  async recordPayment(tenantId: string, body: unknown,
+    persistRecipe?: (tx: Prisma.TransactionClient, recordId: string) => Promise<unknown>) {
     const input = objectValue(body);
     const source = sourceValue(input.source);
     if (!source.type || !source.id) throw new BadRequestException('У оплаты отсутствует источник');
@@ -363,6 +364,15 @@ export class PaymentSettlementService {
         });
       }
 
+      remainingDue = Math.max(0, money(due - serviceAmount));
+      if (!prepayment && !historicalRecordPayment && source.type === 'record' && remainingDue <= 0.009) {
+        const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
+        const record = objectValue(row?.data);
+        if (row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
+          if (!persistRecipe) throw new ConflictException('Оплата с расходниками проводится через Professional.');
+          await persistRecipe(tx,source.id);
+        }
+      }
       await this.saveSettlement(tx, tenantId, source, settlement);
       const components = splitCashComponents(allocations, cashServiceAmount, tips);
       await this.createOperation(tx, tenantId, {
@@ -394,17 +404,6 @@ export class PaymentSettlementService {
         })),
       });
 
-      remainingDue = Math.max(0, money(due - serviceAmount));
-      if (!prepayment && source.type === 'record' && remainingDue <= 0.009) {
-        const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
-        const record = objectValue(row?.data);
-        // A historical invoice must not unexpectedly consume present-day
-        // stock. Inventory transfer has its own dated movement owner.
-        if (!historicalRecordPayment && row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
-          // The old endpoint cannot commit a payment and silently omit stock.
-          throw new ConflictException('Оплата с расходниками проводится через Professional.');
-        }
-      }
       if (!prepayment && input.finalizeDebt === true && ownerKey) {
         await syncPersonalAccountDebt(tx, {
           tenantId,

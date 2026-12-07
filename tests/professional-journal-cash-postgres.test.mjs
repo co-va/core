@@ -37,7 +37,7 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     controllers:[ProfessionalJournalCashController],providers:[PrismaService,JwtAuthGuard,{
       provide:InventoryService,inject:[PrismaService],
       useFactory:db=>new InventoryService(db,new FinanceService(db,null),new InventoryCriteriaService(db)),
-    }]})(FixtureApp);
+    },{provide:PaymentSettlementService,inject:[PrismaService],useFactory:db=>new PaymentSettlementService(db,new FinanceService(db,null))}]})(FixtureApp);
   const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
   let professional;
   try {
@@ -316,6 +316,24 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     const uiStockSaved=await db.record.findUniqueOrThrow({where:{tenantId_recordId:{tenantId:tenant.id,recordId:uiStock.id}}});
     assert.equal(uiStockSaved.data.consumableTemplates[0].groups[0].items[0].quantity,11);
     assert.equal(uiStockSaved.data.consumablesPosted,false);
+
+    // The existing finance protocol can close this same recipe without
+    // running Core's removed warehouse algorithm. A partial charge must not post.
+    const compatUrl=url.split('/finance/')[0]+'/inventory/records/'+uiStock.id+'/payment-with-stock';
+    const compatPay=amount=>fetch(compatUrl,{method:'POST',headers,body:JSON.stringify({
+      source:{type:'record',id:uiStock.id},person:{key:personKey},
+      settlement:{items:[{sourceType:'procedure',sourceId:procedureId,name:'Окрашивание',price:1200}]},
+      allocations:[{walletId:'cash',walletName:'Касса',amount}],serviceAmount:amount,paymentTiming:'settlement',
+      occurredAt:now.toISOString(),
+    })});
+    const compatLines=()=>db.inventoryMovementLine.findMany({where:{tenantId:tenant.id,
+      movement:{tenantId:tenant.id,sourceType:'record-consumption',sourceId:uiStock.id}}});
+    const compatPart=await compatPay(400);
+    assert.equal(compatPart.status,200,await compatPart.clone().text());
+    assert.deepEqual(await compatLines(),[]);
+    const compatFinal=await compatPay(800);
+    assert.equal(compatFinal.status,200,await compatFinal.clone().text());
+    assert.deepEqual((await compatLines()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost),Number(l.amount)]),[['OUT',11,16,176]]);
 
     assert.deepEqual((await editDocs()).filter(l=>l.direction==='IN').map(l=>[Number(l.quantity),l.containerDelta]),[[170,2]]);
 

@@ -5,6 +5,7 @@ import {timingSafeEqual} from 'node:crypto';
 import {JwtAuthGuard} from '../auth/jwt-auth.guard';
 import {PrismaService} from '../prisma.service';
 import {InventoryService} from '../inventory/inventory.service';
+import {PaymentSettlementService} from './payment-settlement.service';
 import {deleteRecordRowsInTx,setRecordHistoryActorInTx} from '../business-state/record-deletion-storage';
 import {readProfessionalRecordStockFacts} from '../inventory/professional-record-stock-facts';
 import {persistProfessionalJournalCashFacts,readProfessionalJournalCashFacts} from './professional-journal-cash-storage';
@@ -15,7 +16,7 @@ const allowedId=/^[a-zA-Z0-9_-]{1,160}$/;
 @Controller('internal/professional/journal-cash')
 @UseGuards(JwtAuthGuard)
 export class ProfessionalJournalCashController {
-  constructor(private readonly prisma:PrismaService,private readonly inventory:InventoryService){}
+  constructor(private readonly prisma:PrismaService,private readonly inventory:InventoryService,private readonly settlements:PaymentSettlementService){}
 
   private async scope(req:AuthRequest, secret:string, id:string){
     const expected=process.env.INTERNAL_JOURNAL_CASH_KEY??'';
@@ -105,6 +106,18 @@ export class ProfessionalJournalCashController {
       if((error as {code?:string})?.code==='P2034')throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
       throw error;
     }
+  }
+
+  @Post(':recordId/payment-with-stock')
+  async payWithStock(@Req() req:AuthRequest,@Headers('x-professional-journal-key') key:string,
+    @Param('recordId') recordId:string,@Body() input:{payment?:{source?:{type?:string;id?:string}};stockPlan?:unknown}){
+    const {tenantId}=await this.scope(req,key,recordId);
+    if(input?.payment?.source?.type!=='record'||input.payment.source.id!==recordId)
+      throw new BadRequestException('Неверная запись оплаты.');
+    return this.settlements.recordPayment(tenantId,input.payment,async(tx,id)=>{
+      if(id!==recordId||!input.stockPlan)throw new ConflictException('Нет подтверждённого плана расхода.');
+      await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,id,[],input.stockPlan);
+    });
   }
 
   @Post(':recordId')
