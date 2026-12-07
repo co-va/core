@@ -21,6 +21,7 @@ import {
   syncPersonalAccountDebt,
 } from '../loyalty/personal-account-state';
 import { FinanceService } from './finance.service';
+import { planProfessionalPaymentFunding, planProfessionalPaymentRefund } from './professional-payment-plan';
 import { splitCashByComponent } from './position-movements';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
 
@@ -81,34 +82,6 @@ function sourceValue(value: unknown): Source {
 function personKey(value: unknown) {
   const person = objectValue(value);
   return text(person.key ?? person.personKey ?? person.id);
-}
-
-function allocationsValue(value: unknown) {
-  return arrayValue(value)
-    .map((entry) => {
-      const row = objectValue(entry);
-      return {
-        walletId: text(row.walletId),
-        walletName: text(row.walletName),
-        amount: money(row.amount),
-      };
-    })
-    .filter((entry) => entry.walletId && entry.amount > 0);
-}
-
-function depositAllocationsValue(value: unknown) {
-  return arrayValue(value)
-    .map((entry) => {
-      const row = objectValue(entry);
-      return {
-        depositId: text(row.depositId ?? row.sourceId ?? row.id),
-        name: text(row.name ?? row.label),
-        amount: money(row.amount),
-        principalAmount: row.principalAmount == null ? Math.max(0, money(money(row.amount) - money(row.benefitAmount))) : money(row.principalAmount),
-        benefitAmount: row.benefitAmount == null ? Math.max(0, money(money(row.amount) - money(row.principalAmount == null ? row.amount : row.principalAmount))) : money(row.benefitAmount),
-      };
-    })
-    .filter((entry) => entry.depositId && entry.amount > 0);
 }
 
 function canonicalSettlementInput(value: unknown, pricePercent: number) {
@@ -258,23 +231,8 @@ export class PaymentSettlementService {
     if (!source.type || !source.id) throw new BadRequestException('У оплаты отсутствует источник');
     const person = clone(objectValue(input.person));
     const ownerKey = personKey(person);
-    const allocations = allocationsValue(input.allocations);
-    const requestedDepositAllocations = depositAllocationsValue(input.depositAllocations);
-    const personalAccountAmount = money(input.personalAccountAmount);
-    if (!allocations.length && !requestedDepositAllocations.length && personalAccountAmount <= 0) {
-      throw new BadRequestException('Не выбран источник оплаты');
-    }
-    if (personalAccountAmount > 0 && !ownerKey) throw new BadRequestException('Для Личного счёта выберите человека');
-
-    const cashAllocated = money(allocations.reduce((sum, entry) => sum + entry.amount, 0));
-    const depositAllocated = money(requestedDepositAllocations.reduce((sum, entry) => sum + entry.amount, 0));
-    const tips = Math.min(cashAllocated, money(input.tips));
-    const cashServiceAmount = money(cashAllocated - tips);
-    const defaultService = money(cashServiceAmount + depositAllocated + personalAccountAmount);
-    const serviceAmount = money(input.serviceAmount == null ? defaultService : input.serviceAmount);
-    if ((serviceAmount <= 0 && tips <= 0) || money(serviceAmount + tips) !== money(cashAllocated + depositAllocated + personalAccountAmount)) {
-      throw new BadRequestException('Сумма оплаты не совпадает с распределением по источникам');
-    }
+    const { allocations, requestedDepositAllocations, personalAccountAmount, cashAllocated,
+      depositAllocated, tips, cashServiceAmount, serviceAmount } = await planProfessionalPaymentFunding(input, Boolean(ownerKey));
 
     const occurredAt = requiredOccurredAt(input.occurredAt);
     const paymentTiming=text(input.paymentTiming);
@@ -468,60 +426,11 @@ export class PaymentSettlementService {
     const refunds = await tx.financeOperation.findMany({
       where: { tenantId, kind: 'refund', originalOperationId: operationId, status: 'completed' },
     });
-    const refundedTips = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).tips), 0));
-    const refundedService = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).serviceAmount), 0));
-    const tipsRemaining = Math.max(0, money(paymentData.tips - refundedTips));
-    const serviceRemaining = Math.max(0, money(paymentData.serviceAmount - refundedService));
-    const remaining = money(tipsRemaining + serviceRemaining);
-    if (remaining <= 0.009) throw new BadRequestException('Оплата уже возвращена полностью');
-
     const input = objectValue(body);
-    const requested = Math.min(remaining, money(input.amount == null ? remaining : input.amount));
-    if (requested <= 0) throw new BadRequestException('Некорректная сумма возврата');
-    const serviceAmount = Math.min(requested, serviceRemaining);
-    const tips = Math.min(money(requested - serviceAmount), tipsRemaining);
-
-    const originalDeposits = depositAllocationsValue(paymentData.depositAllocations);
-    const restoredByDeposit = new Map<string, { amount: number; principalAmount: number; benefitAmount: number }>();
-    for (const refund of refunds) {
-      for (const allocation of depositAllocationsValue(objectValue(refund.data).depositAllocations)) {
-        const previous = restoredByDeposit.get(allocation.depositId) || { amount: 0, principalAmount: 0, benefitAmount: 0 };
-        restoredByDeposit.set(allocation.depositId, {
-          amount: money(previous.amount + allocation.amount),
-          principalAmount: money(previous.principalAmount + allocation.principalAmount),
-          benefitAmount: money(previous.benefitAmount + allocation.benefitAmount),
-        });
-      }
-    }
-
-    let sourceLeft = serviceAmount;
-    const restoredDeposits: JsonObject[] = [];
-    for (const original of originalDeposits) {
-      const previous = restoredByDeposit.get(original.depositId) || { amount: 0, principalAmount: 0, benefitAmount: 0 };
-      const originalPrincipal = original.principalAmount;
-      const originalBenefit = original.benefitAmount;
-      const principalAvailable = Math.max(0, money(originalPrincipal - previous.principalAmount));
-      const benefitAvailable = Math.max(0, money(originalBenefit - previous.benefitAmount));
-      const available = money(principalAvailable + benefitAvailable);
-      const restore = Math.min(sourceLeft, available);
-      const principalAmount = Math.min(restore, principalAvailable);
-      const benefitAmount = Math.min(money(restore - principalAmount), benefitAvailable);
-      if (restore > 0) restoredDeposits.push({ ...original, amount: restore, principalAmount, benefitAmount });
-      sourceLeft = money(sourceLeft - restore);
-      if (sourceLeft <= 0.009) break;
-    }
-
-    const originalPersonalAccount = money(paymentData.personalAccountAmount);
-    const alreadyRestoredPersonalAccount = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).personalAccountRestored), 0));
-    const personalAccountAvailable = Math.max(0, money(originalPersonalAccount - alreadyRestoredPersonalAccount));
-    const personalAccountRestored = Math.min(sourceLeft, personalAccountAvailable);
-    sourceLeft = money(sourceLeft - personalAccountRestored);
-
-    const cashServiceAmount = sourceLeft;
-    const cashRefund = money(cashServiceAmount + tips);
+    const { serviceAmount, tips, restoredDeposits, personalAccountRestored,
+      cashServiceAmount, cashRefund } = await planProfessionalPaymentRefund(input, paymentData, refunds.map(row => objectValue(row.data)));
     const walletId = text(input.walletId);
     const walletName = text(input.walletName);
-    if (cashRefund > 0.009 && !walletId) throw new BadRequestException('Не выбран кошелёк возврата');
     const occurredAt = requiredOccurredAt(input.occurredAt);
     const refundId = randomUUID();
     const person = clone(objectValue(paymentData.person));
