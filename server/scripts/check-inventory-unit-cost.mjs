@@ -11,6 +11,8 @@ const tenantId = 'unit-cost-smoke-' + randomUUID();
 const rollback = new Error('rollback smoke fixture');
 try {
   await prisma.$transaction(async tx => {
+    const [retired]=await tx.$queryRaw`SELECT to_regprocedure('inventory_current_unit_cost("InventoryItem")') IS NULL AS removed`;
+    assert.equal(retired.removed,true,'The obsolete pricing alias must be removed by migration');
     await tx.tenant.create({data:{id:tenantId,name:'Isolated unit cost smoke'}});
     // Regression: a receipt of one physical tube must not be interpreted
     // as one gram of usable contents. The persisted/API rate is 16.35 ₽/g.
