@@ -368,7 +368,7 @@ export class FinanceService {
   ) {}
 
   calculateSettlement(items: JsonObject[], pricePercent: unknown = 0) {
-    return calculateCanonicalSettlement(items, { pricePercent });
+    return planProfessionalRepricedSettlement('calculate',items,pricePercent);
   }
 
   repriceSettlement(items: JsonObject[], current: unknown, pricePercent: unknown = 0) {
