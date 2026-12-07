@@ -14,7 +14,6 @@ import { assertStockBarcodeAvailable, selectStockIdentifiers, stockIdentifierPai
 type AnyRecord = Record<string, any>;
 type Tx = AnyRecord;
 const PRIMARY_STORAGE = 'primary';
-const RESOURCE_UNITS = new Set(['проц.', 'примен.', 'цикл', 'ч', 'дн.', 'км']);
 
 type PreparedLine = {
   itemId: string;
@@ -162,78 +161,11 @@ function optionalUsageQuantity(value: unknown): number | null {
   return optionalOfferAmount(value, 'Количество списания', 100000000);
 }
 
-function optionalUnit(value: unknown, title: string): string | null {
-  if (value == null || value === '') return null;
-  const unit = canonicalInventoryUnit(value);
-  if (!unit) throw new BadRequestException(title + ': неизвестная единица.');
-  return unit;
-}
 function optionalDate(value: unknown, title: string): Date | null {
   if (value == null || value === '') return null;
   const result = new Date(String(value));
   if (Number.isNaN(result.getTime())) throw new BadRequestException(title + ': неверная дата.');
   return result;
-}
-function optionalPositive(value: unknown, title: string): number | null {
-  if (value == null || value === '') return null;
-  const parsed = Number(String(value).replace(',', '.'));
-  if (!(parsed > 0) || !Number.isFinite(parsed)) throw new BadRequestException(title + ': укажите положительное число.');
-  return parsed;
-}
-function optionalRules(value: unknown): AnyRecord[] | null {
-  if (value == null) return null;
-  if (!Array.isArray(value) || value.length > 30) throw new BadRequestException('Неверные правила пересчёта.');
-  const values = value.map((raw) => {
-    const item = objectValue(raw);
-    const unit = optionalUnit(item.unit, 'Единица пересчёта');
-    const stockPerUnit = optionalPositive(item.stockPerUnit, 'Коэффициент пересчёта');
-    if (!unit || stockPerUnit == null) throw new BadRequestException('Укажите единицу и коэффициент.');
-    return { unit, stockPerUnit };
-  });
-  if (new Set(values.map((row) => row.unit)).size !== values.length)
-    throw new BadRequestException('Повтор единицы пересчёта.');
-  return values;
-}
-function inventoryCardChanges(source: AnyRecord): AnyRecord {
-  const result: AnyRecord = {};
-  if ('catalogName' in source) result.catalogName = optionalText(source.catalogName);
-  if ('nominalQuantity' in source) result.nominalQuantity = optionalPositive(source.nominalQuantity, 'Номинал');
-  if ('nominalUnit' in source) result.nominalUnit = optionalUnit(source.nominalUnit, 'Единица номинала');
-  if ('receiptUnit' in source) result.receiptUnit = optionalUnit(source.receiptUnit, 'Ед. прихода');
-  if ('thresholdUnit' in source) result.thresholdUnit = optionalUnit(source.thresholdUnit, 'Ед. остатка');
-  if ('containerMode' in source) {
-    const mode = text(source.containerMode);
-    if (mode && !['WITH', 'NONE'].includes(mode)) throw new BadRequestException('Тара: WITH или NONE.');
-    result.containerMode = mode || null;
-  }
-  if ('conversionRules' in source) result.conversionRules = optionalRules(source.conversionRules);
-  if ('resourceLimit' in source) result.resourceLimit = optionalPositive(source.resourceLimit, 'Ресурс');
-  if ('resourceStockQuantity' in source) result.resourceStockQuantity = optionalPositive(source.resourceStockQuantity, 'Размер списываемой единицы');
-  if ('resourceUnit' in source) {
-    const unit = text(source.resourceUnit);
-    if (unit && !RESOURCE_UNITS.has(unit)) throw new BadRequestException('Неверная единица ресурса.');
-    result.resourceUnit = unit || null;
-  }
-  if ('resourceExhaustionAction' in source) {
-    const action = text(source.resourceExhaustionAction);
-    if (action && !['WRITE_OFF', 'REVIEW'].includes(action)) throw new BadRequestException('Неверное действие после выработки ресурса.');
-    result.resourceExhaustionAction = action || null;
-  }
-  if ('serviceStartAt' in source) result.serviceStartAt = optionalDate(source.serviceStartAt, 'Начало эксплуатации');
-  if ('serviceEndAt' in source) result.serviceEndAt = optionalDate(source.serviceEndAt, 'Окончание эксплуатации');
-  return result;
-}
-function validateInventoryCard(value: AnyRecord) {
-  if ((value.nominalQuantity != null) !== (value.nominalUnit != null))
-    throw new BadRequestException('Номинал: укажите и число, и единицу.');
-  if ((value.resourceLimit != null) !== (value.resourceUnit != null))
-    throw new BadRequestException('Ресурс: укажите количество и единицу.');
-  if (value.serviceStartAt != null && value.serviceEndAt != null
-    && new Date(value.serviceEndAt).getTime() < new Date(value.serviceStartAt).getTime())
-    throw new BadRequestException('Окончание эксплуатации раньше начала.');
-  if (value.resourceExhaustionAction === 'WRITE_OFF' && value.resourceLimit != null
-    && !(Number(value.resourceStockQuantity ?? 1) > 0))
-    throw new BadRequestException('Укажите количество списания при исчерпании ресурса.');
 }
 function applyMovementQuantityUnits(lines: PreparedLine[], items: AnyRecord[]) {
   const byId = new Map(items.map(item => [item.itemId, item]));
@@ -1447,24 +1379,23 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
-  async createItem(tenantId: string, body: unknown, db?: Tx) {
-    const source = objectValue(body);
-    const name = text(source.name);
-    if (!name) throw new BadRequestException('Укажите наименование позиции');
-    const unit = text(source.unit) || 'шт.';
-    const itemId = text(source.itemId) || randomUUID();
-    const position = this.inventoryPosition(source.position);
-    const initialQuantity = nonNegative(source.quantity);
-    const purchasePrice = nullableNonNegative(source.purchasePrice ?? source.actualPrice ?? source.lastPurchasePrice);
-    const grossWeight = nullableNonNegative(source.grossWeight);
-    const tareWeight = nullableNonNegative(source.tareWeight);
-    if (grossWeight != null && tareWeight != null && tareWeight > grossWeight) {
-      throw new BadRequestException('Масса тары не может быть больше массы брутто');
-    }
+  private stockCardProposal(raw:unknown) {
+    const plan=objectValue(raw);
+    const allowed=new Set(['catalogName','nominalQuantity','nominalUnit','receiptUnit','thresholdUnit','containerMode',
+      'conversionRules','resourceLimit','resourceStockQuantity','resourceUnit','resourceExhaustionAction','serviceStartAt','serviceEndAt',
+      'name','unit','manufacturer','productType','category','location','supplier','minStock','targetStock','packageQuantity',
+      'grossWeight','tareWeight','lastPurchasePrice','referencePrice']);
+    if(Object.keys(plan).some(key=>!allowed.has(key)))throw new BadRequestException('Некорректная карточка склада.');
+    return plan;
+  }
 
-    const card = inventoryCardChanges(source);
-    if (card.receiptUnit && !('thresholdUnit' in card)) card.thresholdUnit = card.receiptUnit;
-    validateInventoryCard(card);
+  async createItem(tenantId: string, body: unknown, db?: Tx) {
+    const source=objectValue(body);
+    const card=this.stockCardProposal(await planProfessionalPurchaseOrder('stock-card',{input:source,create:true}));
+    const {name,unit,lastPurchasePrice:purchasePrice}=card;
+    const itemId=text(source.itemId)||randomUUID();
+    const position=this.inventoryPosition(source.position);
+    const initialQuantity=nonNegative(source.quantity);
     const work = async (tx: Tx) => {
       await this.lockInventoryOrder(tx, tenantId);
       await this.assertInventoryNameAvailable(tx, tenantId, name);
@@ -1492,24 +1423,12 @@ export class InventoryService {
           classificationGroupId,
           ...(criteriaValues === undefined ? {} : { criteriaValues }),
           ...card,
-          manufacturer: optionalText(source.manufacturer),
-          productType: optionalText(source.productType),
           unit,
-          category: optionalText(source.category),
           sku: optionalText(source.sku),
           barcode: optionalText(source.barcode),
           identifierPairs: stockIdentifierPairs({sku:source.sku,barcode:source.barcode}),
-          location: optionalText(source.location),
-          supplier: optionalText(source.supplier),
-          minStock: nullableNonNegative(source.minStock),
-          targetStock: nullableNonNegative(source.targetStock),
           targetStockMode: 'overall',
-          packageQuantity: nullableNonNegative(source.packageQuantity),
           containerCount: optionalContainerInteger(source.containerCount, 'Количество тюбиков'),
-          grossWeight,
-          tareWeight,
-          referencePrice: optionalOfferAmount(source.referencePrice, 'Базовая цена'),
-          lastPurchasePrice: purchasePrice,
           trackLots: source.trackLots !== false,
           canConsume: source.canConsume !== false,
           canSell: source.canSell === true,
@@ -1702,84 +1621,35 @@ export class InventoryService {
       throw new BadRequestException('Порядок изменился в другом окне. Обновите склад.');
     }
 
-    const data: AnyRecord = {};
-    const classificationGroupId = db
-      ? await this.resolveItemGroup(db, tenantId, source, current)
-      : undefined;
-    if (classificationGroupId !== undefined) data.classificationGroupId = classificationGroupId;
-    if ('criteriaValues' in source) data.criteriaValues = await this.criteria.validateSelections(
-      owner as Prisma.TransactionClient, tenantId, source.criteriaValues, current.criteriaValues);
-    if ('name' in source) {
-      const name = text(source.name);
-      if (!name) throw new BadRequestException('Укажите наименование позиции');
-      await this.assertInventoryNameAvailable(owner, tenantId, name, current.id);
-      data.name = name;
-    }
-    if ('unit' in source) {
-      const nextUnit = text(source.unit) || current.unit;
-      if (nextUnit !== current.unit) {
-        const existingMovement = await owner.inventoryMovementLine.findFirst({
-          where: { tenantId, inventoryItemId: current.id },
-          select: { id: true },
-        });
-        if (existingMovement) {
-          throw new BadRequestException('Единицу учёта нельзя менять после складских движений');
-        }
-      }
-      data.unit = nextUnit;
-    }
-    for (const key of ['manufacturer', 'productType', 'category', 'location', 'supplier'] as const) {
-      if (key in source) data[key] = optionalText(source[key]);
-    }
-    if ('code' in source) data.code=await this.manualInventoryCode(owner,tenantId,source.code,current.id);
-    if ('sku' in source || 'barcode' in source) {
-      const identifiers = selectStockIdentifiers(current,source);
-      if (identifiers.barcode !== current.barcode)
-        await assertStockBarcodeAvailable(owner,tenantId,identifiers.barcode,current.id);
+    const [existingMovement,targets,ownerOffer]=await Promise.all([
+      'unit' in source?owner.inventoryMovementLine.findFirst({where:{tenantId,inventoryItemId:current.id},select:{id:true}}):null,
+      'targetStock' in source?owner.inventoryLocationTarget.findMany({where:{tenantId,inventoryItemId:current.id},select:{targetStock:true}}):[],
+      'referencePrice' in source&&current.primaryOfferId?owner.inventorySupplierOffer.findFirst({
+        where:{tenantId,inventoryItemId:current.id,offerId:current.primaryOfferId,isActive:true},
+      }):null,
+    ]);
+    const data=this.stockCardProposal(await planProfessionalPurchaseOrder('stock-card',{
+      input:source,create:false,
+      current:{unit:current.unit,nominalQuantity:current.nominalQuantity,nominalUnit:current.nominalUnit,
+        grossWeight:current.grossWeight,tareWeight:current.tareWeight,resourceLimit:current.resourceLimit,
+        resourceUnit:current.resourceUnit,resourceExhaustionAction:current.resourceExhaustionAction,
+        resourceStockQuantity:current.resourceStockQuantity,serviceStartAt:current.serviceStartAt,serviceEndAt:current.serviceEndAt,
+        targetStock:current.targetStock,targetStockMode:current.targetStockMode},
+      hasMovements:Boolean(existingMovement),targets,
+      offer:ownerOffer?{listPrice:ownerOffer.listPrice,actualPrice:ownerOffer.actualPrice,
+        discountPercent:ownerOffer.discountPercent,agreementPriced:ownerOffer.agreementPriced}:null,
+    }));
+    const classificationGroupId=db?await this.resolveItemGroup(db,tenantId,source,current):undefined;
+    if(classificationGroupId!==undefined)data.classificationGroupId=classificationGroupId;
+    if('criteriaValues' in source)data.criteriaValues=await this.criteria.validateSelections(
+      owner as Prisma.TransactionClient,tenantId,source.criteriaValues,current.criteriaValues);
+    if('name' in data)await this.assertInventoryNameAvailable(owner,tenantId,data.name,current.id);
+    if('code' in source)data.code=await this.manualInventoryCode(owner,tenantId,source.code,current.id);
+    if('sku' in source||'barcode' in source){
+      const identifiers=selectStockIdentifiers(current,source);
+      if(identifiers.barcode!==current.barcode)await assertStockBarcodeAvailable(owner,tenantId,identifiers.barcode,current.id);
       Object.assign(data,identifiers);
     }
-    for (const key of ['minStock', 'targetStock', 'packageQuantity', 'grossWeight', 'tareWeight', 'lastPurchasePrice'] as const) {
-      if (key in source) data[key] = nullableNonNegative(source[key]);
-    }
-    // Existing stock editor may still send an unchanged global target.
-    // Never overwrite a location-derived value, or permit a global target
-    // below the sum of declared per-location targets.
-    if ('targetStock' in source) {
-      if (current.targetStockMode === 'locations') {
-        const previous = current.targetStock == null ? null : decimalNumber(current.targetStock);
-        if (data.targetStock !== previous)
-          throw new BadRequestException('Желаемый остаток рассчитывается по складам.');
-        delete data.targetStock;
-      } else {
-        const targets = await owner.inventoryLocationTarget.findMany({
-          where: { tenantId, inventoryItemId: current.id }, select: { targetStock: true },
-        });
-        const allocated = Math.round(targets.reduce((sum: number, row: AnyRecord) =>
-          sum + decimalNumber(row.targetStock), 0) * 1000) / 1000;
-        if (targets.length && (data.targetStock == null || data.targetStock < allocated))
-          data.targetStock = allocated;
-      }
-    }
-    if ('referencePrice' in source) {
-      // A priced primary supplier owns the current quote. Manual edits would
-      // create a competing price; edit the supplier catalog instead.
-      if (current.primaryOfferId) {
-        const ownerOffer = await owner.inventorySupplierOffer.findFirst({
-          where: { tenantId, inventoryItemId: current.id,
-            offerId: current.primaryOfferId, isActive: true },
-        });
-        if (ownerOffer && effectiveSupplierOfferPrice(ownerOffer) != null)
-          throw new BadRequestException('Цена поступает из прайса поставщика. Измените её у контрагента.');
-      }
-      data.referencePrice = optionalOfferAmount(source.referencePrice, 'Базовая цена');
-    }
-    const grossWeight = 'grossWeight' in data ? data.grossWeight : (current.grossWeight == null ? null : decimalNumber(current.grossWeight));
-    const tareWeight = 'tareWeight' in data ? data.tareWeight : (current.tareWeight == null ? null : decimalNumber(current.tareWeight));
-    if (grossWeight != null && tareWeight != null && tareWeight > grossWeight) {
-      throw new BadRequestException('Масса тары не может быть больше массы брутто');
-    }
-    Object.assign(data, inventoryCardChanges(source));
-    validateInventoryCard({ ...current, ...data });
     if ('trackLots' in source) data.trackLots = source.trackLots !== false;
     if ('canConsume' in source) data.canConsume = source.canConsume !== false;
     if ('canSell' in source) data.canSell = source.canSell === true;
