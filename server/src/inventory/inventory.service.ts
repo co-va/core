@@ -2100,7 +2100,7 @@ export class InventoryService {
   async createMovement(tenantId: string, body: unknown) {
     await this.prisma.$transaction(async (tx: Tx) => {
       await this.createMovementInTx(tx, tenantId, objectValue(body));
-    });
+    }, { timeout: 30000 });
     return this.snapshot(tenantId);
   }
 
@@ -2109,7 +2109,7 @@ export class InventoryService {
     if (!sources.length) return this.snapshot(tenantId);
     await this.prisma.$transaction(async (tx: Tx) => {
       for (const source of sources) await this.createMovementInTx(tx, tenantId, source);
-    });
+    }, { timeout: 30000 });
     return this.snapshot(tenantId);
   }
 
@@ -2435,14 +2435,6 @@ export class InventoryService {
       if (outgoing > available + EPSILON) throw new BadRequestException('Недостаточный остаток в месте хранения.');
     }
 
-    const selectedOfferIds = [...new Set(lines
-      .filter((line) => line.direction === 'IN' && line.offerId && !raw.historicalTransfer)
-      .map((line) => line.offerId))];
-    const selectedOffers = selectedOfferIds.length ? await tx.inventorySupplierOffer.findMany({
-      where: { tenantId, isActive: true, offerId: { in: selectedOfferIds } },
-    }) : [];
-    const offerById = new Map((selectedOffers as AnyRecord[]).map((offer) => [offer.offerId, offer]));
-
     // Check expected gram balances inside the same transaction before
     // adjusting either grams or physical tubes (not only in the UI).
     if (kind === 'ADJUSTMENT' && lines.some(line => line.expectedQuantity !== null)) {
@@ -2463,6 +2455,55 @@ export class InventoryService {
       }
     }
 
+    const occurredAt = dateValue(raw.occurredAt);
+    const inbound = lines.flatMap((line, position) => line.quantity > 0 && line.direction === 'IN' ? [position] : []);
+    const inboundByPosition = new Map<number, AnyRecord>();
+    if (inbound.length) {
+      const inventoryItemIds = [...new Set(inbound.map(position => itemById.get(lines[position].itemId)?.id))];
+      const offerIds = raw.historicalTransfer ? [] : [...new Set(inbound.map(position => lines[position].offerId).filter(Boolean))];
+      const [offers, laterOut, laterReceipts] = await Promise.all([
+        offerIds.length ? tx.inventorySupplierOffer.findMany({
+          where: { tenantId, inventoryItemId: { in: inventoryItemIds }, offerId: { in: offerIds }, isActive: true },
+          select: { offerId: true, inventoryItemId: true, listPrice: true, actualPrice: true, agreementPriced: true,
+            discountPercent: true, unitsPerOffer: true, supplier: true },
+        }) : [],
+        kind === 'RECEIPT' && !raw.historicalTransfer ? tx.inventoryMovementLine.findMany({
+          where: { tenantId, inventoryItemId: { in: inventoryItemIds }, direction: 'OUT',
+            movement: { tenantId, occurredAt: { gte: occurredAt } } },
+          distinct: ['inventoryItemId'], select: { inventoryItemId: true },
+        }) : [],
+        kind === 'RECEIPT' && !raw.historicalTransfer ? tx.inventoryMovementLine.findMany({
+          where: { tenantId, inventoryItemId: { in: inventoryItemIds }, direction: 'IN', costKnown: true,
+            movement: { tenantId, kind: 'RECEIPT', occurredAt: { gt: occurredAt } } },
+          distinct: ['inventoryItemId'], select: { inventoryItemId: true },
+        }) : [],
+      ]);
+      const outs = new Set(laterOut.map((row: AnyRecord) => row.inventoryItemId));
+      const receipts = new Set(laterReceipts.map((row: AnyRecord) => row.inventoryItemId));
+      const result = await planProfessionalPurchaseOrder('movement-inbound-cost', {
+        lines: lines.map((row, position) => ({
+          position, inventoryItemId: itemById.get(row.itemId)?.id, direction: row.direction, quantity: row.quantity,
+          ...(row.direction === 'IN' ? { offerId: row.offerId, unitCost: row.unitCost, listPrice: row.listPrice,
+            discountPercent: row.discountPercent, supplier: row.supplier } : {}),
+        })),
+        items: items.map((row: AnyRecord) => ({ id: row.id, supplier: row.supplier, lastPurchasePrice: row.lastPurchasePrice,
+          laterOut: outs.has(row.id), laterReceipt: receipts.has(row.id) })),
+        offers, kind, historical: Boolean(raw.historicalTransfer), explicitPrices: Boolean(options.explicitMovementPrices),
+        supplier: optionalText(raw.supplier),
+      });
+      const expected = new Set(inbound);
+      if (!Array.isArray(result.decisions) || result.decisions.length !== expected.size ||
+          result.decisions.some((row: AnyRecord) => !row || !expected.delete(row.position) ||
+            typeof row.known !== 'boolean' || typeof row.skipRebuild !== 'boolean' ||
+            !Number.isFinite(row.unitCost) || row.unitCost < 0 || !Number.isFinite(row.amount) || row.amount < 0 ||
+            (row.listPrice !== null && !Number.isFinite(row.listPrice)) ||
+            (row.discountPercent !== null && !Number.isFinite(row.discountPercent)) ||
+            (row.nextPurchasePrice !== null && (!Number.isFinite(row.nextPurchasePrice) || row.nextPurchasePrice < 0)) ||
+            typeof row.supplier !== 'string'))
+        throw new BadRequestException('Некорректный план цены складского движения.');
+      for (const row of result.decisions) inboundByPosition.set(row.position, row);
+    }
+
     const movement = await tx.inventoryMovement.create({
       data: {
         tenantId,
@@ -2478,7 +2519,7 @@ export class InventoryService {
         procedureKey: optionalText(raw.procedureKey),
         workplaceKey: optionalText(raw.workplaceKey),
         note: optionalText(raw.note),
-        occurredAt: dateValue(raw.occurredAt),
+        occurredAt,
       },
     });
 
@@ -2510,22 +2551,9 @@ export class InventoryService {
       affectedInternalIds.add(item.id);
 
       if (line.direction === 'IN') {
-        const offer = line.offerId && !raw.historicalTransfer ? offerById.get(line.offerId) : null;
-        if (line.offerId && !raw.historicalTransfer && (!offer || offer.inventoryItemId !== item.id)) {
-          throw new BadRequestException('Предложение не принадлежит выбранному продукту');
-        }
-        // Purchase quantities and costs are always expressed in this item's stock unit.
-        // User-supplied actual cost wins; the selected offer supplies only a default.
-        const offerUnitPrice = offer ? supplierOfferUnitPrice(offer) : null;
-        const receiptRate = options.explicitMovementPrices ? line.unitCost : line.unitCost ?? offerUnitPrice ?? (raw.historicalTransfer || item.lastPurchasePrice == null ? null : Number(item.lastPurchasePrice));
-        const knownReceiptRate = receiptRate != null && Number.isFinite(receiptRate) && receiptRate >= 0;
-        const unitCost = knownReceiptRate ? (receiptRate ?? 0) : 0;
-        const packSize = offer?.unitsPerOffer == null ? null : decimalNumber(offer.unitsPerOffer);
-        const offeredListPrice = offer?.listPrice == null || packSize == null || packSize <= 0
-          ? null : decimalNumber(offer.listPrice) / packSize;
-        const lotListPrice = line.listPrice ?? offeredListPrice;
-        const lotDiscount = line.discountPercent ?? (offer?.discountPercent == null ? null : decimalNumber(offer.discountPercent));
-        const lotSupplier = line.supplier || offer?.supplier || optionalText(raw.supplier) || item.supplier;
+        const planned = inboundByPosition.get(position) as AnyRecord;
+        const { unitCost, known: knownReceiptRate, amount, listPrice: lotListPrice, discountPercent: lotDiscount,
+          supplier: lotSupplier, nextPurchasePrice, skipRebuild } = planned;
         const lineRow = await tx.inventoryMovementLine.create({
           data: {
             tenantId,
@@ -2538,7 +2566,7 @@ export class InventoryService {
             costKnown: knownReceiptRate,
             quantity: line.quantity,
             unitCost,
-            amount: line.quantity * unitCost,
+            amount,
             expectedQuantity: line.expectedQuantity,
             actualQuantity: line.actualQuantity,
             ...physical,
@@ -2570,31 +2598,14 @@ export class InventoryService {
             allocationId: randomUUID(),
             quantity: line.quantity,
             unitCost,
-            amount: line.quantity * unitCost,
+            amount,
           },
         });
-        if (kind === 'RECEIPT' && !raw.historicalTransfer) {
-          const laterOut = await tx.inventoryMovementLine.findFirst({
-            where: { tenantId, inventoryItemId: item.id, direction: 'OUT',
-              movement: { tenantId, occurredAt: { gte: movement.occurredAt } } },
-            select: { id: true },
-          });
-          if (!laterOut) {
-            if (knownReceiptRate) {
-              const laterReceipt = await tx.inventoryMovementLine.findFirst({
-                where: { tenantId, inventoryItemId: item.id, direction: 'IN', costKnown: true,
-                  movement: { tenantId, kind: 'RECEIPT', occurredAt: { gt: movement.occurredAt } } },
-                select: { id: true },
-              });
-              if (!laterReceipt) {
-                await tx.inventoryItem.update({ where: { id: item.id }, data: { lastPurchasePrice: unitCost } });
-                item.lastPurchasePrice = unitCost;
-              }
-            }
-            // An appended receipt already created its physical lot; no rebuild.
-            affectedInternalIds.delete(item.id);
-          }
+        if (nextPurchasePrice !== null) {
+          await tx.inventoryItem.update({ where: { id: item.id }, data: { lastPurchasePrice: nextPurchasePrice } });
+          item.lastPurchasePrice = nextPurchasePrice;
         }
+        if (skipRebuild) affectedInternalIds.delete(item.id);
         continue;
       }
 
