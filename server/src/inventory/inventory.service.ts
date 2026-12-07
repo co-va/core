@@ -919,98 +919,59 @@ export class InventoryService {
     return code;
   }
 
-  private inventoryPosition(value: unknown): number {
-    if (value == null) return 0;
-    if (!Number.isSafeInteger(value) || Number(value) < 0 || Number(value) > 2147483647)
-      throw new BadRequestException('Порядковый номер должен быть целым положительным числом или пустым');
-    return Number(value);
-  }
-
-  // Serialize reorder and number edits for this tenant. Only product positions
-  // are written; stock quantities, lots, movements and company data remain intact.
   private async lockInventoryOrder(tx: Tx, tenantId: string) {
     const key = `inventory-order:${tenantId}`;
     await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${key}))`;
   }
 
-  // An occupied number is an insertion point, not a validation failure.
-  // Shift the consecutive occupied slots inside this manufacturer only.
-  private async freeInventoryPosition(tx: Tx, tenantId: string, manufacturer: string, position: number, excludeId = '', oldPosition = 0) {
-    if (!Number.isSafeInteger(position) || position < 1)
-      throw new BadRequestException('Номер позиции должен быть положительным.');
-    // Moving an already-numbered item down uses the vacated slot above it:
-    // 2 → 4 shifts old 3 to 2 and old 4 to 3, instead of leaving an empty 2.
-    if (oldPosition > 0 && oldPosition < position) {
-      const between: AnyRecord[] = await tx.inventoryItem.findMany({
-        where: {
-          tenantId, archivedAt: null, manufacturer,
-          position: { gt: oldPosition, lte: position },
-          ...(excludeId ? { id: { not: excludeId } } : {}),
-        },
-        select: { id: true, position: true },
-        orderBy: [{ position: 'asc' }, { id: 'asc' }],
-      });
-      for (const row of between) {
-        await tx.inventoryItem.update({ where: { id: row.id }, data: { position: row.position - 1 } });
-      }
-      return;
-    }
-    const rows: AnyRecord[] = await tx.inventoryItem.findMany({
-      where: {
-        tenantId, archivedAt: null, manufacturer, position: { gte: position },
-        ...(excludeId ? { id: { not: excludeId } } : {}),
-      },
-      select: { id: true, position: true },
-      orderBy: [{ position: 'asc' }, { id: 'asc' }],
+  private stockRankFacts(tx: Tx, tenantId: string, manufacturer?: string) {
+    return tx.inventoryItem.findMany({
+      where: { tenantId, archivedAt: null, ...(manufacturer === undefined ? {} : { manufacturer }) },
+      select: { id: true, itemId: true, position: true, name: true, manufacturer: true },
+      orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }, { id: 'asc' }],
     });
-    let occupied = position;
-    for (const row of rows) {
-      if (row.position !== occupied || (oldPosition > 0 && occupied >= oldPosition)) break;
-      occupied += 1;
-      await tx.inventoryItem.update({ where: { id: row.id }, data: { position: occupied } });
-    }
   }
 
-  // Every active item has a positive, consecutive rank inside its manufacturer.
-  // Previously unnumbered legacy items join the end. Explicitly cleared
-  // selections move after all other items, in their former relative order.
-  // One atomic SQL update changes positions only; never stock or movements.
-  private async compactInventoryPositions(tx: Tx, tenantId: string, manufacturer: string,
-    clearItemIds: Set<string> = new Set()): Promise<{ itemId: string; position: number }[]> {
-    const rows: AnyRecord[] = await tx.inventoryItem.findMany({
-      where: { tenantId, manufacturer, archivedAt: null },
-      select: { id: true, itemId: true, position: true, name: true },
-      orderBy: [{ position: 'asc' }, { name: 'asc' }, { id: 'asc' }],
-    });
-    const collator = new Intl.Collator('ru', { numeric: true, sensitivity: 'base' });
-    const ordered = [...rows].sort((a, b) => {
-      const rank = (item: AnyRecord) => Number(item.position) > 0
-        ? Number(item.position) : Number.MAX_SAFE_INTEGER;
-      return rank(a) - rank(b)
-        || collator.compare(String(a.name || ''), String(b.name || ''))
-        || String(a.id).localeCompare(String(b.id));
-    });
-    const remaining = ordered.filter(row => !clearItemIds.has(String(row.itemId)));
-    const moved = ordered.filter(row => clearItemIds.has(String(row.itemId)));
-    const positions = [...remaining, ...moved].map((row, index) => ({
-      id: row.id,
-      itemId: String(row.itemId),
-      before: Number(row.position) || 0,
-      position: index + 1,
-    }));
-    if (positions.length > 2147483647)
-      throw new BadRequestException('Слишком много позиций для нумерации.');
-    const changes = positions.filter(row => row.before !== row.position);
-    if (changes.length) {
-      const cases = changes.map(row => Prisma.sql`WHEN ${row.id} THEN ${row.position}`);
+  private async writeStockRanks(tx: Tx, tenantId: string, facts: AnyRecord[], ranks: unknown) {
+    const known = new Map(facts.map(row => [row.id, row])), seen = new Set<string>();
+    if (!Array.isArray(ranks) || ranks.length > known.size)
+      throw new BadRequestException('Некорректный план нумерации складских позиций.');
+    const changes: AnyRecord[] = [];
+    const positions: {itemId: string; position: number}[] = [];
+    for (const rank of ranks) {
+      const row = known.get(rank?.id);
+      if (!row || seen.has(rank.id) || !Number.isSafeInteger(rank.position) || rank.position < 1 || rank.position > 2147483647)
+        throw new BadRequestException('Некорректный план нумерации складских позиций.');
+      seen.add(rank.id);
+      if (Number(row.position) !== rank.position) changes.push(rank);
+      positions.push({ itemId: row.itemId, position: rank.position });
+    }
+    for (let offset = 0; offset < changes.length; offset += 4000) {
+      const batch = changes.slice(offset, offset + 4000);
+      const cases = batch.map(row => Prisma.sql`WHEN ${row.id} THEN ${row.position}`);
       await tx.$executeRaw(Prisma.sql`
-        UPDATE "InventoryItem"
-        SET "position" = CASE "id" ${Prisma.join(cases, ' ')} ELSE "position" END
-        WHERE "tenantId" = ${tenantId}
-          AND "id" IN (${Prisma.join(changes.map(row => row.id))})
+        UPDATE "InventoryItem" SET "position" = CASE "id" ${Prisma.join(cases, ' ')} ELSE "position" END
+        WHERE "tenantId" = ${tenantId} AND "id" IN (${Prisma.join(batch.map(row => row.id))})
       `);
     }
-    return positions.map(({ itemId, position }) => ({ itemId, position }));
+    return positions;
+  }
+
+  private async compactInventoryPositions(tx: Tx, tenantId: string, manufacturer: string,
+    clearItemIds: Set<string> = new Set()): Promise<{ itemId: string; position: number }[]> {
+    const items = await this.stockRankFacts(tx, tenantId, manufacturer);
+    if (!items.length) return [];
+    const plan = await planProfessionalPurchaseOrder('stock-ranks', { operation: 'compact', items, moved: [...clearItemIds] });
+    return this.writeStockRanks(tx, tenantId, items, plan.ranks);
+  }
+
+  private async placeStockItem(tx: Tx, tenantId: string, manufacturer: string, requested: unknown, existingId?: string) {
+    const items = await this.stockRankFacts(tx, tenantId, manufacturer);
+    const plan = await planProfessionalPurchaseOrder('stock-ranks', { operation: 'place', items, requested, existingId });
+    if (!Number.isSafeInteger(plan.position) || plan.position < 1 || plan.position > 2147483647)
+      throw new BadRequestException('Некорректный порядковый номер.');
+    await this.writeStockRanks(tx, tenantId, items, plan.ranks);
+    return plan.position;
   }
 
   // "Clear number" means MOVE TO END. Every selected item is numbered
@@ -1080,37 +1041,12 @@ export class InventoryService {
 
     await this.prisma.$transaction(async (tx: Tx) => {
       await this.lockInventoryOrder(tx, tenantId);
-      const pending = [];
-      // Validate EVERY company's complete visible snapshot before the first
-      // SQL UPDATE. A stale second manufacturer cannot partially apply edits.
-      for (const plan of plans) {
-        const items: AnyRecord[] = await tx.inventoryItem.findMany({
-          where: { tenantId, archivedAt: null, manufacturer: plan.manufacturer },
-          select: { id: true, itemId: true, position: true },
-        });
-        const byId = new Map(items.map(item=>[String(item.itemId),item]));
-        if (plan.itemIds.length !== items.length
-          || plan.itemIds.some(id=>!byId.has(id)))
-          throw new BadRequestException('Список материалов изменился. Обновите склад.');
-        const ordered = plan.itemIds.map(id=>byId.get(id)!);
-        if (ordered.some((item,index)=>
-          Number(item.position)!==plan.previousPositions[index]))
-          throw new BadRequestException('Порядок изменён в другом окне. Обновите список.');
-        const changes = ordered.map((item,index)=>({id:item.id,
-          before:Number(item.position)||0,position:index+1}))
-          .filter(row=>row.before!==row.position);
-        pending.push(changes);
-      }
-      for (const changes of pending) {
-        if (!changes.length) continue;
-        const cases = changes.map(row=>Prisma.sql`WHEN ${row.id} THEN ${row.position}`);
-        await tx.$executeRaw(Prisma.sql`
-          UPDATE "InventoryItem"
-          SET "position" = CASE "id" ${Prisma.join(cases,' ')} ELSE "position" END
-          WHERE "tenantId" = ${tenantId}
-            AND "id" IN (${Prisma.join(changes.map(row=>row.id))})
-        `);
-      }
+      const items = await tx.inventoryItem.findMany({
+        where: { tenantId, archivedAt: null, manufacturer: { in: plans.map(plan => plan.manufacturer) } },
+        select: { id: true, itemId: true, manufacturer: true, position: true },
+      });
+      const result = await planProfessionalPurchaseOrder('stock-ranks', { operation: 'reorder', items, plans });
+      await this.writeStockRanks(tx, tenantId, items, result.ranks);
     }, { maxWait:10000, timeout:120000 });
     return this.snapshot(tenantId);
   }
@@ -1132,7 +1068,6 @@ export class InventoryService {
     const card=this.stockCardProposal(await planProfessionalPurchaseOrder('stock-card',{input:source,create:true}));
     const {name,unit,lastPurchasePrice:purchasePrice}=card;
     const itemId=text(source.itemId)||randomUUID();
-    const position=this.inventoryPosition(source.position);
     const initialQuantity=nonNegative(source.quantity);
     const work = async (tx: Tx) => {
       await this.lockInventoryOrder(tx, tenantId);
@@ -1140,14 +1075,7 @@ export class InventoryService {
       await assertStockBarcodeAvailable(tx,tenantId,card.barcode);
       const code=await this.manualInventoryCode(tx,tenantId,source.code);
       const manufacturer = optionalText(source.manufacturer);
-      // Normalize older gaps/blank ranks before determining an insertion slot.
-      const existing = await this.compactInventoryPositions(tx, tenantId, manufacturer);
-      const assignedPosition = position > 0 ? Math.min(position, existing.length + 1)
-        : existing.length + 1;
-      if (assignedPosition > 2147483647)
-        throw new BadRequestException('Невозможно добавить позицию: список заполнен.');
-      if (position > 0)
-        await this.freeInventoryPosition(tx, tenantId, manufacturer, assignedPosition);
+      const assignedPosition = await this.placeStockItem(tx, tenantId, manufacturer, source.position);
       const classificationGroupId = await this.resolveItemGroup(tx, tenantId, source);
       const criteriaValues = 'criteriaValues' in source
         ? await this.criteria.validateSelections(tx as Prisma.TransactionClient, tenantId, source.criteriaValues)
@@ -1358,22 +1286,9 @@ export class InventoryService {
     const manufacturer = 'manufacturer' in data ? data.manufacturer : current.manufacturer;
     const changedManufacturer = manufacturer !== current.manufacturer;
     const positionSpecified = 'position' in source;
-    if (positionSpecified || changedManufacturer) {
-      const existing = await this.compactInventoryPositions(owner, tenantId, manufacturer);
-      const oldPosition = changedManufacturer ? 0
-        : existing.find(row => row.itemId === itemId)?.position || 0;
-      const requested = positionSpecified ? this.inventoryPosition(source.position) : 0;
-      // An empty number means "to the end", not an unassigned rank.
-      const nextPosition = requested > 0
-        ? Math.min(requested, existing.length + (changedManufacturer ? 1 : 0))
-        : existing.length + (changedManufacturer ? 1 : 0);
-      if (nextPosition < 1 || nextPosition > 2147483647)
-        throw new BadRequestException('Невозможно определить новый порядковый номер.');
-      if (nextPosition !== oldPosition)
-        await this.freeInventoryPosition(owner, tenantId, manufacturer, nextPosition,
-          current.id, oldPosition);
-      data.position = nextPosition;
-    }
+    if (positionSpecified || changedManufacturer) data.position = await this.placeStockItem(
+      owner, tenantId, manufacturer, positionSpecified ? source.position : null, changedManufacturer ? undefined : current.id,
+    );
     if (source.archived === true) {
       if (!db) throw new BadRequestException('Для удаления требуется транзакция.');
       await this.assertItemsCanBeArchived(db, tenantId, [current]);
@@ -2433,30 +2348,16 @@ export class InventoryService {
   // each manufacturer's relative order and assign 1..N only if needed.
   // No stock quantity, movement, price or item association is modified.
   async repairItemPositions(tenantId: string) {
-    const changedManufacturers: string[] = [];
-    const positions: { itemId: string; position: number }[] = [];
-    await this.prisma.$transaction(async (tx: Tx) => {
+    return this.prisma.$transaction(async (tx: Tx) => {
       await this.lockInventoryOrder(tx, tenantId);
-      const rows: AnyRecord[] = await tx.inventoryItem.findMany({
-        where: { tenantId, archivedAt: null },
-        select: { manufacturer: true, position: true },
-        orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }],
-      });
-      const groups = new Map<string, number[]>();
-      for (const row of rows) {
-        const manufacturer = String(row.manufacturer || '');
-        if (!groups.has(manufacturer)) groups.set(manufacturer, []);
-        groups.get(manufacturer)!.push(Number(row.position) || 0);
-      }
-      for (const [manufacturer, numbers] of groups) {
-        // Missing, duplicate and gapped ranks violate the same 1..N invariant.
-        const ordered = numbers.sort((a,b)=>a-b);
-        if (ordered.every((position,index)=>position===index+1)) continue;
-        positions.push(...await this.compactInventoryPositions(tx,tenantId,manufacturer));
-        changedManufacturers.push(manufacturer);
-      }
+      const items = await this.stockRankFacts(tx, tenantId);
+      if (!items.length) return { repairedManufacturers: [], positions: [] };
+      const result = await planProfessionalPurchaseOrder('stock-ranks', { operation: 'repair', items });
+      const allowed = new Set(items.map((row: AnyRecord) => row.manufacturer));
+      if (!Array.isArray(result.manufacturers) || result.manufacturers.some((name: string) => !allowed.delete(name)))
+        throw new BadRequestException('Некорректный план восстановления номеров.');
+      return { repairedManufacturers: result.manufacturers, positions: await this.writeStockRanks(tx, tenantId, items, result.ranks) };
     }, { maxWait: 10000, timeout: 120000 });
-    return { repairedManufacturers: changedManufacturers, positions };
   }
 
 }
