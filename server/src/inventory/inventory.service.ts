@@ -1347,71 +1347,79 @@ export class InventoryService {
     return item;
   }
 
-  async createSupplierOffer(tenantId: string, itemId: string, body: unknown) {
+  private async lockSupplierOfferItem(tx: Tx, tenantId: string, itemId: string) {
+    await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId} AND "itemId"=${itemId} FOR UPDATE`;
+    return this.findCatalogItem(tx, tenantId, itemId);
+  }
+
+  private stockOfferFields(raw: unknown) {
+    const data = objectValue(raw);
+    const numbers = new Set(['listPrice','discountPercent','actualPrice','unitsPerOffer']);
+    const strings = new Set(['supplier','supplierSku','note']);
+    if (Object.entries(data).some(([key,value]) =>
+      numbers.has(key) ? value !== null && (typeof value !== 'number' || value < 0 || !Number.isFinite(value))
+        : strings.has(key) ? typeof value !== 'string' : key !== 'isActive' || value !== false))
+      throw new BadRequestException('Некорректный план предложения поставщика.');
+    return data;
+  }
+
+  private stockOfferItemFields(raw: unknown, offerId: string | null) {
+    const data = objectValue(raw);
+    if (Object.entries(data).some(([key,value]) => key === 'primaryOfferId' ? value !== offerId
+      : key === 'referencePrice' ? typeof value !== 'number' || value < 0 || !Number.isFinite(value)
+      : ['supplier','catalogName'].includes(key) ? typeof value !== 'string' : true))
+      throw new BadRequestException('Некорректный план основной цены.');
+    return data;
+  }
+
+  private offerInput(body: unknown) {
     const source = objectValue(body);
-    const supplier = text(source.supplier);
-    if (!supplier) throw new BadRequestException('Укажите место покупки или поставщика');
-    const item = await this.findCatalogItem(this.prisma, tenantId, itemId);
-    await this.prisma.inventorySupplierOffer.create({
-      data: {
-        tenantId,
-        inventoryItemId: item.id,
-        offerId: randomUUID(),
-        supplier,
-        listPrice: optionalOfferAmount(source.listPrice, 'Цена по прайсу'),
-        discountPercent: optionalOfferAmount(source.discountPercent, 'Скидка', 100),
-        actualPrice: optionalOfferAmount(source.actualPrice, 'Цена покупки'),
-        unitsPerOffer: source.unitsPerOffer == null || source.unitsPerOffer === ''
-          ? null : offerPackSize(source.unitsPerOffer),
-        supplierSku: optionalText(source.supplierSku),
-        note: optionalText(source.note),
-        isActive: true,
-      },
-    });
+    return Object.fromEntries(['supplier','supplierSku','listPrice','discountPercent','actualPrice','unitsPerOffer','note']
+      .filter(key => key in source).map(key => [key, source[key]]));
+  }
+
+  async createSupplierOffer(tenantId: string, itemId: string, body: unknown) {
+    await this.prisma.$transaction(async (tx: Tx) => {
+      const item = await this.lockSupplierOfferItem(tx, tenantId, itemId);
+      const plan = await planProfessionalPurchaseOrder('stock-supplier-offer', { operation: 'create', input: this.offerInput(body) });
+      await tx.inventorySupplierOffer.create({
+        data: { ...this.stockOfferFields(plan.offer), tenantId, inventoryItemId: item.id, offerId: randomUUID(), isActive: true },
+      });
+    }, { timeout: 15000 });
     return this.snapshot(tenantId);
   }
 
   async updateSupplierOffer(tenantId: string, itemId: string, offerId: string, body: unknown) {
-    const item = await this.findCatalogItem(this.prisma, tenantId, itemId);
-    const offer = await this.prisma.inventorySupplierOffer.findFirst({
-      where: { tenantId, inventoryItemId: item.id, offerId, isActive: true },
-    });
-    if (!offer) throw new NotFoundException('Предложение поставщика не найдено');
-    const source = objectValue(body);
-    const data: AnyRecord = {};
-    if ('supplier' in source) {
-      const supplier = text(source.supplier);
-      if (!supplier) throw new BadRequestException('Укажите место покупки или поставщика');
-      data.supplier = supplier;
-    }
-    if ('listPrice' in source) data.listPrice = optionalOfferAmount(source.listPrice, 'Цена по прайсу');
-    if ('discountPercent' in source) data.discountPercent = optionalOfferAmount(source.discountPercent, 'Скидка', 100);
-    if ('actualPrice' in source) data.actualPrice = optionalOfferAmount(source.actualPrice, 'Цена покупки');
-    if ('unitsPerOffer' in source) data.unitsPerOffer = source.unitsPerOffer == null || source.unitsPerOffer === ''
-      ? null : offerPackSize(source.unitsPerOffer);
-    if ('supplierSku' in source) data.supplierSku = optionalText(source.supplierSku);
-    if ('note' in source) data.note = optionalText(source.note);
     await this.prisma.$transaction(async (tx: Tx) => {
-      await tx.inventorySupplierOffer.update({ where: { id: offer.id }, data });
-      if (item.primaryOfferId === offerId && data.supplier !== undefined) {
-        await tx.inventoryItem.update({ where: { id: item.id }, data: { supplier: data.supplier } });
-      }
-    });
+      const item = await this.lockSupplierOfferItem(tx, tenantId, itemId);
+      const offer = await tx.inventorySupplierOffer.findFirst({
+        where: { tenantId, inventoryItemId: item.id, offerId, isActive: true }, select: { id: true },
+      });
+      if (!offer) throw new NotFoundException('Предложение поставщика не найдено');
+      const plan = await planProfessionalPurchaseOrder('stock-supplier-offer', {
+        operation: 'update', input: this.offerInput(body), primaryOfferId: item.primaryOfferId, offerId,
+      });
+      await tx.inventorySupplierOffer.update({ where: { id: offer.id }, data: this.stockOfferFields(plan.offer) });
+      const patch = this.stockOfferItemFields(plan.item, item.primaryOfferId);
+      if (Object.keys(patch).length) await tx.inventoryItem.update({ where: { id: item.id }, data: patch });
+    }, { timeout: 15000 });
     return this.snapshot(tenantId);
   }
 
   async archiveSupplierOffer(tenantId: string, itemId: string, offerId: string) {
     await this.prisma.$transaction(async (tx: Tx) => {
-      const item = await this.findCatalogItem(tx, tenantId, itemId);
+      const item = await this.lockSupplierOfferItem(tx, tenantId, itemId);
       const offer = await tx.inventorySupplierOffer.findFirst({
-        where: { tenantId, inventoryItemId: item.id, offerId, isActive: true },
+        where: { tenantId, inventoryItemId: item.id, offerId, isActive: true }, select: { id: true },
       });
       if (!offer) throw new NotFoundException('Предложение поставщика не найдено');
-      await tx.inventorySupplierOffer.update({ where: { id: offer.id }, data: { isActive: false } });
-      if (item.primaryOfferId === offerId) {
-        await tx.inventoryItem.update({ where: { id: item.id }, data: { primaryOfferId: null } });
-      }
-    });
+      const plan = await planProfessionalPurchaseOrder('stock-supplier-offer', {
+        operation: 'archive', primaryOfferId: item.primaryOfferId, offerId,
+      });
+      await tx.inventorySupplierOffer.update({ where: { id: offer.id }, data: this.stockOfferFields(plan.offer) });
+      const data = this.stockOfferItemFields(plan.item, null);
+      if (Object.keys(data).length) await tx.inventoryItem.update({ where: { id: item.id }, data });
+    }, { timeout: 15000 });
     return this.snapshot(tenantId);
   }
 
@@ -1420,26 +1428,20 @@ export class InventoryService {
     if (!('offerId' in source)) throw new BadRequestException('Укажите предложение поставщика');
     const offerId = text(source.offerId);
     await this.prisma.$transaction(async (tx: Tx) => {
-      const item = await this.findCatalogItem(tx, tenantId, itemId);
+      const item = await this.lockSupplierOfferItem(tx, tenantId, itemId);
       const offer = offerId ? await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, inventoryItemId: item.id, offerId, isActive: true },
+        select: { supplier: true, catalogItemId: true, listPrice: true, actualPrice: true, discountPercent: true, agreementPriced: true },
       }) : null;
       if (offerId && !offer) throw new NotFoundException('Предложение поставщика не найдено');
       const catalog = offer?.catalogItemId ? await tx.inventoryCounterpartyCatalogItem.findFirst({
-        where: { id: offer.catalogItemId, tenantId },
-        select: { name: true },
+        where: { id: offer.catalogItemId, tenantId }, select: { name: true },
       }) : null;
-      const supplierPrice = offer ? effectiveSupplierOfferPrice(offer) : null;
-      await tx.inventoryItem.update({
-        where: { id: item.id },
-        data: {
-          primaryOfferId: offerId || null,
-          ...(offer ? { supplier: offer.supplier } : {}),
-          ...(catalog?.name ? { catalogName: catalog.name } : {}),
-          ...(supplierPrice == null ? {} : { referencePrice: supplierPrice }),
-        },
+      const plan = await planProfessionalPurchaseOrder('stock-supplier-offer', {
+        operation: 'primary', offerId, offer, catalogName: catalog?.name,
       });
-    });
+      await tx.inventoryItem.update({ where: { id: item.id }, data: this.stockOfferItemFields(plan.item, offerId || null) });
+    }, { timeout: 15000 });
     return this.snapshot(tenantId);
   }
 
