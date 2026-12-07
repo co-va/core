@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
+import type { InventoryService } from '../inventory/inventory.service';
 import type { PrismaService } from '../prisma.service';
 import {syncPersonalAccountDebt} from '../loyalty/personal-account-state';
 
@@ -76,7 +77,7 @@ function checkWrites(plan:Obj,kind:'payment'|'refund'){
 
 /** Storage only: scope, immutable snapshot, balanced facts and one transaction.
  * Called only by the authenticated Professional service, never from browser data. */
-export async function persistProfessionalJournalCashFacts(db:PrismaService,tenantId:string,recordId:string,payload:unknown){
+export async function persistProfessionalJournalCashFacts(db:PrismaService,tenantId:string,recordId:string,payload:unknown,inventory?:InventoryService){
   const plan=obj(payload),requestId=text(plan.requestId),operationId=text(plan.operationId),version=text(plan.version);
   const occurredAt=new Date(text(plan.occurredAt));
   const intent=text(plan.intent),kind=plan.kind==='refund'?'refund':'payment';
@@ -89,7 +90,9 @@ export async function persistProfessionalJournalCashFacts(db:PrismaService,tenan
   const {entries,data,settlement}=checkWrites(plan,kind);
   const due=cents(plan.dueAfter??0)/100;
   const debt=obj(obj(plan.effects).debt);
-  const entryDigest=hash({recordId,operationId,kind,originalOperationId,requestId,occurredAt,entries,settlement,data,due,debt});
+  const stockPlan=plan.stockPlan;
+  if(stockPlan!=null&&(kind!=='payment'||!inventory))throw new Error('INVALID_PAYMENT_FACTS');
+  const entryDigest=hash({recordId,operationId,kind,originalOperationId,requestId,occurredAt,entries,settlement,data,due,debt,stockPlan});
   return db.$transaction(async tx=>{
     await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${recordId} FOR UPDATE`;
     const receipt=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}});
@@ -104,6 +107,9 @@ export async function persistProfessionalJournalCashFacts(db:PrismaService,tenan
     const source=snapshotWhere(tenantId,recordId);
     if(kind==='refund'&&!current.payments.some(row=>row.kind==='payment'&&row.status==='completed'&&row.operationId===originalOperationId))
       throw new Error('PAYMENT_FACTS_CHANGED');
+    // The following writes share the payment's transaction. The stock writer
+    // verifies its version before these new finance rows alter the snapshot.
+    if(stockPlan!=null&&inventory)await inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,recordId,[],stockPlan);
     if(kind==='payment')await tx.financeSettlement.upsert({where:{tenantId_sourceType_sourceId:source},
       create:{...source,data:json(settlement)},update:{data:json(settlement)}});
     const written=await tx.financeOperation.create({

@@ -211,11 +211,24 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.equal(draftResponse.status,200,await draftResponse.clone().text());
     assert.equal((await draftResponse.json()).posted,false);
     assert.deepEqual(await stockLines(),[]);
-    // Seed ordinary stored payment facts without invoking Core's still-active
-    // payment-posting path; this test targets actual recipe saves only.
-    await db.financeSettlement.create({data:{tenantId:tenant.id,sourceType:'record',sourceId:expenseId,data:{planTotal:1200}}});
-    await db.financeOperation.create({data:{tenantId:tenant.id,sourceType:'record',sourceId:expenseId,
-      operationId:'fixture-paid-stock-http',kind:'payment',occurredAt:now,data:{serviceAmount:1200}}});
+    const chargeUrl=url.replace('/'+recordId,'/'+expenseId);
+    const chargeBody=(amount,requestId=randomUUID())=>({requestId,serviceAmount:amount,
+      allocations:[{walletId:'cash',amount}]});
+    const charge=p=>fetch(chargeUrl,{method:'POST',headers,body:JSON.stringify(p)});
+    const partialExpense=await charge(chargeBody(400));
+    assert.equal(partialExpense.status,200,await partialExpense.clone().text());
+    assert.equal((await partialExpense.json()).due,800);
+    assert.deepEqual(await stockLines(),[],'Partial settlement must not post materials');
+    const command=chargeBody(800);
+    const finalExpense=await charge(command);
+    assert.equal(finalExpense.status,200,await finalExpense.clone().text());
+    assert.equal((await finalExpense.json()).due,0);
+    assert.deepEqual((await stockLines()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost),Number(l.amount)]),
+      [['OUT',10,16,160]],'Full settlement must create the expense in the same commit, before any recipe resave');
+    const repeatedExpense=await charge(command);
+    assert.equal(repeatedExpense.status,200);
+    assert.equal((await repeatedExpense.json()).replayed,true);
+    assert.equal((await stockLines()).length,1);
     const postedResponse=await saveExpense(10);
     assert.equal(postedResponse.status,200,await postedResponse.clone().text());
     assert.deepEqual(await postedResponse.json(),{recordId:expenseId,posted:true,note:'Из Professional',

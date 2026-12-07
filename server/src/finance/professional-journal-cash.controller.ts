@@ -36,7 +36,7 @@ export class ProfessionalJournalCashController {
     return this.prisma.$transaction(async tx=>{
       const facts=await readProfessionalJournalCashFacts(tx,tenantId,recordId);
       if(!facts)throw new NotFoundException();
-      return {...facts,tenantId};
+      return {...facts,tenantId,stockPostingAvailable:true};
     },{isolationLevel:'RepeatableRead'});
   }
 
@@ -78,7 +78,7 @@ export class ProfessionalJournalCashController {
   @Post(':recordId')
   async commit(@Req() req:AuthRequest,@Headers('x-professional-journal-key') key:string,@Param('recordId') recordId:string,@Body() plan:unknown){
     const {tenantId}=await this.scope(req,key,recordId);
-    try{return await persistProfessionalJournalCashFacts(this.prisma,tenantId,recordId,plan);}
+    try{return await persistProfessionalJournalCashFacts(this.prisma,tenantId,recordId,plan,this.inventory);}
     catch(e){
       const err=e as {message?:string;code?:string};
       if(err.code==='P2034'||err.code==='P2002'||/^(PAYMENT_|INVALID_PAYMENT_)/.test(err.message??''))
