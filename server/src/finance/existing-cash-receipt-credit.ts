@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 
 type Obj = Record<string, unknown>;
@@ -11,6 +12,7 @@ type ExistingCashReceiptCredit = {
   expectedRevisionAt: string;
   expectedReceivedAt: string;
   expectedAmount: number;
+  expectedFingerprint?: string;
   destination: Destination;
   expectedTarget: string;
   requestId: string;
@@ -90,7 +92,8 @@ export async function persistExistingCashReceiptCredit(
     if (await tx.financeOperation.findFirst({ where: { tenantId, originalOperationId: operationId } }))
       throw new Error('RECEIPT_HAS_DEPENDENCIES');
 
-    const wallets = receipt.ledgerEntries.map(entry => {
+    const entries = receipt.ledgerEntries.slice().sort((a,b) => a.id.localeCompare(b.id));
+    const wallets = entries.map(entry => {
       if (entry.tenantId !== tenantId || entry.direction !== 'IN' ||
           !['SERVICE_PREPAYMENT','SERVICE_REVENUE'].includes(entry.economicType) ||
           entry.sourceType !== 'record' || entry.sourceId !== recordId ||
@@ -101,6 +104,14 @@ export async function persistExistingCashReceiptCredit(
     if (!wallets.length || wallets.reduce((n, w) => n + cents(w.amount), 0) !== expectedAmount)
       throw new Error('INVALID_RECEIPT_LEDGER');
 
+    if (command.expectedFingerprint) {
+      const facts = { tenantId, recordId, personKey, receiptId:operationId, amount:expectedAmount/100,
+        occurredAt:receipt.occurredAt.toISOString(), revisionAt:receipt.updatedAt.toISOString(),
+        ledger:entries.map((entry,i) => ({ id:entry.id, walletId:wallets[i].walletId,
+          amount:wallets[i].amount, occurredAt:entry.occurredAt.toISOString() })) };
+      const actual = createHash('sha256').update(JSON.stringify(facts)).digest('hex');
+      if (command.expectedFingerprint !== actual) throw new Error('RECEIPT_CHANGED');
+    }
     if (assignedAt < receipt.occurredAt) throw new Error('CREDIT_BEFORE_RECEIPT');
     const target = await applyDestination(tx, { operationId, recordId, personKey, person, amount:expectedAmount/100,
       occurredAt:receipt.occurredAt, assignedAt, wallets });
