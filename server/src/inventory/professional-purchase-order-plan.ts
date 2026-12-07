@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
 
 const ENDPOINT='https://prof.va-tools.ru/api/professional/inventory/purchase-order-plan';
-export async function planProfessionalPurchaseOrder(intent:'lines'|'supplier'|'receipt'|'return'|'pay'|'claim-settlement'|'transfer'|'counterparty-card'|'counterparty-price-list'|'counterparty-discounts'|'catalog-file'|'catalog-period'|'catalog-revision',facts:unknown){
+export async function planProfessionalPurchaseOrder(intent:'lines'|'supplier'|'receipt'|'return'|'pay'|'claim-settlement'|'transfer'|'counterparty-card'|'counterparty-price-list'|'counterparty-discounts'|'catalog-file'|'catalog-period'|'catalog-revision'|'catalog-relinks',facts:unknown){
   const revision=createHash('sha256').update(JSON.stringify([intent,facts])).digest('hex');
   let response:Response;
   try{
     const endpoint=intent==='catalog-file'?'https://prof.va-tools.ru/api/professional/inventory/supplier-catalog-parse':ENDPOINT;
-    response=await fetch(endpoint,{method:'POST',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(intent==='catalog-file'?50000:3500),
+    response=await fetch(endpoint,{method:'POST',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(intent==='catalog-file'?50000:['catalog-revision','catalog-relinks'].includes(intent)?12000:3500),
       headers:{'content-type':'application/json',accept:'application/json'},body:JSON.stringify({intent,revision,facts})});
   }catch{throw new ServiceUnavailableException('Professional не ответил. Заказ не изменён.');}
   const body=await response.json().catch(()=>null);

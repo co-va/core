@@ -253,75 +253,46 @@ export class InventoryCounterpartyService {
 
   private async refreshActiveCatalogInTx(tx:any,tenantId:string,id:string,
     company:{name:string;discountPercent?:unknown},listId:string,promotedHistorical=false) {
-        const [catalogRows, linkedOffers] = await Promise.all([
-          tx.inventoryCounterpartyCatalogItem.findMany({
-            where: {tenantId,priceListId:listId,excludedAt:null},
-          }),
-          tx.inventorySupplierOffer.findMany({
-            where:{tenantId,counterpartyId:id,isActive:true,catalogItemId:{not:null}},
-          }),
-        ]);
-        const previousIds = [...new Set<string>(linkedOffers.map((offer:any)=>offer.catalogItemId).filter(Boolean))];
-        const previousRows = previousIds.length ? await tx.inventoryCounterpartyCatalogItem.findMany({
-          where:{tenantId,id:{in:previousIds}},
-        }) : [];
-        const byId = new Map<string,any>(previousRows.map((row:any)=>[row.id,row]));
-        const {norm,byBarcode,matches:matchArticle}=catalogArticleIndex<any>(catalogRows);
-        const targets = new Map<string,any[]>();
-        for (const offer of linkedOffers) {
-          const previous = byId.get(offer.catalogItemId);
-          if (!previous) continue;
-          const candidates=matchArticle(previous);
-          if(candidates.length!==1) continue;
-          const row=candidates[0], matches=targets.get(row.id)||[];
-          matches.push({offer,row}); targets.set(row.id,matches);
-        }
-        const refreshedRows=new Set<string>();
-        for(const matches of targets.values()) {
-          if(matches.length!==1) continue;
-          const {offer,row}=matches[0];
-          if(offer.catalogItemId!==row.id){
-            // Preserve the actual price of the previously active catalog,
-            // not the latest agreement or a raw undivided unit rate.
-            const previous=byId.get(offer.catalogItemId);
-            const previousPrice=effectiveSupplierOfferPrice(offer);
-            if(previous&&previousPrice!=null)
-              await tx.inventoryCounterpartyCatalogItem.update({where:{id:previous.id},data:{actualPrice:previousPrice}});
-            const historicalPrice=effectiveSupplierOfferPrice({...row,agreementPriced:false});
-            await tx.inventorySupplierOffer.update({
-              where:{id:offer.id},data:{
-                catalogItemId:row.id,supplierSku:row.supplierSku,listPrice:row.listPrice,
-                ...(promotedHistorical
-                  ? {agreementPriced:false,actualPrice:historicalPrice,discountPercent:row.discountPercent}
-                  : offer.agreementPriced
-                    ? {discountPercent:this.appliedDiscount(row,company.discountPercent)}
-                    : {actualPrice:row.actualPrice,agreementPriced:row.listPrice!=null,
-                      discountPercent:this.appliedDiscount(row,company.discountPercent)}),
-              },
-            });
-          }
-          refreshedRows.add(row.id);
-        }
-        // Only a unique already-known physical barcode may create an automatic
-        // new supplier offer. Name/SKU-only matches remain suggestions.
-        const items=await tx.inventoryItem.findMany({where:{tenantId,archivedAt:null}});
-        const stockBarcode=new Map<string,Set<any>>(),stockSku=new Map<string,Set<any>>();
-        for(const item of items) for(const pair of stockIdentifierPairs(item)) {
-          for(const [value,index] of [[norm(pair.barcode),stockBarcode],[norm(pair.sku),stockSku]] as const) {
-            if(!value) continue;
-            const set=index.get(value)||new Set();set.add(item);index.set(value,set);
-          }
-        }
-        for(const row of catalogRows) {
-          const barcode=norm(row.barcode),sku=norm(row.supplierSku);
-          if(!barcode || refreshedRows.has(row.id) || targets.has(row.id) || byBarcode.get(barcode)?.length!==1) continue;
-          const matching=stockBarcode.get(barcode);
-          if(matching?.size!==1) continue;
-          const item=[...matching][0],skuMatches=stockSku.get(sku);
-          if(skuMatches && [...skuMatches].some(candidate=>candidate.id!==item.id)) continue;
-          await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,undefined,true,true);
-        }
-
+    const [catalogRows,offers,items]=await Promise.all([
+      tx.inventoryCounterpartyCatalogItem.findMany({where:{tenantId,priceListId:listId,excludedAt:null}}),
+      tx.inventorySupplierOffer.findMany({where:{tenantId,counterpartyId:id,isActive:true,catalogItemId:{not:null}}}),
+      tx.inventoryItem.findMany({where:{tenantId,archivedAt:null}}),
+    ]);
+    const previousIds=[...new Set<string>(offers.map((offer:any)=>offer.catalogItemId).filter(Boolean))];
+    const previousRows=previousIds.length?await tx.inventoryCounterpartyCatalogItem.findMany({
+      where:{tenantId,id:{in:previousIds}},select:{id:true,supplierSku:true,barcode:true},
+    }):[];
+    const plan=await planProfessionalPurchaseOrder('catalog-relinks',{
+      catalogRows:catalogRows.map((row:any)=>({id:row.id,supplierSku:row.supplierSku,barcode:row.barcode,
+        listPrice:row.listPrice,actualPrice:row.actualPrice,discountPercent:row.discountPercent})),
+      offers:offers.map((offer:any)=>({id:offer.id,catalogItemId:offer.catalogItemId,listPrice:offer.listPrice,
+        actualPrice:offer.actualPrice,discountPercent:offer.discountPercent,agreementPriced:offer.agreementPriced})),
+      previousRows,items:items.map((item:any)=>({id:item.id,sku:item.sku,barcode:item.barcode,identifierPairs:item.identifierPairs})),
+      agreement:company.discountPercent,promotedHistorical,
+    });
+    if(!Array.isArray(plan.archive)||!Array.isArray(plan.relinks)||!Array.isArray(plan.created))
+      throw new BadRequestException('Некорректный план связей каталога.');
+    const previous=new Set<string>(previousIds);
+    const catalogById=new Map<string,any>(catalogRows.map((row:any)=>[row.id,row]));
+    const offerIds=new Set<string>(offers.map((offer:any)=>offer.id));
+    const itemById=new Map<string,any>(items.map((item:any)=>[item.id,item]));
+    for(const row of plan.archive){
+      if(!row||!previous.has(row.id)||!Number.isFinite(row.actualPrice)||row.actualPrice<0)
+        throw new BadRequestException('Некорректная историческая цена.');
+      await tx.inventoryCounterpartyCatalogItem.update({where:{id:row.id},data:{actualPrice:row.actualPrice}});
+    }
+    const fields=new Set(['catalogItemId','supplierSku','listPrice','actualPrice','discountPercent','agreementPriced']);
+    for(const link of plan.relinks){
+      if(!link||!offerIds.delete(link.id)||!link.fields||!catalogById.has(link.fields.catalogItemId)||
+        Object.keys(link.fields).some(key=>!fields.has(key)))
+        throw new BadRequestException('Некорректная связь каталога.');
+      await tx.inventorySupplierOffer.update({where:{id:link.id},data:link.fields});
+    }
+    for(const link of plan.created){
+      const row=catalogById.get(link?.catalogId),item=itemById.get(link?.itemId);
+      if(!row||!item)throw new BadRequestException('Некорректная новая связь каталога.');
+      await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,undefined,true,true);
+    }
   }
 
   private async saveParsedInTx(tx: any, tenantId: string, id: string,
