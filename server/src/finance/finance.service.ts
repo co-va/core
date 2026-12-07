@@ -1,6 +1,7 @@
 import {
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
   planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
+  planProfessionalSpecialFinance,
 } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -217,24 +218,6 @@ const ARTICLE_ECONOMIC_TYPES = new Set([
   'DEPOSIT_RECEIVED', 'DEPOSIT_RETURN', 'PERSONAL_ACCOUNT_LIABILITY_IN', 'PERSONAL_ACCOUNT_LIABILITY_OUT',
 ]);
 
-const SPECIAL_FINANCE_DEFINITIONS: Record<string, {
-  direction: 'IN' | 'OUT';
-  economicType: string;
-  systemKey: string;
-  financeEntityType: 'loan' | 'investment';
-  roles?: Array<'self' | 'raise' | 'external'>;
-}> = {
-  'loan-received': { direction: 'IN', economicType: 'LOAN_RECEIVED', systemKey: 'LOAN_RECEIVED', financeEntityType: 'loan' },
-  'loan-repayment': { direction: 'OUT', economicType: 'LOAN_REPAYMENT', systemKey: 'LOAN_REPAYMENT', financeEntityType: 'loan' },
-  'investment-received': { direction: 'IN', economicType: 'INVESTMENT_RECEIVED', systemKey: 'INVESTMENT_RECEIVED', financeEntityType: 'investment', roles: ['raise'] },
-  'investment-return': { direction: 'OUT', economicType: 'INVESTMENT_RETURN', systemKey: 'INVESTMENT_RETURN', financeEntityType: 'investment', roles: ['raise'] },
-  'investment-income-payment': { direction: 'OUT', economicType: 'INVESTMENT_INCOME_PAYMENT', systemKey: 'INVESTMENT_INCOME_PAYMENT', financeEntityType: 'investment', roles: ['raise'] },
-  'investment-contribution': { direction: 'OUT', economicType: 'INVESTMENT_CONTRIBUTION', systemKey: 'INVESTMENT_CONTRIBUTION', financeEntityType: 'investment', roles: ['self', 'external'] },
-  'investment-capital-return': { direction: 'IN', economicType: 'INVESTMENT_CAPITAL_RETURN', systemKey: 'INVESTMENT_CAPITAL_RETURN', financeEntityType: 'investment', roles: ['self', 'external'] },
-  'investment-income': { direction: 'IN', economicType: 'INVESTMENT_INCOME', systemKey: 'INVESTMENT_INCOME', financeEntityType: 'investment', roles: ['self', 'external'] },
-  'investment-expense': { direction: 'OUT', economicType: 'INVESTMENT_EXPENSE', systemKey: 'INVESTMENT_EXPENSE', financeEntityType: 'investment', roles: ['self', 'external'] },
-};
-
 function splitAllocationComponents(allocations: JsonObject[], serviceAmount: number, tips: number) {
   const entries=splitCashByComponent(allocations,serviceAmount,tips);
   if(!entries)throw new BadRequestException('Сумма по кошелькам не совпадает с оплатой');
@@ -366,11 +349,17 @@ export class FinanceService {
       const direction=kind==='Доход'?'IN':'OUT';if(articles[0].direction!==direction || articles[0].economicType==='GROUP')throw new BadRequestException('Статья не соответствует операции');
       entries=[{walletId:input.walletId,walletName:input.walletName,direction,economicType:articles[0].economicType,articleId:articles[0].articleId,articleName:articles[0].name,amount}];
     } else {
-      const definition=SPECIAL_FINANCE_DEFINITIONS[kind];if(!definition)throw new BadRequestException('Уточните вид финансовой операции');
-      const state=await tx.businessAuxiliaryState.findUnique({where:{tenantId}});const entities=arrayValue(objectValue(state?.data)[definition.financeEntityType==='loan'?'loans':'investments']);
+      const definition=await planProfessionalSpecialFinance({kind,amount,walletPresent:Boolean(input.walletId)});
+      if(definition.kind==='transfer')throw new BadRequestException('Уточните вид финансовой операции');
+      const state=await tx.businessAuxiliaryState.findUnique({where:{tenantId}});const entities=arrayValue(objectValue(state?.data)[definition.entityType==='loan'?'loans':'investments']);
       const found=entities.filter(p=>text(p.name)===text(input.loan || input.investment));if(found.length!==1)throw new BadRequestException('Не удалось однозначно определить займ или инвестицию');
-      if(definition.financeEntityType==='investment'){const role=text(found[0].investmentTerms?.role)||'raise';if(!definition.roles?.includes(role as any))throw new BadRequestException('Операция не соответствует роли инвестиции');await this.assertInvestmentRoleAllowed(tenantId,role);}
-      data={...data,financeEntityType:definition.financeEntityType,financeEntityId:found[0].id,financeEntityName:found[0].name};
+      if(definition.entityType==='investment'){
+        const role=text(found[0].investmentTerms?.role)||'raise';
+        if(!['raise','external','self'].includes(role))throw new BadRequestException('Операция не соответствует роли инвестиции');
+        await planProfessionalSpecialFinance({kind,amount,role,walletPresent:true});
+        await this.assertInvestmentRoleAllowed(tenantId,role);
+      }
+      data={...data,financeEntityType:definition.entityType,financeEntityId:found[0].id,financeEntityName:found[0].name};
       entries=[{walletId:input.walletId,walletName:input.walletName,direction:definition.direction,economicType:definition.economicType,amount}];
     }
     const current=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}});
@@ -1112,55 +1101,47 @@ export class FinanceService {
     return this.snapshot(tenantId);
   }
 
+  private async prepareSpecialFinance(tenantId: string, input: JsonObject, current: JsonObject = {}, correction = false) {
+    const kind = text(input.kind), note = text(input.note ?? current.note);
+    const walletId=text(input.walletId ?? current.walletId), walletName=text(input.walletName ?? current.walletName);
+    const fromWalletId=text(input.fromWalletId ?? current.fromWalletId), fromWalletName=text(input.fromWalletName ?? current.fromWalletName);
+    const toWalletId=text(input.toWalletId ?? current.toWalletId), toWalletName=text(input.toWalletName ?? current.toWalletName);
+    const preliminary={kind,correction,amount:input.amount ?? current.total,walletPresent:Boolean(walletId),
+      fromPresent:Boolean(fromWalletId),toPresent:Boolean(toWalletId),sameWallet:fromWalletId===toWalletId};
+    const plan=await planProfessionalSpecialFinance(preliminary);
+    const amount=plan.amount;
+    if (plan.kind === 'transfer') {
+      const article=await this.prisma.financeArticle.findFirst({where:{tenantId,systemKey:plan.systemKey,archivedAt:null}});
+      if(!article)throw new BadRequestException('Системная статья перевода не найдена');
+      const data={total:amount,fromWalletId,fromWalletName,toWalletId,toWalletName,note};
+      const entries=plan.entries.map((row:JsonObject)=>({
+        walletId:row.side==='from'?fromWalletId:toWalletId,
+        walletName:row.side==='from'?fromWalletName:toWalletName,
+        direction:row.direction,economicType:row.economicType,amount,component:row.component,
+        articleId:article.articleId,articleName:article.name,note,
+      }));
+      return {data,entries};
+    }
+    const entity=await this.financeEntity(tenantId,plan.entityType,text(input.financeEntityId ?? current.financeEntityId));
+    if(plan.entityType==='investment'){
+      await planProfessionalSpecialFinance({...preliminary,role:entity.role});
+      await this.assertInvestmentRoleAllowed(tenantId,entity.role);
+    }
+    const article=await this.prisma.financeArticle.findFirst({where:{tenantId,systemKey:plan.systemKey,archivedAt:null}});
+    if(!article)throw new BadRequestException('Системная статья операции не найдена');
+    const data={total:amount,walletId,walletName,financeEntityType:entity.type,financeEntityId:entity.id,financeEntityName:entity.name,note,articleId:article.articleId};
+    return {data,entries:[{walletId,walletName,direction:plan.direction,economicType:plan.economicType,amount,component:kind,
+      articleId:article.articleId,articleName:article.name,lineName:entity.name,quantity:1,unitPrice:amount,note}]};
+  }
+
   async recordSpecialOperation(tenantId: string, body: unknown) {
     await this.ensureDefaultArticles(tenantId);
-    const input = objectValue(body);
-    const kind = text(input.kind);
-    const amount = money(input.amount);
-    if (amount <= 0) throw new BadRequestException('Введите сумму операции');
-    const occurredAt = requiredOccurredAt(input.occurredAt);
-    const operationId = randomUUID();
-    const note = text(input.note);
-    if (kind === 'transfer') {
-      const fromWalletId = text(input.fromWalletId);
-      const fromWalletName = text(input.fromWalletName);
-      const toWalletId = text(input.toWalletId);
-      const toWalletName = text(input.toWalletName);
-      if (!fromWalletId || !toWalletId) throw new BadRequestException('Выберите оба кошелька');
-      if (fromWalletId === toWalletId) throw new BadRequestException('Для перевода нужны разные кошельки');
-      const article = await this.prisma.financeArticle.findFirst({ where: { tenantId, systemKey: 'TRANSFER', archivedAt: null } });
-      if (!article) throw new BadRequestException('Системная статья перевода не найдена');
-      await this.serializable(async (tx) => {
-        await this.createOperationWithEntries(tx, tenantId, {
-          operationId, kind: 'transfer', source: { type: 'finance', id: operationId }, occurredAt,
-          data: { total: amount, fromWalletId, fromWalletName, toWalletId, toWalletName, note },
-          entries: [
-            { walletId: fromWalletId, walletName: fromWalletName, direction: 'OUT', economicType: 'TRANSFER', amount, component: 'transfer-out', articleId: article.articleId, articleName: article.name, note },
-            { walletId: toWalletId, walletName: toWalletName, direction: 'IN', economicType: 'TRANSFER', amount, component: 'transfer-in', articleId: article.articleId, articleName: article.name, note },
-          ],
-        });
-      });
-      return this.snapshot(tenantId);
-    }
-    const definition = SPECIAL_FINANCE_DEFINITIONS[kind];
-    if (!definition) throw new BadRequestException('Неизвестный вид финансовой операции');
-    const walletId = text(input.walletId);
-    const walletName = text(input.walletName);
-    if (!walletId) throw new BadRequestException('Выберите кошелёк');
-    const financeEntity = await this.financeEntity(tenantId, definition.financeEntityType, text(input.financeEntityId));
-    if (definition.financeEntityType === 'investment') {
-      if (!definition.roles?.includes(financeEntity.role as 'self' | 'raise' | 'external')) throw new BadRequestException('Операция не соответствует роли инвестиции');
-      await this.assertInvestmentRoleAllowed(tenantId, financeEntity.role);
-    }
-    const article = await this.prisma.financeArticle.findFirst({ where: { tenantId, systemKey: definition.systemKey, archivedAt: null } });
-    if (!article) throw new BadRequestException('Системная статья операции не найдена');
-    await this.serializable(async (tx) => {
-      await this.createOperationWithEntries(tx, tenantId, {
-        operationId, kind, source: { type: 'finance', id: operationId }, occurredAt,
-        data: { total: amount, walletId, walletName, financeEntityType: financeEntity.type, financeEntityId: financeEntity.id, financeEntityName: financeEntity.name, note, articleId: article.articleId },
-        entries: [{ walletId, walletName, direction: definition.direction, economicType: definition.economicType, amount, component: kind, articleId: article.articleId, articleName: article.name, lineName: financeEntity.name, quantity: 1, unitPrice: amount, note }],
-      });
-    });
+    const input=objectValue(body), kind=text(input.kind), occurredAt=requiredOccurredAt(input.occurredAt);
+    const operationId=randomUUID();
+    const { data, entries }=await this.prepareSpecialFinance(tenantId,input);
+    await this.serializable(tx=>this.createOperationWithEntries(tx,tenantId,{
+      operationId,kind,source:{type:'finance',id:operationId},occurredAt,data,entries,
+    }));
     return this.snapshot(tenantId);
   }
 
@@ -1450,40 +1431,8 @@ export class FinanceService {
         const original = originalArticles.get(line.articleId);
         return { walletId, walletName, direction, economicType: original?.economicType || article.economicType, amount: line.total, component: 'manual', articleId: article.articleId, articleName: text(objectValue(original?.data).articleName) || article.name, lineName: line.lineName, quantity: line.quantity, unitPrice: line.unitPrice, note };
       });
-    } else if ([...Object.keys(SPECIAL_FINANCE_DEFINITIONS), 'transfer'].includes(current.kind)) {
-      const amount = money(input.amount == null ? currentData.total : input.amount);
-      if (amount <= 0) throw new BadRequestException('Введите сумму операции');
-      const note = input.note == null ? text(currentData.note) : text(input.note);
-      if (current.kind === 'transfer') {
-        const fromWalletId = text(input.fromWalletId ?? currentData.fromWalletId);
-        const fromWalletName = text(input.fromWalletName ?? currentData.fromWalletName);
-        const toWalletId = text(input.toWalletId ?? currentData.toWalletId);
-        const toWalletName = text(input.toWalletName ?? currentData.toWalletName);
-        if (!fromWalletId || !toWalletId) throw new BadRequestException('Выберите оба кошелька');
-        if (fromWalletId === toWalletId) throw new BadRequestException('Для перевода нужны разные кошельки');
-        const article = await this.prisma.financeArticle.findFirst({ where: { tenantId, systemKey: 'TRANSFER', archivedAt: null } });
-        if (!article) throw new BadRequestException('Системная статья перевода не найдена');
-        nextData = { total: amount, fromWalletId, fromWalletName, toWalletId, toWalletName, note };
-        nextEntries = [
-          { walletId: fromWalletId, walletName: fromWalletName, direction: 'OUT', economicType: 'TRANSFER', amount, component: 'transfer-out', articleId: article.articleId, articleName: article.name, note },
-          { walletId: toWalletId, walletName: toWalletName, direction: 'IN', economicType: 'TRANSFER', amount, component: 'transfer-in', articleId: article.articleId, articleName: article.name, note },
-        ];
-      } else {
-        const definition = SPECIAL_FINANCE_DEFINITIONS[current.kind];
-        if (!definition) throw new BadRequestException('Неизвестный вид финансовой операции');
-        const walletId = text(input.walletId ?? currentData.walletId);
-        const walletName = text(input.walletName ?? currentData.walletName);
-        if (!walletId) throw new BadRequestException('Выберите кошелёк');
-        const financeEntity = await this.financeEntity(tenantId, definition.financeEntityType, text(input.financeEntityId ?? currentData.financeEntityId));
-        if (definition.financeEntityType === 'investment') {
-          if (!definition.roles?.includes(financeEntity.role as 'self' | 'raise' | 'external')) throw new BadRequestException('Операция не соответствует роли инвестиции');
-          await this.assertInvestmentRoleAllowed(tenantId, financeEntity.role);
-        }
-        const article = await this.prisma.financeArticle.findFirst({ where: { tenantId, systemKey: definition.systemKey, archivedAt: null } });
-        if (!article) throw new BadRequestException('Системная статья операции не найдена');
-        nextData = { total: amount, walletId, walletName, financeEntityType: financeEntity.type, financeEntityId: financeEntity.id, financeEntityName: financeEntity.name, note, articleId: article.articleId };
-        nextEntries = [{ walletId, walletName, direction: definition.direction, economicType: definition.economicType, amount, component: current.kind, articleId: article.articleId, articleName: article.name, lineName: financeEntity.name, quantity: 1, unitPrice: amount, note }];
-      }
+    } else if (!['payment','refund'].includes(current.kind)) {
+      ({ data:nextData, entries:nextEntries }=await this.prepareSpecialFinance(tenantId,{...input,kind:current.kind},currentData,true));
     } else if (current.kind === 'payment') {
       const settlement = validSettlement(currentData.settlement);
       if (!settlement) throw new BadRequestException('У оплаты отсутствует расчёт');
