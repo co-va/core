@@ -88,7 +88,7 @@ jobs:
           root="$(mktemp -d)"
           export PROFESSIONAL_PAYMENT_TEST_ROOT="$root/professional"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 31c8e4c6ba778dbacabc0968b9d797a9a85b314e
+          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 2879472a3a6fab5e2cdb7402bdcc81f977f50de4
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
           export PROFESSIONAL_BROWSER_TOOLS="$root/browser"
           mkdir -p "$PROFESSIONAL_BROWSER_TOOLS"
@@ -946,12 +946,14 @@ jobs:
           candidate="$(mktemp -d)"
           trap 'rm -rf "$candidate"' EXIT
           git -C "$candidate" init -q
-          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 1ada625cfb695be4d64fc322f857819a9d2b31a7
+          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 2879472a3a6fab5e2cdb7402bdcc81f977f50de4
           git -C "$candidate" checkout --detach -q FETCH_HEAD
-          test "$(git -C "$candidate" rev-parse HEAD)" = "1ada625cfb695be4d64fc322f857819a9d2b31a7"
+          test "$(git -C "$candidate" rev-parse HEAD)" = "2879472a3a6fab5e2cdb7402bdcc81f977f50de4"
           cid="$(docker compose -f docker-compose.staging.yml ps -q backend)"
           docker exec "$cid" mkdir -p /app/server/professional-candidate
-          docker cp "$candidate/backend" "$cid:/app/server/professional-candidate/backend"
+          for component in package.json backend professional core; do
+            docker cp "$candidate/$component" "$cid:/app/server/professional-candidate/$component"
+          done
           docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-professional-inventory-export.mjs
       - name: Verify durable owner service Email with PostgreSQL and fake Postbox
         run: docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-service-email-outbox.mjs

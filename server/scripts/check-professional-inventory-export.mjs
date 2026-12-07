@@ -58,6 +58,12 @@ try {
     create:{tenantId,inventoryItemId:tube.id,effectiveFrom:new Date('2012-01-01T00:00:00Z'),unitCost:8},
     update:{unitCost:8},
   });
+  const futureItem=await prisma.inventoryItem.create({data:{
+    tenantId,itemId:'future-price',name:'Future price fixture',unit:'шт.',position:3,
+  }});
+  await prisma.inventoryUnitCostPeriod.create({data:{
+    tenantId,inventoryItemId:futureItem.id,effectiveFrom:new Date('2099-01-01T00:00:00Z'),unitCost:150,
+  }});
   await prisma.inventoryPurchaseOrder.create({data:{
     tenantId, orderId, createdAt:new Date('2026-12-06T00:00:00Z'),
     lines:{create:[
@@ -100,6 +106,12 @@ try {
   const analytical=await fetch(analyticsUrl,auth);
   assert.equal(analytical.status,200,analytical.ok?undefined:await analytical.text());
   const view=await analytical.json();
+  const futureResponse=await fetch(analyticsUrl.replace('/11N/','/future-price/'),auth);
+  assert.equal(futureResponse.status,200);
+  const future=await futureResponse.json();
+  assert.equal(future.unitCost,null,'A future purchase cannot be shown as the current cost');
+  assert.equal(future.status,'missing-period');
+  assert.deepEqual(future.periods.map(({effectiveFrom,unitCost})=>[effectiveFrom,unitCost]),[['2099-01-01',150]]);
   assert.equal(view.unit,'г');
   assert.equal(view.net,87);
   assert.equal(view.unitCost,12.3592);
