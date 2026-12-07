@@ -53,4 +53,17 @@ jobs:
           mkdir -p "$PROFESSIONAL_BROWSER_TOOLS"
           npm --prefix "$PROFESSIONAL_BROWSER_TOOLS" install --no-save --no-package-lock playwright@1.56.1
           "$PROFESSIONAL_BROWSER_TOOLS/node_modules/.bin/playwright" install chromium
-          node --test tests/warehouse-professional-core-postgres.test.mjs tests/professional-recipe-auto-postgres.test.mjs
+          node --test tests/warehouse-professional-core-postgres.test.mjs tests/professional-recipe-auto-postgres.test.mjs \
+            tests/inventory-order-counterparty-assignment.test.mjs \
+            tests/inventory-criteria-runtime.test.mjs \
+            tests/inventory-criteria-recovery.test.mjs \
+            tests/inventory-classification-runtime.test.mjs \
+            tests/inventory-location-targets-runtime.test.mjs \
+            tests/inventory-storage-quantity-runtime.test.mjs \
+            tests/inventory-receipt-supplier-runtime.test.mjs \
+            tests/inventory-package-units.test.mjs \
+            tests/inventory-universal-card.test.mjs \
+            tests/inventory-purchase-orders.test.mjs \
+            tests/inventory-position-order.test.mjs \
+            tests/inventory-counterparty-catalog.test.mjs \
+            tests/inventory-counterparty-runtime.test.mjs

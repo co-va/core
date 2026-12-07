@@ -56,8 +56,18 @@ jobs:
             node scripts/build-admin-preview.mjs
             git diff --exit-code -- admin/index.html
           fi
-      - name: Verify independent purchase-order counterparty assignment
-        run: node tests/inventory-order-counterparty-assignment.test.mjs
+      - name: Fetch the paired Professional warehouse runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/professional-warehouse-fixture"
+          sha="02ff0f0d3be1899471ce91ea5df5987b9dd28bd3"
+          git init -q "$fixture"
+          git -C "$fixture" fetch --no-tags --depth=1 https://github.com/co-va/professional.git "$sha"
+          git -C "$fixture" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$fixture" rev-parse HEAD)" = "$sha"
+          npm install --prefix "$fixture" --no-audit --no-fund
+          echo "PROFESSIONAL_WAREHOUSE_ROOT=$fixture" >> "$GITHUB_ENV"
       - name: Syntax and architecture checks
         run: npm run check
       - name: Domain regression tests
@@ -72,6 +82,8 @@ jobs:
         run: npm run prisma:generate --prefix server
       - name: Build server
         run: npm run build --prefix server
+      - name: Verify independent purchase-order counterparty assignment
+        run: node tests/inventory-order-counterparty-assignment.test.mjs
       - name: Verify independent Inventory criteria runtime
         run: node tests/inventory-criteria-runtime.test.mjs
       - name: Verify stock classification recovery

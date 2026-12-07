@@ -1,3 +1,5 @@
+import {installProfessionalPlannerFixture} from './warehouse-planner-fixture.mjs';
+await installProfessionalPlannerFixture();
 import assert from 'node:assert/strict';
 import { InventoryCriteriaService } from '../server/dist/inventory/inventory-criteria.service.js';
 
@@ -13,7 +15,7 @@ const items=[
 ];
 const original=structuredClone(items);
 const tx={
-  $queryRawUnsafe:async()=>[{locked:1}],
+  $queryRaw:async()=>[{locked:1}],
   inventoryCriteriaCatalog:{
     findUnique:async()=>saved?{data:structuredClone(saved)}:null,
     upsert:async({create,update})=>{

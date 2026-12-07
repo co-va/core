@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { importProfessional,readProfessional,installProfessionalPlannerFixture,planWithProfessionalFixture } from './warehouse-planner-fixture.mjs';
+await installProfessionalPlannerFixture();
 
 const read = path => readFileSync(path, 'utf8');
 const schema = read('server/prisma/schema.prisma');
@@ -29,23 +32,25 @@ for (const route of ["@Get('template/xlsx')","@Post(':id/pricelists/preview')","
   assert.ok(controller.includes(route), 'Missing route ' + route);
 }
 assert.match(service, /ExcelJS\.Workbook/);
-assert.match(service, /parseExcel\(file\.buffer\)/);
-assert.match(service, /parsePdf\(file\.buffer\)/);
-assert.match(service, /sheet\.getRow\(n\)/);
-assert.match(service, /MAX_ROWS = 10000/);
-assert.match(service, /format === 'pdf'/);
-assert.match(service, /NEEDS_TEMPLATE/);
+const parser=readProfessional('backend/inventory/supplier-catalog-parser.mjs');
+assert.match(parser,/parseExcel\(/);assert.match(parser,/parsePdf\(/);
+assert.match(parser,/sheet\.getRow\(n\)/);assert.match(parser,/MAX_ROWS = 10000/);
+assert.match(parser,/NEEDS_TEMPLATE/);assert.match(service,/'catalog-file'/);
 assert.match(service, /sourceFile: Uint8Array\.from\(file\.buffer\)/);
 assert.match(service, /async setExcluded\(/);
 assert.match(service, /excludedAt: excluded \? \{ not: null \} : null/);
-assert.match(service, /this\.excludedFromPrevious\(prior, parsed\.rows\)/);
+const {planCatalogRevision}=await importProfessional('backend/inventory/catalog-revision-plan.mjs');
+assert.equal(planCatalogRevision({
+  prior:[{id:'p',supplierSku:'A',barcode:'01',excludedAt:'preserved'}],
+  incoming:[{supplierSku:'A',barcode:'01'}],
+}).matches[0].excludedAt,'preserved');
 assert.match(service, /async linkCompany\(/);
 assert.match(service, /async link\(/);
 assert.match(service, /this\.access\.resolveCapability\(tenantId, 'inventory\.counterparties\.access'\)/);
 assert.doesNotMatch(service, /inventoryMovement\.(create|update|delete)/);
 assert.match(optionalUnitsMigration, /ALTER COLUMN "unitsPerOffer" DROP NOT NULL/);
 assert.match(schema, /unitsPerOffer\s+Decimal\?/);
-assert.match(service, /const size = explicit \?\?/);
+assert.match(readProfessional('backend/inventory/catalog-link-plan.mjs'),/const size = explicit \?\?/);
 assert.doesNotMatch(service, /Укажите unitsPerOffer для безопасной привязки/);
 assert.match(service, /catalogItemId: row\.id/);
 console.log('PASS: independent supplier catalog, permissions, PDF/Excel/template, import and links');
@@ -54,13 +59,8 @@ const shortNameMigration = read('server/prisma/migrations/20261204120000_invento
 assert.match(schema, /model InventoryCounterpartyCatalogItem \{[\s\S]*?shortName String @default\(""\)/);
 assert.match(shortNameMigration, /ADD COLUMN "shortName" TEXT NOT NULL DEFAULT ''/);
 assert.doesNotMatch(shortNameMigration, /DROP|DELETE|TRUNCATE/i);
-assert.match(service, /name: 300, shortName: 300/);
-assert.match(service, /new Set\(\['name','shortName','manufacturer'/);
-// Execute the actual validation method without a database; independent patches
-// must not require or generate other fields.
-const patchSource = service.slice(service.indexOf('  private catalogRowChanges('), service.indexOf('  async editCatalogRow(')).replace('private catalogRowChanges(input: Record<string, unknown>)', 'catalogRowChanges(input)').replaceAll('Record<string, any>', 'Object').replaceAll(': Object', '').replace('fields: Record<string, number>', 'fields');
-const Validator = new Function('plain','BadRequestException','return class {' + patchSource + '}')(value => String(value ?? '').trim(), Error);
-const validator = new Validator();
+const {planSupplierCatalogEdit}=await importProfessional('backend/inventory/supplier-catalog-edit-plan.mjs');
+const validator={catalogRowChanges:input=>planSupplierCatalogEdit({operation:'edit',input}).patch};
 assert.deepEqual(validator.catalogRowChanges({shortName:'Кр-1N'}), {shortName:'Кр-1N'});
 assert.deepEqual(validator.catalogRowChanges({unit:'шт.'}), {unit:'шт.'});
 assert.deepEqual(validator.catalogRowChanges({packageQuantity:2}), {packageQuantity:2});
@@ -73,19 +73,19 @@ console.log('PASS: independent catalog fields without creating stock cards');
  // Regression: two catalog rows of the same supplier can link to one stock
  // identity without changing the existing primary or duplicating the exact row.
 const identitySource = read('server/src/inventory/inventory-identity.ts');
-const identityJs = identitySource.replace(/^import[^\n]+\n/,'').replace(/^type[^\n]+\n/gm,'')
-  .replaceAll('export function ','function ').replaceAll('export async function ','async function ').replaceAll(': unknown','').replaceAll(': string','').replaceAll(': any','').replaceAll(': {supplierSku?; barcode?}','')
-  .replaceAll(': Pair[]','').replaceAll(': Pair','').replaceAll(': Card','');
-const identity = new Function('BadRequestException',identityJs + '\nreturn {stockIdentifierPairs,linkStockIdentifiers,selectStockIdentifiers,assertStockBarcodeAvailable,sameSupplierArticle}')(Error);
-const linkMethod = service.slice(service.indexOf('  async link(tenantId: string'),service.lastIndexOf('\n}'))
-  .replace(/private async /g,'async ')
-  .replace(/:\s*Record<string, unknown>|\?:\s*number|\?:\s*string|:\s*(string|unknown|any)\b/g,'')
-  .replaceAll('const result=[]','const result=[]');
-let offerSequence = 0;
-const LinkOwner = new Function('plain','BadRequestException','NotFoundException','randomUUID','effectiveSupplierOfferPrice','linkStockIdentifiers','assertStockBarcodeAvailable','stockIdentifierPairs','catalogDateOrder',
-  'return class {' + linkMethod + '}')(value => String(value ?? '').trim(), Error, Error, () => 'offer-' + (++offerSequence), value => value.listPrice,identity.linkStockIdentifiers,identity.assertStockBarcodeAvailable,identity.stockIdentifierPairs,[{effectiveFrom:'desc'},{revision:'desc'}]);
+const identityJs = stripTypeScriptTypes(identitySource.replace(/^import[^\n]+\n/,'')).replace(/^export /gm,'');
+const structural = new Function('BadRequestException',identityJs+'\nreturn {assertStockBarcodeAvailable,sameSupplierArticle};')(Error);
+const {selectStockIdentifiers}=await importProfessional('backend/inventory/catalog-link-plan.mjs');
+const identity={...structural,selectStockIdentifiers};
+const linkMethod=stripTypeScriptTypes('class LinkOwner {'+
+  service.slice(service.indexOf('  async link(tenantId: string'),service.lastIndexOf('\n}'))+'}');
+let offerSequence=0;
+const LinkOwner=new Function('plain','BadRequestException','NotFoundException','randomUUID','assertStockBarcodeAvailable','planProfessionalPurchaseOrder',
+  linkMethod+';return LinkOwner;')(
+  value=>String(value??'').trim(),Error,Error,()=> 'offer-'+(++offerSequence),
+  structural.assertStockBarcodeAvailable,planWithProfessionalFixture);
 const linkOwner = new LinkOwner();
-linkOwner.latestCatalogInTx=async()=>({id:'list'});
+linkOwner.latestCatalogInTx=linkOwner.currentCatalogInTx=async()=>({id:'list'});
 linkOwner.requireAccess = async () => {};
 linkOwner.company = async () => ({name:'Ingeacom',discountPercent:null});
 linkOwner.appliedDiscount = () => null;
@@ -170,7 +170,7 @@ assert.equal(offers.find(o=>o.offerId===restored.offerId).isActive,false);
 assert.equal(offers.filter(o=>o.catalogItemId==='new'&&o.isActive).length,1);
 console.log('PASS: repeated archive and catalog add retires stale offers without changing history');
 
-const manualSource=inventory.slice(inventory.indexOf('  private async manualInventoryCode('),inventory.indexOf('  private inventoryPosition('))
+const manualSource=inventory.slice(inventory.indexOf('  private async manualInventoryCode('),inventory.indexOf('  private async lockInventoryOrder('))
   .replace('private async','async').replace(/:\s*(Tx|string|unknown)\b/g,'');
 const ManualCode=new Function('BadRequestException','return class {'+manualSource+'}')(Error);
 const manual=new ManualCode();

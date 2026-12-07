@@ -1,3 +1,5 @@
+import {installProfessionalPlannerFixture} from './warehouse-planner-fixture.mjs';
+await installProfessionalPlannerFixture();
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
@@ -38,8 +40,8 @@ const groups = {
     records.push(row);
     return row;
   },
-  update: async ({ where, data }) => {
-    const row = records.find(item => item.id === where.id);
+  updateMany: async ({ where, data }) => {
+    const row = records.find(item => match(item,where));
     assert.ok(row, 'Group exists');
     Object.assign(row, data);
     return row;
@@ -53,6 +55,7 @@ const db = {
 };
 db.$transaction = async callback => callback(db);
 const service = new InventoryService(db, {});
+const depthOf=(tenantId,id)=>{let count=0;while(id){const row=records.find(item=>item.tenantId===tenantId&&item.groupId===id);assert.ok(row);count++;id=row.parentGroupId;}return count;};
 
 let parent = '';
 for (let depth = 1; depth <= 7; depth++) {
@@ -62,7 +65,7 @@ for (let depth = 1; depth <= 7; depth++) {
   assert.equal(list.length, depth);
   parent = list.find(group => group.name === 'Level ' + depth).groupId;
 }
-assert.equal((await service.groupPath(db, 'tenant-A', parent)).length, 7,
+assert.equal(depthOf('tenant-A',parent), 7,
   'More than six named classification levels must be supported');
 assert.equal((await service.resolveItemGroup(db, 'tenant-A', { classificationGroupId: parent })), parent);
 await assert.rejects(() => service.resolveItemGroup(db, 'tenant-B',
@@ -98,7 +101,7 @@ assert.equal(records.length, 7);
 const legacy = await service.resolveItemGroup(db, 'tenant-B', {
   manufacturer: 'Alpha', category: 'Color', productType: 'Oxidants',
 });
-assert.equal((await service.groupPath(db, 'tenant-B', legacy)).length, 3,
+assert.equal(depthOf('tenant-B',legacy), 3,
   'Old fixed fields are imported into the same nested model');
 const again = await service.resolveItemGroup(db, 'tenant-B', {
   manufacturer: 'Alpha', category: 'Color', productType: 'Oxidants',

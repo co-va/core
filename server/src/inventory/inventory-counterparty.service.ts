@@ -810,7 +810,6 @@ export class InventoryCounterpartyService {
       const linkedRow = await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, counterpartyId: id, catalogItemId: row.id, isActive: true },
       });
-      if (!barcodeChecked) await assertStockBarcodeAvailable(tx,tenantId,row.barcode,item.id);
       const scope = { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true };
       const projection = { id: true, offerId: true, unitsPerOffer: true, inventoryItemId: true };
       const [manual, primary] = await Promise.all([
@@ -835,6 +834,7 @@ export class InventoryCounterpartyService {
         company: { name: company.name, discountPercent: company.discountPercent },
         linked: offerFacts(linkedRow), manual, primary, requestedUnits, preservePrimary, newOfferId,
       });
+      if (!barcodeChecked) await assertStockBarcodeAvailable(tx,tenantId,row.barcode,item.id);
       const currentOffer = plan.existingId === null ? null : [linkedRow, ...manual]
         .find(offer => offer?.id === plan.existingId && offer.inventoryItemId === item.id);
       const allowedOffer = currentOffer?.offerId ?? newOfferId;
