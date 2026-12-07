@@ -176,7 +176,12 @@ try {
     assert.equal(pieceQuote.rows[0].amount,256);
     const pieceCard=(await transactionalService.snapshot(tenantId)).items.find(item=>item.itemId===pieceTube.itemId);
     assert.equal(pieceCard.nominalQuantity,85);
-    assert.deepEqual(pieceCard.conversionRules,[{unit:'г',stockPerUnit:1/85}]);
+    const persistedPiece=await tx.inventoryItem.findUniqueOrThrow({where:{id:pieceTube.id},select:{conversionRules:true}});
+    assert.deepEqual(pieceCard.conversionRules,persistedPiece.conversionRules,'The API returns the stored physical conversion unchanged');
+    assert.equal(pieceCard.conversionRules.length,1);
+    assert.equal(pieceCard.conversionRules[0].unit,'г');
+    // PostgreSQL JSON and JS can serialize this repeating fraction one binary64 step apart.
+    assert.ok(Math.abs(pieceCard.conversionRules[0].stockPerUnit-1/85)<=2**-59,'Physical conversion must retain binary64 precision');
     assert.ok(!Object.hasOwn(pieceCard,'consumeUnitPrice'));
     // Stale movement money is not an alternative price source.
     await tx.inventoryMovementLine.update({where:{id:(await lineFor(importedMovement)).id},data:{unitCost:1360,amount:4080}});
