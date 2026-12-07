@@ -107,59 +107,57 @@ export class InventoryService {
   constructor(private readonly prisma: PrismaService, private readonly finance: FinanceService,
     private readonly criteria: InventoryCriteriaService) {}
 
-  private groupName(value: unknown) {
-    const name = text(value);
-    if (!name || name.length > 120) throw new BadRequestException('Название группы: 1–120 символов.');
-    return name;
+  private async storageGroupFacts(tx: Tx, tenantId: string) {
+    await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-classification'))) AS guard`;
+    return tx.inventoryClassificationGroup.findMany({
+      where: { tenantId }, select: { groupId: true, parentGroupId: true, name: true, position: true, archivedAt: true },
+      orderBy: { id: 'asc' },
+    });
   }
 
-  private async groupPath(owner: Tx | PrismaService, tenantId: string, groupId: string) {
-    const groups = await owner.inventoryClassificationGroup.findMany({
-      where: { tenantId, archivedAt: null },
-    });
-    const byId = new Map((groups as AnyRecord[]).map(row => [row.groupId, row]));
-    const path: AnyRecord[] = [], visited = new Set<string>();
-    let id = groupId;
-    while (id) {
-      if (visited.has(id) || path.length > 64) throw new BadRequestException('Повреждена вложенность групп.');
-      visited.add(id);
-      const group = byId.get(id);
-      if (!group) throw new BadRequestException('Группа не найдена или исключена.');
-      path.unshift(group);
-      id = group.parentGroupId || '';
+  private async writeStorageGroupPlan(tx: Tx, tenantId: string, facts: AnyRecord[], plan: AnyRecord, newIds: string[]) {
+    const known = new Set(facts.map(row => row.groupId)), proposed = new Set(newIds), written = new Set<string>();
+    const actions = plan.actions;
+    if (!Array.isArray(actions) || actions.length > Math.max(1, newIds.length))
+      throw new BadRequestException('Некорректный план группы склада.');
+    for (const row of actions) {
+      if (typeof row?.groupId !== 'string' || written.has(row.groupId) ||
+          (row.action === 'create' ? !proposed.delete(row.groupId)
+            : !['restore','update','archive'].includes(row.action) || !known.has(row.groupId)) ||
+          (['create','update'].includes(row.action) && (!row.name || typeof row.name !== 'string' ||
+            typeof row.parentGroupId !== 'string' || (row.parentGroupId && !known.has(row.parentGroupId)))) ||
+          (row.action === 'update' && (!Number.isSafeInteger(row.position) || row.position < 0)))
+        throw new BadRequestException('Некорректный план группы склада.');
+      written.add(row.groupId);
+      known.add(row.groupId);
     }
-    return path;
+    for (const row of actions) {
+      if (row.action === 'create') {
+        await tx.inventoryClassificationGroup.create({
+          data: { tenantId, groupId: row.groupId, parentGroupId: row.parentGroupId, name: row.name },
+        });
+        continue;
+      }
+      const data = row.action === 'restore' ? { archivedAt: null } : row.action === 'archive' ? { archivedAt: new Date() }
+        : { name: row.name, parentGroupId: row.parentGroupId, position: row.position };
+      await tx.inventoryClassificationGroup.updateMany({ where: { tenantId, groupId: row.groupId }, data });
+    }
   }
 
   private async resolveItemGroup(owner: Tx, tenantId: string, raw: AnyRecord, current?: AnyRecord) {
-    if ('classificationGroupId' in raw) {
-      const id = text(raw.classificationGroupId);
-      if (!id) return null;
-      await this.groupPath(owner, tenantId, id);
-      return id;
-    }
-    const legacy = ['manufacturer', 'category', 'productType'] as const;
-    if (current && !legacy.some(key => key in raw)) return undefined;
-    const parts = legacy.map(key => text(key in raw ? raw[key] : current?.[key])).filter(Boolean);
-    if (!parts.length) return null;
-    await owner.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-classification'))) AS guard`;
-    let parentGroupId = '';
-    for (const name of parts) {
-      let group = await owner.inventoryClassificationGroup.findFirst({
-        where: { tenantId, parentGroupId, name: { equals: name, mode: 'insensitive' } },
-      });
-      if (group?.archivedAt) {
-        await owner.inventoryClassificationGroup.update({
-          where: { id: group.id }, data: { archivedAt: null },
-        });
-      } else if (!group) {
-        group = await owner.inventoryClassificationGroup.create({
-          data: { tenantId, groupId: randomUUID(), parentGroupId, name },
-        });
-      }
-      parentGroupId = group!.groupId;
-    }
-    return parentGroupId;
+    if (current && !['classificationGroupId','manufacturer','category','productType'].some(key => key in raw)) return undefined;
+    const groups = await this.storageGroupFacts(owner, tenantId);
+    const newIds = [randomUUID(),randomUUID(),randomUUID()];
+    const onlyGroups = (source: AnyRecord) => Object.fromEntries(
+      ['classificationGroupId','manufacturer','category','productType'].filter(key => key in source).map(key => [key,source[key]]));
+    const plan = await planProfessionalPurchaseOrder('classification-group', {
+      operation: 'resolve', input: onlyGroups(raw), prior: current ? onlyGroups(current) : null, groups, newIds,
+    });
+    if (plan.groupId !== null && !groups.some((row: AnyRecord) => row.groupId === plan.groupId) &&
+        !newIds.includes(plan.groupId))
+      throw new BadRequestException('Некорректная группа складской позиции.');
+    await this.writeStorageGroupPlan(owner, tenantId, groups, plan, newIds);
+    return plan.groupId;
   }
 
   async listClassificationGroups(tenantId: string) {
@@ -174,68 +172,32 @@ export class InventoryService {
 
   async createClassificationGroup(tenantId: string, body: unknown) {
     const source = objectValue(body);
-    const name = this.groupName(source.name);
-    const parentGroupId = text(source.parentGroupId);
     await this.prisma.$transaction(async (tx: Tx) => {
-      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-classification'))) AS guard`;
-      if (parentGroupId) await this.groupPath(tx, tenantId, parentGroupId);
-      const existing = await tx.inventoryClassificationGroup.findFirst({
-        where: { tenantId, parentGroupId, name: { equals: name, mode: 'insensitive' } },
+      const groups = await this.storageGroupFacts(tx, tenantId), newIds = [randomUUID()];
+      const plan = await planProfessionalPurchaseOrder('classification-group', {
+        operation: 'create', input: { name: source.name, parentGroupId: source.parentGroupId }, groups, newIds,
       });
-      if (existing) {
-        if (!existing.archivedAt) throw new BadRequestException('Такая группа уже существует.');
-        await tx.inventoryClassificationGroup.update({
-          where: { id: existing.id }, data: { archivedAt: null },
-        });
-      } else {
-        await tx.inventoryClassificationGroup.create({
-          data: { tenantId, groupId: randomUUID(), parentGroupId, name },
-        });
-      }
-    });
+      await this.writeStorageGroupPlan(tx, tenantId, groups, plan, newIds);
+    }, { timeout: 15000 });
     return this.listClassificationGroups(tenantId);
   }
 
   async updateClassificationGroup(tenantId: string, groupId: string, body: unknown) {
     const source = objectValue(body);
     await this.prisma.$transaction(async (tx: Tx) => {
-      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-classification'))) AS guard`;
-      const group = await tx.inventoryClassificationGroup.findFirst({
-        where: { tenantId, groupId, archivedAt: null },
-      });
+      const groups = await this.storageGroupFacts(tx, tenantId);
+      const group = groups.find((row: AnyRecord) => row.groupId === groupId && !row.archivedAt);
       if (!group) throw new NotFoundException('Группа не найдена.');
-      const nextParent = 'parentGroupId' in source ? text(source.parentGroupId) : group.parentGroupId;
-      const name = 'name' in source ? this.groupName(source.name) : group.name;
-      if (nextParent) {
-        const path = await this.groupPath(tx, tenantId, nextParent);
-        if (path.some(node => node.groupId === groupId))
-          throw new BadRequestException('Нельзя переместить группу внутрь себя.');
-      }
-      if (source.archived === true) {
-        const child = await tx.inventoryClassificationGroup.findFirst({
-          where: { tenantId, parentGroupId: groupId, archivedAt: null },
-        });
-        const member = await tx.inventoryItem.findFirst({
-          where: { tenantId, classificationGroupId: groupId }, select: { id: true },
-        });
-        if (child || member) throw new BadRequestException('Группа содержит подгруппы или товары.');
-        await tx.inventoryClassificationGroup.update({
-          where: { id: group.id }, data: { archivedAt: new Date() },
-        });
-        return;
-      }
-      const duplicate = await tx.inventoryClassificationGroup.findFirst({
-        where: { tenantId, parentGroupId: nextParent,
-          name: { equals: name, mode: 'insensitive' }, groupId: { not: groupId } },
+      const member = source.archived === true ? await tx.inventoryItem.findFirst({
+        where: { tenantId, classificationGroupId: groupId }, select: { id: true },
+      }) : null;
+      const input = Object.fromEntries(['name','position','parentGroupId','archived'].filter(key => key in source)
+        .map(key => [key, source[key]]));
+      const plan = await planProfessionalPurchaseOrder('classification-group', {
+        operation: 'update', input, groupId, groups, member: Boolean(member),
       });
-      if (duplicate) throw new BadRequestException('Такая группа уже существует.');
-      const position = 'position' in source ? Number(source.position) : group.position;
-      if (!Number.isSafeInteger(position) || position < 0)
-        throw new BadRequestException('Неверный порядок группы.');
-      await tx.inventoryClassificationGroup.update({
-        where: { id: group.id }, data: { name, parentGroupId: nextParent, position },
-      });
-    });
+      await this.writeStorageGroupPlan(tx, tenantId, groups, plan, []);
+    }, { timeout: 15000 });
     return this.listClassificationGroups(tenantId);
   }
 
