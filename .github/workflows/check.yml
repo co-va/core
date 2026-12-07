@@ -71,8 +71,6 @@ jobs:
           echo "PROFESSIONAL_WAREHOUSE_ROOT=$fixture" >> "$GITHUB_ENV"
       - name: Syntax and architecture checks
         run: npm run check
-      - name: Domain regression tests
-        run: npm test
       - name: Package platform assets only
         run: node scripts/build-pages.mjs
       - name: Validate staging compose
@@ -83,6 +81,8 @@ jobs:
         run: npm run prisma:generate --prefix server
       - name: Build server
         run: npm run build --prefix server
+      - name: Domain regression tests
+        run: npm test
       - name: Verify independent purchase-order counterparty assignment
         run: node tests/inventory-order-counterparty-assignment.test.mjs
       - name: Verify independent Inventory criteria runtime
