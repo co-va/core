@@ -1,9 +1,8 @@
-import { mapProfessionalDepositPlans, planProfessionalDepositFunding, planProfessionalDepositHistory } from '../finance/professional-payment-plan';
+import { mapProfessionalDepositPlans, planProfessionalDepositFunding, planProfessionalDepositHistory, planProfessionalDepositNet } from '../finance/professional-payment-plan';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
-import { depositHistoricalLedger } from './deposit-history';
 import { FinanceService } from '../finance/finance.service';
 import {
   depositBenefitMode,
@@ -245,7 +244,7 @@ export class DepositService {
     // Rebuild their displayed remainder from the canonical operation journal;
     // new expirations leave stored balances untouched.
     const history = row.status === 'expired'
-      ? depositHistoricalLedger(operations, row.depositId, row.terms, new Date())
+      ? await planProfessionalDepositNet(row, operations, new Date())
       : null;
     const principalBalance = history ? history.remainingPrincipal : money(row.principalBalance);
     const benefitBalance = history ? history.remainingBenefit : money(row.benefitBalance);
@@ -276,7 +275,7 @@ export class DepositService {
       expiredUnusedAmount: row.status === 'expired' ? balance : 0,
       ...(asOf ? { availableAt: ['active', 'expired'].includes(row.status)
         && depositTermActiveAt(terms, asOf) && row.fundedAt <= asOf
-        ? depositHistoricalLedger(operations, row.depositId, terms, asOf).available
+        ? (await planProfessionalDepositNet(row, operations, asOf)).available
         : 0 } : {}),
       terms,
       benefitMode: mode,
