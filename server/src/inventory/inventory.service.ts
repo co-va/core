@@ -2330,160 +2330,60 @@ export class InventoryService {
 
   // One atomic move; paired storage lines cancel globally and do not touch FIFO lots.
   async transferStock(tenantId: string, body: unknown) {
-    const source = objectValue(body);
-    const from = text(source.fromLocationId) || PRIMARY_STORAGE;
-    const to = text(source.toLocationId) || PRIMARY_STORAGE;
-    const requested = Array.isArray(source.lines) ? source.lines.map(objectValue) : [];
-    if (!requested.length)
-      throw new BadRequestException('Укажите положительное количество для перемещения.');
-    if (requested.length > 500)
-      throw new BadRequestException('За один раз можно выбрать не более 500 позиций.');
-    if (from === to)
-      throw new BadRequestException('Выберите другое место хранения.');
-    const movementId = text(source.transferId) || randomUUID();
-    await this.prisma.$transaction(async (tx: Tx) => {
-      // Serialize physical transfers with warehouse archival.
+    const source=objectValue(body),from=text(source.fromLocationId)||PRIMARY_STORAGE,to=text(source.toLocationId)||PRIMARY_STORAGE;
+    const movementId=text(source.transferId)||randomUUID(),clock=new Date().toISOString();
+    await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-storage'))) AS guard`;
-      const existing = await tx.inventoryMovement.findFirst({ where: { tenantId, movementId } });
-      if (existing) {
-        if (existing.kind === 'TRANSFER') return;
+      const existing=await tx.inventoryMovement.findFirst({where:{tenantId,movementId}});
+      if(existing){
+        if(existing.kind==='TRANSFER')return;
         throw new BadRequestException('Идентификатор движения уже используется.');
       }
-      await this.assertStorageLocations(tx, tenantId, [from, to]);
-      const movementIds = requested.map((row: AnyRecord) => text(row.itemId));
-      if (movementIds.some(id => !id) || new Set(movementIds).size !== movementIds.length)
-        throw new BadRequestException('Товар нельзя повторять в одной операции.');
-      const ids = [...movementIds].sort();
-      const items = await tx.inventoryItem.findMany({ where: { tenantId, itemId: { in: ids }, archivedAt: null } });
-      if (items.length !== ids.length) throw new BadRequestException('Одна из позиций переноса не найдена.');
-      const byId = new Map((items as AnyRecord[]).map((item) => [item.itemId, item]));
-      const quantities = new Map<string, number>();
-      const physicalQuantities = new Map<string, number>();
-      for (const item of (items as AnyRecord[]).sort((a, b) => String(a.id).localeCompare(String(b.id))))
-        await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${item.id} FOR UPDATE`;
-      for (const row of requested) {
-        const itemId = text(row.itemId);
-        const item = byId.get(itemId) as AnyRecord;
-        const full = row.fullBalance === true;
-        if (full && row.measurement != null) throw new BadRequestException('Укажите один способ перемещения.');
-        // A measured request deliberately has no ordinary quantity, so an older API rejects it rather than silently losing its physical count.
-        const quantity = full ? 0 : Number(String((row.measurement == null ? row.quantity : row.expectedStockQuantity) ?? '').replace(',', '.'));
-        if (!full && (!Number.isFinite(quantity) || quantity <= 0))
-          throw new BadRequestException('Количество переноса должно быть положительным.');
-        let stock: number;
-        if (full) {
-          stock = await this.storageBalanceInTx(tx, tenantId, item.id, from);
-          if (!(stock > EPSILON)) throw new BadRequestException('Нет учтённого остатка для перемещения: ' + item.name + '. Сначала проведите инвентаризацию, затем повторите перемещение.');
-          // A full move includes the actual number of containers recorded at
-          // this source. Do not infer tubes from grams or nominal size.
-          const physical = await tx.inventoryMovementLine.findMany({
-            where: { tenantId, inventoryItemId: item.id, storageLocationId: from },
-            select: { containerDelta: true },
-          });
-          const count = (physical as AnyRecord[]).reduce((total: number, line: AnyRecord) =>
-            total + (line.containerDelta == null ? 0 : Number(line.containerDelta)), 0);
-          if (count < 0) throw new BadRequestException('Исправьте учёт упаковок перед переносом: ' + item.name);
-          if (count > 0) physicalQuantities.set(itemId, count);
-        } else if (row.measurement != null) {
-          // A weighed subset uses its actual container count and gross weight.
-          // Count without weight means sealed units of the configured nominal.
-          const measurement = objectValue(row.measurement);
-          const count = Number(measurement.count);
-          const tare = item.tareWeight == null ? NaN : Number(item.tareWeight);
-          const grossNominal = item.grossWeight == null ? NaN : Number(item.grossWeight);
-          const stored = canonicalInventoryUnit(item.unit);
-          const expense = canonicalInventoryUnit(item.consumeUnit) || (stored === 'г' ? stored : null);
-          if (expense !== 'г' || !Number.isSafeInteger(count) || count <= 0 ||
-              canonicalInventoryUnit(row.unit) !== stored)
-            throw new BadRequestException('Укажите количество тюбиков и единицу учёта.');
-          const nominal = Number(item.nominalQuantity);
-          const net = Number.isFinite(tare) && tare >= 0 && grossNominal > tare
-            ? grossNominal - tare : canonicalInventoryUnit(item.nominalUnit) === 'г' && nominal > 0
-              ? nominal : Number(item.packageQuantity);
-          const rules = Array.isArray(item.conversionRules) ? item.conversionRules : [];
-          const gramRule = rules.find((r: AnyRecord) => canonicalInventoryUnit(r.unit) === 'г');
-          const pieceRule = rules.find((r: AnyRecord) => canonicalInventoryUnit(r.unit) === 'шт.');
-          const gramFactor = stored === 'г' ? 1 : gramRule ? Number(gramRule.stockPerUnit)
-            : stored === 'шт.' && net > 0 ? 1 / net : null;
-          if (!(gramFactor != null && Number.isFinite(gramFactor) && gramFactor > 0))
-            throw new BadRequestException('Не указан перевод граммов в складскую единицу.');
-          if (measurement.grossWeight != null) {
-            const gross = Number(measurement.grossWeight);
-            if (!Number.isFinite(gross) || gross <= 0 || !Number.isFinite(tare) || tare < 0)
-              throw new BadRequestException('Укажите общий вес и массу тары.');
-            const content = Math.round((gross - count * tare) * 1000) / 1000;
-            if (!(content > 0) || (net > 0 && content > count * net + 0.001))
-              throw new BadRequestException('Проверьте общий вес и количество тюбиков.');
-            stock = content * gramFactor;
-          } else {
-            const pieceFactor = stored === 'шт.' ? 1 : pieceRule ? Number(pieceRule.stockPerUnit)
-              : net > 0 ? net * gramFactor : null;
-            if (!(pieceFactor != null && Number.isFinite(pieceFactor) && pieceFactor > 0))
-              throw new BadRequestException('Укажите содержимое одной штуки.');
-            stock = count * pieceFactor;
-          }
-          if (Math.abs(Math.round(stock * 1000) / 1000 - quantity) > EPSILON)
-            throw new BadRequestException('Пересчёт количества изменился. Откройте позицию повторно.');
-          physicalQuantities.set(itemId, count);
-        } else {
-          try {
-            stock = stockQuantityForUnit({ unit: item.unit, receiptUnit: item.receiptUnit, packageQuantity: item.packageQuantity,
-              netPackageWeight: item.grossWeight != null
-                ? decimalNumber(item.grossWeight) - decimalNumber(item.tareWeight) : null,
-              nominalQuantity: item.nominalQuantity, nominalUnit: item.nominalUnit,
-              conversionRules: item.conversionRules }, quantity, row.unit || item.unit);
-          } catch (error) { throw new BadRequestException(error instanceof Error ? error.message : 'Единица переноса'); }
-        }
-        // Reject values that round to zero at the ledger's actual precision.
-        stock = Math.round(stock * 1000) / 1000;
-        if (!Number.isFinite(stock) || stock <= 0)
-          throw new BadRequestException('Количество переноса должно быть положительным.');
-        quantities.set(itemId, (quantities.get(itemId) || 0) + stock);
-        // A weighed tube transferred by 'шт.' has two independent dimensions:
-        // its usable grams/ml and the exact number of physical containers.
-        if (!full && row.measurement == null && ['г','мл'].includes(canonicalInventoryUnit(item.unit) || '') &&
-            canonicalInventoryUnit(row.unit || item.unit) === 'шт.') {
-          if (!Number.isSafeInteger(quantity))
-            throw new BadRequestException('Тюбики переносятся целыми штуками.');
-          physicalQuantities.set(itemId, (physicalQuantities.get(itemId) || 0) + quantity);
-        }
+      const requested=Array.isArray(source.lines)?source.lines.map(objectValue):[];
+      if(requested.length>500)throw new BadRequestException('За один раз можно выбрать не более 500 позиций.');
+      const ids=[...new Set<string>(requested.map((row:AnyRecord)=>text(row.itemId)).filter(Boolean))].sort();
+      const items=ids.length?await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null},
+        select:{id:true,itemId:true,name:true,unit:true,receiptUnit:true,consumeUnit:true,packageQuantity:true,
+          tareWeight:true,grossWeight:true,nominalQuantity:true,nominalUnit:true,conversionRules:true}}):[];
+      for(const row of [...items].sort((a:AnyRecord,b:AnyRecord)=>String(a.id).localeCompare(String(b.id))))
+        await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id=${row.id} AND "tenantId"=${tenantId} FOR UPDATE`;
+      const byId=new Map<string,string>(items.map((item:AnyRecord)=>[item.itemId,item.id]));
+      const reverse=new Map<string,string>(items.map((item:AnyRecord)=>[item.id,item.itemId]));
+      const balances=items.length?await tx.inventoryMovementLine.groupBy({
+        by:['inventoryItemId','direction'],where:{tenantId,inventoryItemId:{in:[...byId.values()]},storageLocationId:from},
+        _sum:{quantity:true,containerDelta:true},
+      }):[];
+      const plan=await planProfessionalPurchaseOrder('transfer',{
+        source:{fromLocationId:from,toLocationId:to,lines:requested,occurredAt:source.occurredAt,note:source.note},clock,
+        items:items.map(({id,...item}:AnyRecord)=>item),balances:balances.map((row:AnyRecord)=>({itemId:reverse.get(row.inventoryItemId),
+          direction:row.direction,quantity:row._sum.quantity,containerDelta:row._sum.containerDelta})),
+      });
+      const occurredAt=new Date(String(plan.occurredAt));
+      if(plan.from!==from||plan.to!==to||from===to||!Number.isFinite(occurredAt.getTime())||
+        !Array.isArray(plan.lines)||!plan.lines.length||plan.lines.length!==ids.length)
+        throw new BadRequestException('Некорректный план перемещения.');
+      const seen=new Set<string>();
+      for(const row of plan.lines){
+        if(!row||!byId.has(row.itemId)||seen.has(row.itemId)||!Number.isFinite(row.quantity)||row.quantity<=0||
+          (row.containers!==null&&(!Number.isSafeInteger(row.containers)||row.containers<=0)))
+          throw new BadRequestException('Некорректная строка перемещения.');
+        seen.add(row.itemId);
       }
-      for (const [itemId, quantity] of quantities) {
-        const item = byId.get(itemId) as AnyRecord;
-        const available = await this.storageBalanceInTx(tx, tenantId, item.id, from);
-        if (quantity > available + EPSILON) throw new BadRequestException('Недостаточно учтённого остатка: ' + item.name + '. Сначала проведите инвентаризацию, затем повторите перемещение.');
+      await this.assertStorageLocations(tx,tenantId,[from,to]);
+      const movement=await tx.inventoryMovement.create({data:{
+        tenantId,movementId,kind:'TRANSFER',status:'completed',sourceType:'inventory-storage-transfer',sourceId:movementId,
+        note:text(plan.note),occurredAt,
+      }});
+      let position=0;
+      for(const row of plan.lines)for(const [direction,locationId] of [['OUT',from],['IN',to]] as const){
+        await tx.inventoryMovementLine.create({data:{
+          tenantId,inventoryMovementId:movement.id,inventoryItemId:byId.get(row.itemId),
+          lineId:randomUUID(),position:position++,direction,storageLocationId:locationId,
+          quantity:row.quantity,costKnown:false,unitCost:0,amount:0,
+          containerDelta:row.containers===null?null:(direction==='OUT'?-1:1)*row.containers,note:'',
+        }});
       }
-      for (const [itemId, containers] of physicalQuantities) {
-        const item = byId.get(itemId) as AnyRecord;
-        const prior = await tx.inventoryMovementLine.findMany({
-          where: { tenantId, inventoryItemId: item.id, storageLocationId: from },
-          select: { containerDelta: true },
-        });
-        const available = (prior as AnyRecord[]).reduce((sum: number, line: AnyRecord) =>
-          sum + (line.containerDelta == null ? 0 : Number(line.containerDelta)), 0);
-        if (containers > available)
-          throw new BadRequestException('Недостаточно учтённых единиц тары. Сначала проведите инвентаризацию, затем повторите перемещение.');
-      }
-      const movement = await tx.inventoryMovement.create({ data: {
-        tenantId, movementId, kind: 'TRANSFER', status: 'completed',
-        sourceType: 'inventory-storage-transfer', sourceId: movementId,
-        note: optionalText(source.note), occurredAt: optionalDate(source.occurredAt, 'Дата переноса') || new Date(),
-      } });
-      let position = 0;
-      for (const [itemId, quantity] of quantities) {
-        const item = byId.get(itemId) as AnyRecord;
-        for (const [direction, locationId] of [['OUT', from], ['IN', to]] as const) {
-          await tx.inventoryMovementLine.create({ data: {
-            tenantId, inventoryMovementId: movement.id, inventoryItemId: item.id,
-            lineId: randomUUID(), position: position++, direction, storageLocationId: locationId,
-            quantity: Math.round(quantity * 1000) / 1000, costKnown: false, unitCost: 0, amount: 0,
-            containerDelta: physicalQuantities.has(itemId)
-              ? (direction === 'OUT' ? -1 : 1) * (physicalQuantities.get(itemId) || 0) : null,
-            note: '',
-          } });
-        }
-      }
-    }, { maxWait: 10000, timeout: 120000 });
+    },{maxWait:10000,timeout:120000});
     return this.snapshot(tenantId);
   }
 
