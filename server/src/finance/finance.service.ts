@@ -1,3 +1,4 @@
+import { mapProfessionalDepositPlans, planProfessionalDepositHistory } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -12,8 +13,6 @@ import {
   depositBenefitMode,
   expireDepositInstances,
   depositBenefitRate,
-  depositRefundQuote,
-  depositDiscountAccounting,
   depositDiscountForPayment,
   depositDiscountForRefund,
   savedDepositDiscount,
@@ -553,8 +552,8 @@ export class FinanceService {
       orderBy: [{ fundedAt: 'desc' }, { createdAt: 'desc' }],
     });
     const operations = await this.prisma.financeOperation.findMany({ where: { tenantId, status: 'completed', kind: { in: ['deposit-funding','deposit-withdrawal','deposit-import-spend','payment', 'refund'] } } });
-    return rows.map((row) => {
-      const quote=depositRefundQuote(row,operations);
+    return mapProfessionalDepositPlans(rows, async (row) => {
+      const { quote } = await planProfessionalDepositHistory(row, operations);
       return {
       depositId: row.depositId,
       programId: row.programId,
@@ -1665,9 +1664,12 @@ export class FinanceService {
       this.prisma.loyaltyDepositInstance.findMany({ where: { tenantId }, select: { depositId: true, terms: true } }),
     ]);
     const accountingByOperation = new Map<string, JsonObject[]>();
-    const discountIds = new Set(deposits.filter(row=>depositBenefitMode(row.terms)==='discount').map(row=>row.depositId));
-    for (const depositId of discountIds) {
-      const projection=depositDiscountAccounting(operations,depositId);
+    const discountDeposits = deposits.filter(row => depositBenefitMode(row.terms) === 'discount');
+    const plannedDeposits = await mapProfessionalDepositPlans(discountDeposits, async row => ({
+      depositId: row.depositId, ...(await planProfessionalDepositHistory(row, operations)),
+    }));
+    for (const { depositId, projection } of plannedDeposits) {
+      if (!projection) continue;
       for (const [operationId, entry] of projection.entries) {
         const items=accountingByOperation.get(operationId)||[];
         items.push(projection.complete?{...entry,confirmed:true}:{depositId,netAmount:entry.netAmount,confirmed:false});
