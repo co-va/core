@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -154,4 +154,46 @@ export async function planProfessionalDepositDiscountRefund(paymentData: Row, ne
     netAmount: num(netAmount), refundedBefore: num(refundedBefore),
   });
   return decodeDiscount(plan, new Map([['saved', savedId], ['original', originalId]]));
+}
+
+function safeDay(value: unknown) {
+  const day = value instanceof Date ? value.toISOString().slice(0, 10) : text(value).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : '';
+}
+function safeKind(value: unknown) {
+  const raw = text(value).toLowerCase();
+  return /^[a-z-]{0,24}$/.test(raw) ? raw : '';
+}
+
+export async function planProfessionalPriceCondition(
+  mode: 'automatic' | 'selected' | 'other', at: Date, depositRows: Row[], extraRows: Row[] = [],
+) {
+  const identities = new Map<string, Row>();
+  const deposits = depositRows.map((row, i) => {
+    const ref = 'd' + i, terms = obj(row.terms);
+    identities.set(ref, { type: 'program', programType: 'deposit', depositId: row.depositId,
+      programId: row.programId, name: row.programName || 'Депозит' });
+    return { ref, state: ['active','expired','withdrawn'].includes(row.status) ? row.status : 'other',
+      fundedDay: safeDay(row.fundedAt), startDay: safeDay(terms.termStartDate),
+      endDay: safeDay(terms.termEndDate), termMode: safeKind(terms.termMode),
+      benefitType: safeKind(terms.benefitType), percent: num(terms.benefitValue) };
+  });
+  const extra = extraRows.filter(row => row && typeof row === 'object').map((row, i) => {
+    const ref = 'x' + i;
+    identities.set(ref, { ...row, type: text(row.type) || 'program', name: text(row.name) || 'Программа' });
+    return { ref, percent: num(row.percent) };
+  });
+  if (!deposits.length && !extra.length) return { percent: 0, conflict: false, unavailable: false, source: null, sources: [] };
+  const plan = await calculate('price-condition', { mode, visitDay: safeDay(at), today: safeDay(new Date()), deposits, extra });
+  if (!plan || !Array.isArray(plan.candidates) || typeof plan.conflict !== 'boolean' || typeof plan.unavailable !== 'boolean' ||
+    typeof plan.percent !== 'number' || !Number.isFinite(plan.percent) || plan.percent < 0 || plan.percent > 100) throw unavailable();
+  const byRef = new Map<string, Row>();
+  for (const candidate of plan.candidates) {
+    const {ref, percent} = obj(candidate), identity = typeof ref === 'string' ? identities.get(ref) : undefined;
+    if (!identity || byRef.has(ref) || typeof percent !== 'number' || !Number.isFinite(percent) || percent <= 0 || percent > 100) throw unavailable();
+    byRef.set(ref, { ...identity, percent });
+  }
+  const source = plan.selected === null ? null : byRef.get(plan.selected);
+  if (source === undefined || (source ? source.percent !== plan.percent : plan.percent !== 0)) throw unavailable();
+  return { percent: plan.percent, source, sources: [...byRef.values()], conflict: plan.conflict, unavailable: plan.unavailable };
 }
