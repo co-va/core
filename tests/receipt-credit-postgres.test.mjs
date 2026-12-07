@@ -2,10 +2,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 
 const requireServer=createRequire(new URL('../server/package.json',import.meta.url));
 const {PrismaClient}=requireServer('@prisma/client');
 const {ReceiptCreditController}=requireServer('./dist/finance/receipt-credit.controller.js');
+const {PrismaService}=requireServer('./dist/prisma.service.js');
+const {JwtAuthGuard}=requireServer('./dist/auth/jwt-auth.guard.js');
+const {Module}=requireServer('@nestjs/common');
+const {NestFactory}=requireServer('@nestjs/core');
+const {JwtModule,JwtService}=requireServer('@nestjs/jwt');
 
 const url=new URL(process.env.DATABASE_URL);
 assert.equal(url.hostname,'127.0.0.1','receipt credit proof is isolated');
@@ -30,7 +37,7 @@ function plan(snapshot,destination,requestId=randomUUID()) {
     destination,preserveOriginalCash:true,newCashReceipt:null,visitSettlement:null};
 }
 
-test('Core HTTP entry point persists existing cash once for each real destination',async()=>{
+test('Core persistence and Professional payment client preserve every wallet arrival',async()=>{
   const db=new PrismaClient();
   const controller=new ReceiptCreditController(db);
   const suffix=randomUUID();
@@ -45,7 +52,7 @@ test('Core HTTP entry point persists existing cash once for each real destinatio
     const program=await db.loyaltyDepositProgram.create({data:{tenantId,programId:'actual',data:{
       id:'actual',name:'Все услуги 20%',status:'active',amountMode:'fixed',amount:75000,benefitType:'discount',benefitValue:20,
     }}});
-    for(const operationId of ['first-receipt','second-receipt']){
+    for(const operationId of ['first-receipt','second-receipt','journal-receipt']){
       await db.financeOperation.create({data:{
         tenantId,operationId,kind:'payment',sourceType:'record',sourceId:recordId,occurredAt,
         data:{serviceAmount:amount,paymentTiming:'prepayment'},
@@ -80,8 +87,61 @@ test('Core HTTP entry point persists existing cash once for each real destinatio
     assert.equal(Number(acct[0].balance),1000);
     assert.equal(movements.length,1);
     assert.equal(movements[0].occurredAt.toISOString(),occurredAt.toISOString());
+    const candidateRoot=process.env.PROFESSIONAL_PAYMENT_TEST_ROOT;
+    assert.ok(candidateRoot,'Expected a pinned Professional checkout for the release integration');
+    const importProfessional=path=>import(pathToFileURL(join(candidateRoot,path)).href);
+    const {createCoreReceiptCreditStore}=await importProfessional('backend/finance/core-receipt-credit-store.mjs');
+    const {startProfessionalBackend}=await importProfessional('backend/server.mjs');
+
+    class IsolatedReceiptCreditApp {}
+    Module({imports:[JwtModule.register({secret:randomUUID()})],
+      controllers:[ReceiptCreditController],providers:[PrismaService,JwtAuthGuard]})(IsolatedReceiptCreditApp);
+    const app=await NestFactory.create(IsolatedReceiptCreditApp,{logger:false,abortOnError:false});
+    let professional;
+    const nativeFetch=globalThis.fetch;
+    try {
+      await app.listen(0,'127.0.0.1');
+      const jwt=app.get(JwtService);
+      const token=await jwt.signAsync({sub:account.id,tenantId,role:'OWNER'});
+      professional=await startProfessionalBackend({port:0,paymentCreditStore:createCoreReceiptCreditStore({
+        origin:await app.getUrl(),key:secret,fetchImpl:nativeFetch,
+      })});
+      const proUrl='http://127.0.0.1:'+professional.address().port;
+      const actualGet=await nativeFetch(proUrl+'/finance/payment-credits/journal-receipt');
+      assert.equal(actualGet.status,401);
+      const slot=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+      try {
+        Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:()=>token}});
+        globalThis.fetch=(path,opts)=>{
+          if(typeof path==='string' && path.startsWith('/api/professional/finance/payment-credits/')) {
+            return nativeFetch(proUrl+path.replace('/api/professional',''),opts);
+          }
+          throw new Error('Tests may not open external URLs');
+        };
+        const {paymentCreditChoices,savePaymentCredit}=await importProfessional('core/payment/receipt-credit-client.js');
+        const choices=await paymentCreditChoices('journal-receipt');
+        assert.deepEqual(choices,[{value:'personal-account',label:'Личный счёт'},
+          {value:'program:deposit:actual',label:'Все услуги 20%'}]);
+        const choice={destination:choices[1].value,requestId:randomUUID()};
+        assert.deepEqual(await savePaymentCredit('journal-receipt',choice),
+          {operationId:'journal-receipt',replayed:false});
+        assert.deepEqual(await savePaymentCredit('journal-receipt',choice),
+          {operationId:'journal-receipt',replayed:true});
+      } finally {
+        globalThis.fetch=nativeFetch;
+        if(slot)Object.defineProperty(globalThis,'localStorage',slot);else delete globalThis.localStorage;
+      }
+    } finally {
+      if(professional)await new Promise(resolve=>professional.close(resolve));
+      await app.close();
+    }
+    const issuedInJournal=await db.loyaltyDepositInstance.findFirst({
+      where:{tenantId,fundingOperationId:'journal-receipt'},
+    });
+    assert.equal(issuedInJournal.programId,'actual');
+    assert.equal(Number(issuedInJournal.principalBalance),1000);
     assert.deepEqual(factsSnapshot(await db.financeLedgerEntry.findMany({where:{tenantId}})),before);
     assert.equal(await db.financeOperation.count({where:{tenantId,sourceType:'record',sourceId:recordId,kind:'payment'}}),0);
-    assert.equal(await db.financeOperation.count({where:{tenantId}}),2);
+    assert.equal(await db.financeOperation.count({where:{tenantId}}),3);
   } finally { await db.$disconnect(); }
 });
