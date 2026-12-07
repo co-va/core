@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance' | 'article-classification', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -678,4 +678,11 @@ export async function planProfessionalImportedFinance(input: {
     return {...wallet,amount:row.amount,component:row.component};
   });
   return {total:plan.total,tips:plan.tips,serviceAmount:plan.serviceAmount,entries};
+}
+
+
+export async function requestProfessionalArticlePlan(facts:unknown) {
+  const plan=await calculate('article-classification',facts);
+  if(!plan)throw unavailable();
+  return plan;
 }

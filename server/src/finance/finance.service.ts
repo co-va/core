@@ -23,9 +23,8 @@ import {
   reconsumeDepositAllocations,
 } from '../loyalty/deposit-state';
 import { resolvePersonPricePercent } from '../loyalty/price-condition';
-import { financeArticleCatalog, classifyFinanceLedger, financeArticleRoute, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
+import { articleIdentityForRoute, planArticleSnapshot, planManualArticle, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
 import { planProfessionalPositionMovements,planProfessionalDepositPositionDetails } from './professional-position-plan';
-import { registeredFinanceArticle, resolveManualArticle } from './article-catalog';
 
 type JsonObject = Record<string, any>;
 type Db = PrismaService | Prisma.TransactionClient;
@@ -961,9 +960,8 @@ export class FinanceService {
   private async prepareManualDocuments(db: Db, tenantId: string, input: JsonObject, direction: string) {
     const raw = await db.financeArticle.findMany({ where: { tenantId } });
     const byId = new Map(raw.map(a=>[a.articleId,a]));
-    const canonical=financeArticleCatalog(raw);
     const explicit=text(input.canonicalArticleId);
-    const selected=explicit?resolveManualArticle(raw,canonical,explicit,text(input.articleValueId),direction):null;
+    const {selected,status}=await planManualArticle(raw,explicit,text(input.articleValueId),direction);
     if(explicit&&!selected)throw new BadRequestException('Статья или значение недоступны для ручной операции');
     const operationArticleId=selected?.rawId||text(input.articleId);
     const rawLines=arrayValue(input.lines);
@@ -974,9 +972,9 @@ export class FinanceService {
     }):[{lineName:text(input.name),quantity:1,unitPrice:input.amount,articleId:operationArticleId}];
     const { documents:planned, total } = await planProfessionalManualFinance(lines,input);
     for(const line of lines){
-      const a=byId.get(line.articleId);
-      if(!a||a.archivedAt||a.economicType==='GROUP'||a.direction!==direction||RETIRED_SYSTEM_ARTICLE_KEYS.has(a.systemKey))throw new BadRequestException('Статья не найдена или не соответствует типу операции');
-      if(['DEPOSIT_RECEIVED','DEPOSIT_RETURN','PERSONAL_ACCOUNT_LIABILITY_IN','PERSONAL_ACCOUNT_LIABILITY_OUT','SERVICE_PREPAYMENT'].includes(a.economicType)||a.systemKey==='SERVICE_PREPAYMENT')throw new BadRequestException('Используйте соответствующий механизм операции');
+      const eligibility=status.get(line.articleId);
+      if(!eligibility||eligibility==='unavailable')throw new BadRequestException('Статья не найдена или не соответствует типу операции');
+      if(eligibility==='mechanism')throw new BadRequestException('Используйте соответствующий механизм операции');
     }
     // Prevent new split payments from referring to a permanently removed wallet.
     if(input.allocations!=null){
@@ -1419,8 +1417,22 @@ export class FinanceService {
     }
     const originalById=new Map(operations.map(row=>[row.operationId,row]));
     const refundedBefore=new Map<string,number>();
-    const positionProjection=await planProfessionalPositionMovements(operations,ledger);
-    const articleCatalog=financeArticleCatalog(articles);
+    const systemArticles = new Map(articles.filter(a => a.systemKey).map(a => [a.systemKey, a]));
+    const operationByInternalId=new Map(operations.map(row=>[row.id,row]));
+    // Resolve existing system facts without modifying the historical ledger or its amounts.
+    const articleFor = (row: typeof ledger[number]) => {
+      const data = objectValue(row.data);
+      if (text(data.articleId) || text(data.articleName)) return { articleId: text(data.articleId), articleName: text(data.articleName) };
+      const key = row.economicType === 'SERVICE_REFUND' || row.economicType === 'TIPS_REFUND' ? 'REFUND' : row.economicType;
+      const article = systemArticles.get(key);
+      return { articleId: article?.articleId || '', articleName: article?.name || '' };
+    };
+    const [positionProjection,{catalog:articleCatalog,classified}]=await Promise.all([
+      planProfessionalPositionMovements(operations,ledger),
+      planArticleSnapshot(articles,ledger.map(row=>({...articleFor(row),economicType:row.economicType,direction:row.direction,
+        component:text(objectValue(row.data).component),registered:objectValue(row.data).articleClass,
+        operation:operationByInternalId.get(row.financeOperationId)||null}))),
+    ]);
     const operationDrafts = operations.map((row) => {
       const data=clone(objectValue(row.data));
       const original=row.kind==='refund' && row.originalOperationId ? originalById.get(row.originalOperationId) : undefined;
@@ -1437,7 +1449,7 @@ export class FinanceService {
       if(positionProjection.has(row.operationId)){
         const parts=positionProjection.get(row.operationId);
         const detailed=parts?await planProfessionalDepositPositionDetails(parts,data,row.kind,accountingByOperation.get(row.operationId)||[]):null;
-        data.positionMovements=detailed?.map(part=>({...part,articleClass:financeArticleRoute(articleCatalog,part.route)}))??null;
+        data.positionMovements=detailed?.map(part=>({...part,articleClass:articleIdentityForRoute(articleCatalog,part.route)}))??null;
       }
       const accounting=accountingByOperation.get(row.operationId);
       if (accounting?.length) data.depositAccounting=accounting;
@@ -1445,17 +1457,7 @@ export class FinanceService {
         originalOperationId:row.originalOperationId,occurredAt:row.occurredAt.toISOString(),recordedAt:row.createdAt.toISOString(),data};
     });
     const operationById = new Map(operations.map((operation) => [operation.id, operation.operationId]));
-    const systemArticles = new Map(articles.filter(a => a.systemKey).map(a => [a.systemKey, a]));
-    const operationByInternalId=new Map(operations.map(row=>[row.id,row]));
-    // Resolve existing system facts without modifying the historical ledger or its amounts.
-    const articleFor = (row: typeof ledger[number]) => {
-      const data = objectValue(row.data);
-      if (text(data.articleId) || text(data.articleName)) return { articleId: text(data.articleId), articleName: text(data.articleName) };
-      const key = row.economicType === 'SERVICE_REFUND' || row.economicType === 'TIPS_REFUND' ? 'REFUND' : row.economicType;
-      const article = systemArticles.get(key);
-      return { articleId: article?.articleId || '', articleName: article?.name || '' };
-    };
-    const ledgerRows = ledger.map((row) => ({
+    const ledgerRows = ledger.map((row,index) => ({
       entryId: row.entryId,
       operationId: operationById.get(row.financeOperationId) || '',
       walletId: row.walletId,
@@ -1469,7 +1471,7 @@ export class FinanceService {
       component: text(objectValue(row.data).component),
       relatedOperationId: text(objectValue(row.data).relatedOperationId),
       ...articleFor(row),
-      articleClass: objectValue(row.data).articleClass?registeredFinanceArticle(articleCatalog,text(objectValue(row.data).articleClass.articleId),text(objectValue(row.data).articleClass.valueId)):classifyFinanceLedger({...articleFor(row),economicType:row.economicType,direction:row.direction,component:text(objectValue(row.data).component)},operationByInternalId.get(row.financeOperationId)||null,articles,articleCatalog),
+      articleClass: classified[index],
       ...(objectValue(row.data).positionIndex!=null?{positionIndex:objectValue(row.data).positionIndex,positionTotal:objectValue(row.data).positionTotal,positionQuantity:objectValue(row.data).positionQuantity,partial:objectValue(row.data).partial===true}:{}),
       lineName: text(objectValue(row.data).lineName),
       quantity: objectValue(row.data).quantity == null ? null : numberValue(objectValue(row.data).quantity),
