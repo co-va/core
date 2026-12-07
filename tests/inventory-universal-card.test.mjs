@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import {importProfessional} from './warehouse-planner-fixture.mjs';
+
 const schema = readFileSync('server/prisma/schema.prisma','utf8');
 const service = readFileSync('server/src/inventory/inventory.service.ts','utf8');
 const controller = readFileSync('server/src/inventory/inventory.controller.ts','utf8');
@@ -13,19 +15,15 @@ for (const model of ['InventoryStorageLocation','InventoryResourceProgress','Inv
   assert.ok(migration.includes('CREATE TABLE "'+model+'"'));
 }
 assert.match(schema,/storageLocationId\s+String/);
-assert.match(service,/kind: 'TRANSFER'/);
+assert.match(service,/kind:\s*'TRANSFER'/);
 assert.match(service,/kind: 'WRITE_OFF'/);
-assert.match(service,/Math\.floor\(\(next \+ EPSILON\) \/ limit\)/);
+const {planResourceUse}=await importProfessional('backend/inventory/physical-movement-plan.mjs');
+assert.deepEqual(planResourceUse({quantity:6,limit:10,unit:'ч',action:'WRITE_OFF',stockQuantity:1,progress:8,available:1}),
+  {amount:6,remaining:4,writeOffQuantity:1,lineNote:'Использование: 6 ч'});
 assert.match(service,/storageBalanceInTx/);
 assert.match(service,/movement: \{ kind: \{ not: 'TRANSFER' \} \}/);
 for(const route of ["@Post('storage-locations')","@Put('storage-locations/:locationId')","@Post('transfers')","@Post('resource-uses')"]) assert.ok(controller.includes(route));
-let code=readFileSync('server/src/inventory/inventory-usage.ts','utf8');
-code=code.replace(/^export type InventoryAmountUnit = .*;\n/m,'')
-  .replace(/export function /g,'function ')
-  .replace(/value: unknown/g,'value').replace(/value: number/g,'value')
-  .replace(/\): InventoryAmountUnit \| null/g,')')
-  .replace(/item: \{[\s\S]*?\}, quantity: number, enteredUnit: unknown, roundToStockPrecision = true\): number/g,'item, quantity, enteredUnit, roundToStockPrecision = true)');
-const {stockQuantityForUnit} = new Function(code+';return {stockQuantityForUnit};')();
+const {stockQuantityForUnit}=await importProfessional('core/inventory/stock-movement-quantity.js');
 assert.equal(stockQuantityForUnit({unit:'г',nominalUnit:'мл',nominalQuantity:100,packageQuantity:85},100,'мл'),85);
 assert.equal(stockQuantityForUnit({unit:'г',nominalUnit:'мл',nominalQuantity:100,packageQuantity:85},1,'шт.'),85);
 assert.equal(stockQuantityForUnit({unit:'шт.',packageQuantity:100},1,'уп.'),100);
@@ -37,6 +35,8 @@ const thresholdFactor = stockQuantityForUnit({unit:'шт.',packageQuantity:100},
 assert.equal(thresholdFactor,100);
 assert.equal(20/thresholdFactor,0.2);
 assert.ok(20/thresholdFactor < 1.05);
-assert.match(service,/thresholdStockFactor: thresholdFactors\.get\(item\.id\)/);
-assert.match(service,/canonicalInventoryUnit\(item\.unit\) === 'г' \? 'шт\.'/);
+const {projectStockItem}=await importProfessional('core/inventory/data.js');
+assert.equal(projectStockItem({unit:'шт.',receiptUnit:'уп.',packageQuantity:100,balance:20}).balanceInThresholdUnit,0.2);
+assert.equal(projectStockItem({unit:'г',balance:85,grossWeight:95,tareWeight:10}).thresholdStockFactor,85);
+assert.equal(projectStockItem({unit:'г',balance:85,packageQuantity:1}).balanceInThresholdUnit,null);
 console.log('PASS: universal inventory item, measured conversions, locations, resource ledger, transfer API');

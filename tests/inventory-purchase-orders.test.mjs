@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { installProfessionalPlannerFixture,planWithProfessionalFixture } from './warehouse-planner-fixture.mjs';
+await installProfessionalPlannerFixture();
 
 // Actual Core methods, adapted only to remove type annotations for a no-DB test.
 const service = readFileSync('server/src/inventory/inventory.service.ts', 'utf8');
@@ -16,35 +19,21 @@ assert.match(schema, /model InventoryPurchaseOrderLine \{/);
 assert.match(migration, /FOREIGN KEY \("purchaseOrderId"\)/);
 assert.doesNotMatch(migration, /DROP TABLE|TRUNCATE|DELETE FROM/);
 assert.match(service, /createMovementInTx\(tx, tenantId/);
-assert.match(service, /allowPurchaseOrderReceipt: true/);
+assert.match(service, /allowPurchaseOrderReceipt:\s*true/);
 assert.match(service, /!options\.allowPurchaseOrderReceipt/);
 assert.match(finance, /source: \{ type: 'inventory-purchase-order', id: orderId \}/);
 assert.match(finance, /systemKey: 'MATERIALS'/);
 assert.match(finance, /'inventory-purchase-order'\) throw new BadRequestException/);
 
-const start = service.indexOf('  private async preparePurchaseOrderLines(');
-const end = service.indexOf('  // An accepted purchase', start);
-assert.ok(start > 0 && end > start);
-const body = service.slice(start, end)
-  .replace(/\bprivate async /g, 'async ')
-  .replace(/:\s*\{ name: string \}|:\s*AnyRecord\[\]|:\s*(Tx|string|unknown|AnyRecord|number)\b/g, '')
-  .replace(/\s+as Prisma\.TransactionClient\b|\s+as AnyRecord\[\]|\s+as AnyRecord\b/g, '')
-  .replace(/new Map<string,\s*number>/g,'new Map');
-const text = value => String(value ?? '').trim();
-let sequence = 0;
-const Purchase = new Function(
-  'objectValue', 'text', 'optionalText', 'BadRequestException',
-  'randomUUID', 'decimalNumber', 'supplierOfferUnitPrice','effectiveSupplierOfferPrice','PRIMARY_STORAGE',
-  'return class TestedPurchaseOwner {' + body + '}',
-)(
-  value => value && typeof value === 'object' ? value : {},
-  text, text, Error,
-  () => 'order-' + (++sequence),
-  value => Number(value) || 0,
-  offer => offer.unitsPerOffer ? offer.actualPrice / offer.unitsPerOffer : null,
-  offer => offer.actualPrice ?? offer.listPrice ?? null,'primary',
-);
-
+const start=service.indexOf('  private async planPurchaseOrderStorageRows(');
+const end=service.indexOf('  // An accepted purchase',start);
+assert.ok(start>0&&end>start);
+const text=value=>String(value??'').trim();
+let sequence=0;
+const body=stripTypeScriptTypes('class TestedPurchaseOwner {'+service.slice(start,end)+'}');
+const Purchase=new Function('objectValue','text','optionalText','BadRequestException','NotFoundException','randomUUID','planProfessionalPurchaseOrder',
+  body+'; return TestedPurchaseOwner;')(
+  value=>value&&typeof value==='object'?value:{},text,text,Error,Error,()=>'order-'+(++sequence),planWithProfessionalFixture);
 const catalog = [
   { id: 'db-a', itemId: 'a', name: 'Color', manufacturer: 'CHI',
     unit: 'г', packageQuantity: 60, referencePrice: 500 },
@@ -59,12 +48,14 @@ const catalog = [
 ];
 const orders = [], receipts = [], expenses = [],supplierOffers=[],supplierCatalog=[];
 const tx = {
+  $queryRaw:async()=>[], inventorySupplierClaim:{create:async()=>{throw Error('Unexpected claim');}},
   inventoryItem: {
     findMany: async ({ where }) => catalog.filter(item => where.itemId.in.includes(item.itemId)),
   },
   inventorySupplierOffer: { findMany: async () => supplierOffers },
   inventoryCounterpartyCatalogItem:{findMany:async()=>supplierCatalog},
   inventoryPurchaseOrder: {
+    delete:async({where})=>{const index=orders.findIndex(row=>row.id===where.id);assert.ok(index>=0);return orders.splice(index,1)[0];},
     create: async ({ data }) => {
       const row = { id: data.orderId, orderId: data.orderId, status: 'formed',
         supplier: data.supplier, note: data.note, financeOperationId: '', lines: data.lines.create.map((line,i)=>({...line,id:data.orderId+'-line-'+i})) };
@@ -188,10 +179,10 @@ console.log('PASS: purchase orders persist, amounts in whole packs, Finance once
 
 supplierOffers.push({offerId:'old',inventoryItemId:'db-a',supplier:'Seller',supplierSku:'A',catalogItemId:'row-a',actualPrice:500,unitsPerOffer:60},{offerId:'new',inventoryItemId:'db-a',supplier:'Seller',supplierSku:'B',catalogItemId:'row-b',actualPrice:550,unitsPerOffer:60});
 supplierCatalog.push({id:'row-a',barcode:'01'},{id:'row-b',barcode:'02'});
-const firstQuote=await owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'old',packages:2}],'Seller');
-const secondQuote=await owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'new',packages:3}],'Seller');
+const firstQuote=await owner.planPurchaseOrderStorageRows(tx,'tenant',[{itemId:'a',offerId:'old',packages:2}],'Seller');
+const secondQuote=await owner.planPurchaseOrderStorageRows(tx,'tenant',[{itemId:'a',offerId:'new',packages:3}],'Seller');
 assert.deepEqual([...firstQuote,...secondQuote].map(line=>[line.sku,line.barcode,line.packPrice]),[['A','01',500],['B','02',550]]);
-await assert.rejects(()=>owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'old',packages:1}],'Different seller'));
+await assert.rejects(()=>owner.planPurchaseOrderStorageRows(tx,'tenant',[{itemId:'a',offerId:'old',packages:1}],'Different seller'));
 console.log('PASS: article-specific order price and supplier validation');
 
 const splitOrder=await owner.createPurchaseOrder('tenant',{supplier:'Seller',lines:[
@@ -199,7 +190,7 @@ const splitOrder=await owner.createPurchaseOrder('tenant',{supplier:'Seller',lin
 ]});
 const split=splitOrder.orders.at(-1);
 assert.deepEqual(split.lines.map(line=>[line.sku,line.barcode,line.packPrice]),[['A','01',500],['B','02',550]]);
-await assert.rejects(()=>owner.preparePurchaseOrderLines(tx,'tenant',[{itemId:'a',offerId:'old',packages:1},{itemId:'a',offerId:'old',packages:1}],'Seller'));
+await assert.rejects(()=>owner.planPurchaseOrderStorageRows(tx,'tenant',[{itemId:'a',offerId:'old',packages:1},{itemId:'a',offerId:'old',packages:1}],'Seller'));
 await owner.payPurchaseOrder('tenant',split.orderId,{walletId:'wallet',walletName:'Cash'});
 await owner.receivePurchaseOrder('tenant',split.orderId,{receivedAt:'2026-12-04T10:00:00Z',allocations:split.lines.map(line=>({itemId:'a',lineId:line.id,storageLocationId:'primary',packages:line.packages}))});
 assert.equal(receipts.at(-1).lines.length,2);

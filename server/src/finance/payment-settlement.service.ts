@@ -1,4 +1,7 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { InventoryService } from '../inventory/inventory.service';
+import { planProfessionalStock } from '../inventory/professional-record-stock-plan';
+import { readProfessionalRecordStockFacts } from '../inventory/professional-record-stock-facts';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { calculateSettlement as calculateCanonicalSettlement } from '../../../core/finance/rules.js';
@@ -20,7 +23,6 @@ import {
 import { FinanceService } from './finance.service';
 import { splitCashByComponent } from './position-movements';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
-import { InventoryService } from '../inventory/inventory.service';
 
 type JsonObject = Record<string, any>;
 type Source = { type: string; id: string };
@@ -147,11 +149,11 @@ export class PaymentSettlementService {
     private readonly inventory: InventoryService,
   ) {}
 
-  private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
+  private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>, timeout?: number) {
     let lastError: unknown = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        return await this.prisma.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+        return await this.prisma.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, ...(timeout?{timeout}:{}) });
       } catch (error) {
         lastError = error;
         if (!isRetryableTransactionError(error) || attempt === 2) throw error;
@@ -365,6 +367,18 @@ export class PaymentSettlementService {
         });
       }
 
+      remainingDue = Math.max(0, money(due - serviceAmount));
+      if (!prepayment && !historicalRecordPayment && source.type === 'record' && remainingDue <= 0.009) {
+        const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
+        const record = objectValue(row?.data);
+        if (row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
+          const facts=await readProfessionalRecordStockFacts(tx,tenantId,source.id,[]);
+          if(!facts)throw new ConflictException('Запись расхода изменилась.');
+          const plan=await planProfessionalStock('post',facts);
+          if(plan.recipe?.posted!==true)throw new ConflictException('Professional не подтвердил проведение расхода.');
+          await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,source.id,[],plan);
+        }
+      }
       await this.saveSettlement(tx, tenantId, source, settlement);
       const components = splitCashComponents(allocations, cashServiceAmount, tips);
       await this.createOperation(tx, tenantId, {
@@ -396,17 +410,6 @@ export class PaymentSettlementService {
         })),
       });
 
-      remainingDue = Math.max(0, money(due - serviceAmount));
-      if (!prepayment && source.type === 'record' && remainingDue <= 0.009) {
-        const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
-        const record = objectValue(row?.data);
-        // A historical invoice must not unexpectedly consume present-day
-        // stock. Inventory transfer has its own dated movement owner.
-        if (!historicalRecordPayment && row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
-          await this.inventory.syncRecordConsumptionInTx(tx, tenantId, record, record.consumableTemplates, true);
-          await tx.record.update({ where: { id: row.id }, data: { data: json({ ...record, consumablesPosted: true }) } });
-        }
-      }
       if (!prepayment && input.finalizeDebt === true && ownerKey) {
         await syncPersonalAccountDebt(tx, {
           tenantId,
@@ -418,7 +421,7 @@ export class PaymentSettlementService {
           data: { settlement, workplace: text(input.workplace), paymentOperationId: operationId },
         });
       }
-    });
+    },source.type==='record'?12000:undefined);
 
     const [operation, settlementRow] = await Promise.all([
       this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId } } }),

@@ -11,11 +11,6 @@ type OfferPrice = {
   unitsPerOffer?: PriceValue;
   isActive?: boolean;
 };
-type ItemPrice = {
-  referencePrice?: PriceValue;
-  baseUnitPrice?: PriceValue;
-  primaryOfferId?: string | null;
-};
 
 function validNumber(value: PriceValue): number | null {
   if (value === null || value === undefined || value === '') return null;
@@ -53,29 +48,4 @@ export function supplierOfferUnitPrice(offer: OfferPrice): number | null {
   const units = positiveNumber(offer.unitsPerOffer);
   // A catalog link is valid without known pack conversion. Never invent 1.
   return total == null || units == null ? null : money(total / units);
-}
-
-// The current stock-unit rate is persisted by the InventoryItem write
-// contract. Reading a snapshot never divides a purchase price again.
-export function resolveInventoryBasePricing(item: ItemPrice, offers: OfferPrice[] = []) {
-  const primary = offers.find((offer) => offer.isActive !== false && offer.offerId === item.primaryOfferId);
-  const primaryPackPrice = primary ? effectiveSupplierOfferPrice(primary) : null;
-  if (primary && primaryPackPrice !== null) {
-    // The catalog article already identifies the product being purchased.
-    // Show its actual supplier quote independently of stock-unit conversions.
-    // A consumption-unit cost is calculated separately, only when verified.
-    return {
-      basePrice: primaryPackPrice,
-      baseUnitPrice: validNumber(item.baseUnitPrice),
-      basePriceSource: 'primary-offer',
-      primarySupplier: primary.supplier || '',
-    };
-  }
-  const reference = validNumber(item.referencePrice);
-  return {
-    basePrice: reference == null ? null : money(reference),
-    baseUnitPrice: validNumber(item.baseUnitPrice),
-    basePriceSource: reference == null ? 'unset' : 'reference',
-    primarySupplier: primary?.supplier || '',
-  };
 }
