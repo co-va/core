@@ -1,4 +1,4 @@
-import { planProfessionalDepositFunding } from '../finance/professional-payment-plan';
+import { mapProfessionalDepositPlans, planProfessionalDepositFunding, planProfessionalDepositHistory } from '../finance/professional-payment-plan';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
@@ -8,8 +8,6 @@ import { FinanceService } from '../finance/finance.service';
 import {
   depositBenefitMode,
   depositBenefitRate,
-  depositRefundQuote,
-  depositDiscountAccounting,
   depositTermActiveAt,
   expireDepositInstances,
 } from './deposit-state';
@@ -132,7 +130,7 @@ export class DepositService {
     });
   }
 
-  private history(row: DepositRow, operations: any[]): JsonObject[] {
+  private history(row: DepositRow, operations: any[], discountAccounting: Awaited<ReturnType<typeof planProfessionalDepositHistory>>['projection']): JsonObject[] {
     const id = row.depositId;
     const terms = objectValue(row.terms);
     const mode = depositBenefitMode(terms);
@@ -198,7 +196,6 @@ export class DepositService {
     // "balance after" column would go stale when an earlier payment is imported.
     items.sort((a, b) => String(a.occurredAt).localeCompare(String(b.occurredAt)));
     const byOperation = new Map(operations.map(op => [text(op.operationId), op]));
-    const discountAccounting = mode === 'discount' ? depositDiscountAccounting(operations,id) : null;
     let principal = 0, bonus = 0, funded = 0;
     const nominal = money(terms.amount);
     const fixed = text(terms.amountMode) === 'fixed' && nominal > 0;
@@ -243,7 +240,7 @@ export class DepositService {
     });
   }
 
-  private dto(row: DepositRow, operations: any[], asOf: Date | null = null) {
+  private async dto(row: DepositRow, operations: any[], asOf: Date | null = null) {
     // Older Core versions irreversibly wrote zero balances at expiry.
     // Rebuild their displayed remainder from the canonical operation journal;
     // new expirations leave stored balances untouched.
@@ -256,7 +253,7 @@ export class DepositService {
     const terms = objectValue(row.terms);
     const mode = depositBenefitMode(terms);
     const presentation = objectValue(terms.presentation);
-    const quote = depositRefundQuote({ ...row, principalBalance, benefitBalance, balance }, operations);
+    const { quote, projection } = await planProfessionalDepositHistory({ ...row, principalBalance, benefitBalance, balance }, operations);
     return {
       depositId: row.depositId,
       programId: row.programId,
@@ -288,7 +285,7 @@ export class DepositService {
       canRefund: row.status === 'active' && quote.accountingComplete && quote.refundableAmount > 0.009 && depositTermActiveAt(terms, new Date()),
       fundedAt: row.fundedAt.toISOString(),
       fundingOperationId: row.fundingOperationId,
-      history: this.history(row, operations),
+      history: this.history(row, operations, projection),
     };
   }
 
@@ -303,7 +300,7 @@ export class DepositService {
       this.rows(tenantId, text(personKeyValue)),
       this.operations(tenantId),
     ]);
-    return rows.map((row) => this.dto(row as DepositRow, operations, asOf));
+    return mapProfessionalDepositPlans(rows, (row) => this.dto(row as DepositRow, operations, asOf));
   }
 
   async get(tenantId: string, depositId: string) {
