@@ -30,7 +30,10 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
   process.env.INTERNAL_JOURNAL_CASH_KEY=secret;
   class FixtureApp {}
   Module({imports:[JwtModule.register({secret:randomUUID()})],
-    controllers:[ProfessionalJournalCashController],providers:[PrismaService,JwtAuthGuard]})(FixtureApp);
+    controllers:[ProfessionalJournalCashController],providers:[PrismaService,JwtAuthGuard,{
+      provide:InventoryService,inject:[PrismaService],
+      useFactory:db=>new InventoryService(db,new FinanceService(db,null),new InventoryCriteriaService(db)),
+    }]})(FixtureApp);
   const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
   let professional;
   try {
@@ -182,6 +185,47 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.equal(recorded.length,1);
     assert.equal(recorded[0].data.serviceAmount,1200);
     assert.deepEqual(recorded[0].ledgerEntries.map(e=>[e.walletId,Number(e.amount)]),[['cash',1200]]);
+
+    // Same Professional-owned HTTP process, authorized Core bridge, and database.
+    // Save first, pay against stored facts, then edit the existing recipe.
+    const expenseId='visit-stock-http',stockId='http-colour',procedureId='colour-service';
+    const visitDate='2026-12-07';
+    await db.record.create({data:{tenantId:tenant.id,recordId:expenseId,data:{id:expenseId,
+      person:{key:personKey},date:visitDate,from:'12:00',to:'13:00',
+      procedures:[{id:procedureId,name:'Окрашивание',cost:1200}]}}});
+    const item=await db.inventoryItem.create({data:{tenantId:tenant.id,itemId:stockId,name:'Краситель',position:1,
+      unit:'г',grossWeight:100,tareWeight:15,receiptUnit:'шт.'}});
+    await db.inventoryUnitCostPeriod.createMany({data:[
+      {tenantId:tenant.id,inventoryItemId:item.id,effectiveFrom:new Date('2026-12-06'),unitCost:16},
+      {tenantId:tenant.id,inventoryItemId:item.id,effectiveFrom:new Date('2026-12-08'),unitCost:20},
+    ]});
+    const httpExpense=url.split('/finance/')[0]+'/records/'+expenseId+'/consumables';
+    const saveExpense=(quantity,note)=>fetch(httpExpense,{method:'PUT',headers,body:JSON.stringify({
+      templates:[{procedureId,groups:[{name:'Корни',items:[{itemId:stockId,unit:'г',quantity}]}]}],
+      ...(note!==undefined?{note}:{}),
+    })});
+    const stockLines=()=>db.inventoryMovementLine.findMany({where:{tenantId:tenant.id,
+      movement:{tenantId:tenant.id,sourceType:'record-consumption',sourceId:expenseId}},
+      include:{movement:true},orderBy:{quantity:'asc'}});
+    const draftResponse=await saveExpense(10,'Из Professional');
+    assert.equal(draftResponse.status,200,await draftResponse.clone().text());
+    assert.equal((await draftResponse.json()).posted,false);
+    assert.deepEqual(await stockLines(),[]);
+    // Seed ordinary stored payment facts without invoking Core's still-active
+    // payment-posting path; this test targets actual recipe saves only.
+    await db.financeSettlement.create({data:{tenantId:tenant.id,sourceType:'record',sourceId:expenseId,data:{planTotal:1200}}});
+    await db.financeOperation.create({data:{tenantId:tenant.id,sourceType:'record',sourceId:expenseId,
+      operationId:'fixture-paid-stock-http',kind:'payment',occurredAt:now,data:{serviceAmount:1200}}});
+    const postedResponse=await saveExpense(10);
+    assert.equal(postedResponse.status,200,await postedResponse.clone().text());
+    assert.deepEqual(await postedResponse.json(),{recordId:expenseId,posted:true,note:'Из Professional',
+      templates:[{procedureId,groups:[{name:'Корни',items:[{itemId:stockId,unit:'г',quantity:10}]}]}]});
+    assert.equal((await saveExpense(10)).status,200);
+    assert.equal((await stockLines()).length,1);
+    assert.equal((await saveExpense(14)).status,200);
+    assert.deepEqual((await stockLines()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost),Number(l.amount)]),
+      [['OUT',4,16,64],['OUT',10,16,160]]);
+    assert.ok((await stockLines()).every(l=>l.movement.occurredAt.toISOString().slice(0,10)===visitDate));
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
     await api.close();

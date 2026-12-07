@@ -17,7 +17,8 @@ export async function readProfessionalRecordStockFacts(
   });
   if(!row)return null;
   const record=obj(row.data),workplaceKey=text(record.workplaceId);
-  const [events,movements,workplace]=await Promise.all([
+  const source={tenantId,sourceType:'record',sourceId:recordId};
+  const [events,movements,workplace,settlement,payments]=await Promise.all([
     tx.recordEvent.findMany({
       where:{tenantId,recordId},orderBy:[{position:'asc'},{createdAt:'asc'},{id:'asc'}],select:{data:true},
     }),
@@ -33,6 +34,13 @@ export async function readProfessionalRecordStockFacts(
     workplaceKey?tx.workplace.findUnique({
       where:{tenantId_key:{tenantId,key:workplaceKey}},select:{timeZone:true},
     }):null,
+    tx.financeSettlement.findUnique({
+      where:{tenantId_sourceType_sourceId:source},select:{data:true},
+    }),
+    tx.financeOperation.findMany({
+      where:{...source,status:'completed',kind:{in:['payment','refund']}},
+      orderBy:{operationId:'asc'},select:{kind:true,data:true},
+    }),
   ]);
   const savedIds=arr(record.consumableTemplates).flatMap(template=>arr(obj(template).groups)
     .flatMap(group=>arr(obj(group).items).map(item=>text(obj(item).itemId))));
@@ -49,11 +57,14 @@ export async function readProfessionalRecordStockFacts(
   }):[];
   const payload={
     record:{id:recordId,date:record.date,from:record.from,workplaceId:workplaceKey,
+      historicalVisit:record.historicalVisit,historicalAction:record.historicalAction,
       procedures:arr(record.procedures).map(p=>({id:obj(p).id})),
       personKey:text(obj(record.person).key)||text(obj(record.person).id),
       consumableTemplates:arr(record.consumableTemplates),consumablesPosted:record.consumablesPosted===true,
       consumablesNote:typeof record.consumablesNote==='string'?record.consumablesNote:''},
     events:events.map(event=>event.data),timeZone:workplace?.timeZone??null,items,movements,
+    settlement:settlement?{planTotal:obj(settlement.data).planTotal}:null,
+    payments:payments.map(p=>({kind:p.kind,serviceAmount:obj(p.data).serviceAmount})),
   };
   return {...payload,stockVersion:createHash('sha256').update(JSON.stringify([row.updatedAt,payload])).digest('hex')};
 }
