@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { normalizePhone } from '../../../core/phone/index.js';
 import { depositTermActiveAt } from './deposit-state';
-import { depositHistoricalLedger } from './deposit-history';
+import { planProfessionalDepositNet } from '../finance/professional-payment-plan';
 import { excelDay, DepositExcelRawRow } from './deposit-excel-format';
 
 type Row = Record<string, any>;
@@ -236,7 +236,7 @@ export async function planDepositExcel(db:any,tenantId:string,lines:DepositExcel
       }
       let principalAmount=0,benefitAmount=0;
       if(kind==='deposit-import-spend') {
-        const result=depositHistoricalLedger(simulated,text(deposit.depositId),deposit.terms,date,amount);
+        const result=await planProfessionalDepositNet(deposit,simulated,date,amount);
         if(!result.allocation)throw Error('Не удалось проверить списание');
         principalAmount=result.allocation.principalAmount;benefitAmount=result.allocation.benefitAmount;
       }
@@ -253,7 +253,7 @@ export async function planDepositExcel(db:any,tenantId:string,lines:DepositExcel
   for(const id of new Set(events.map(e=>e.depositId))) {
     try {
       const deposit=deposits.find(d=>text(d.depositId)===id)!;
-      depositHistoricalLedger(simulated,id,deposit.terms,new Date('9999-12-31T23:59:59Z'));
+      await planProfessionalDepositNet(deposit,simulated,new Date('9999-12-31T23:59:59Z'));
     }catch(e){errors.push({row:events.find(x=>x.depositId===id)?.row||0,message:(e as Error).message});}
   }
   return {programs:newPrograms,people:newPeople,identity,events,errors,skipped,selected};
