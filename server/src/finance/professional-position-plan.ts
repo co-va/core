@@ -151,7 +151,7 @@ async function planPositionScope(operations:Row[],ledger:Row[],lastId='') {
   return map;
 }
 
-export async function planProfessionalDepositPositionDetails(parts:Row[],data:Row,movementKind:string,accounting:Row[]) {
+export async function planProfessionalDepositPositionDetails(parts:Row[],data:Row,movementKind:string,accounting:Row[]): Promise<Row[]> {
   if(!parts.some(row=>row.sourceKind==='deposit'))return parts;
   const codec=new Codec();
   const result=await requestProfessionalPositionPlan('position-deposit-details',{
