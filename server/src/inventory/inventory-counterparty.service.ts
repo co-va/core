@@ -5,7 +5,7 @@ import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
 import { effectiveSupplierOfferPrice } from './inventory-pricing';
-import { assertStockBarcodeAvailable, stockIdentifierPairs, sameSupplierArticle } from './inventory-identity';
+import { assertStockBarcodeAvailable, sameSupplierArticle } from './inventory-identity';
 
 export type SupplierFile = { originalname: string; buffer: Buffer; size: number };
 type Row = {
@@ -30,15 +30,6 @@ function plain(value: unknown): string {
     return '';
   }
   return String(value).trim();
-}
-function catalogEffectiveDate(value: unknown): Date {
-  const today = new Date().toISOString().slice(0,10);
-  const day = plain(value);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new BadRequestException('Укажите дату начала действия каталога.');
-  const result = new Date(day + 'T00:00:00.000Z');
-  if (!Number.isFinite(result.getTime()) || result.toISOString().slice(0,10)!==day || day>today)
-    throw new BadRequestException('Некорректная дата начала действия каталога.');
-  return result;
 }
 function catalogArticleIndex<T extends {supplierSku?:unknown;barcode?:unknown}>(rows:T[]) {
   const norm=(value:unknown)=>plain(value).toLocaleUpperCase('ru-RU');
@@ -76,13 +67,31 @@ export class InventoryCounterpartyService {
     };
   }
 
-  private async latestCatalogInTx(tx: any, tenantId: string, id: string) {
-    const latest = await tx.inventoryCounterpartyPriceList.findFirst({
-      where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
-      orderBy: catalogDateOrder, select: { id: true },
+  private async currentCatalogInTx(tx: any, tenantId: string, id: string) {
+    const lists = await tx.inventoryCounterpartyPriceList.findMany({
+      where: { tenantId, counterpartyId: id }, select: { id: true, parserStatus: true, revision: true, effectiveFrom: true },
     });
+    if (!lists.length) return null;
+    const plan = await planProfessionalPurchaseOrder('counterparty-price-list', { lists });
+    if (plan.id === null) return null;
+    const result = lists.find((row: any) => row.id === plan.id);
+    if (!result) throw new BadRequestException('Некорректный выбор действующего прайса.');
+    return result;
+  }
+
+  private async latestCatalogInTx(tx: any, tenantId: string, id: string) {
+    const latest = await this.currentCatalogInTx(tx,tenantId,id);
     if (!latest) throw new NotFoundException('Ассортимент не найден.');
     return latest;
+  }
+
+  private async catalogEffectiveDate(value: unknown) {
+    const plan = await planProfessionalPurchaseOrder('supplier-catalog-date', {
+      value: plain(value), today: new Date().toISOString().slice(0,10),
+    });
+    const date = new Date(plan.effectiveFrom);
+    if (!Number.isFinite(date.getTime())) throw new BadRequestException('Некорректная дата каталога.');
+    return date;
   }
 
   private async persistCatalogOfferPatch(tx: any, tenantId: string, id: string, rowId: string, patch: any) {
@@ -220,10 +229,7 @@ export class InventoryCounterpartyService {
     if (typeof body?.excluded !== 'boolean')
       throw new BadRequestException('Не указано действие');
     return this.prisma.$transaction(async tx => {
-      const latest = await tx.inventoryCounterpartyPriceList.findFirst({
-        where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
-        orderBy: catalogDateOrder, select: { id: true },
-      });
+      const latest = await this.currentCatalogInTx(tx,tenantId,id);
       if (!latest) throw new NotFoundException('Ассортимент не найден');
       const where = { tenantId, priceListId: latest.id, id: { in: ids } };
       const found = await tx.inventoryCounterpartyCatalogItem.count({ where });
@@ -379,30 +385,35 @@ export class InventoryCounterpartyService {
 
   async changeCatalogDate(tenantId:string,id:string,listId:string,value:unknown) {
     await this.requireAccess(tenantId);
-    const company=await this.company(tenantId,id),effectiveFrom=catalogEffectiveDate(value);
-    return this.prisma.$transaction(async tx=>{
-      const identityLock=`inventory-order:${tenantId}`;
+    const company = await this.company(tenantId,id);
+    return this.prisma.$transaction(async tx => {
+      const identityLock = `inventory-order:${tenantId}`;
       await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}),hashtext(${id}))) AS guard`;
-      const source=await tx.inventoryCounterpartyPriceList.findFirst({where:{tenantId,counterpartyId:id,id:listId,parserStatus:'READY'}});
-      if(!source)throw new NotFoundException('Каталог не найден.');
-      if(source.effectiveFrom.getTime()===effectiveFrom.getTime())return source;
-      const previous=await tx.inventoryCounterpartyPriceList.findFirst({
-        where:{tenantId,counterpartyId:id,parserStatus:'READY'},orderBy:catalogDateOrder,
+      const source = await tx.inventoryCounterpartyPriceList.findFirst({ where: { tenantId,counterpartyId:id,id:listId,parserStatus:'READY' } });
+      if (!source) throw new NotFoundException('Каталог не найден.');
+      const lists = await tx.inventoryCounterpartyPriceList.findMany({
+        where: { tenantId,counterpartyId:id }, select: { id:true,revision:true,parserStatus:true,effectiveFrom:true },
       });
-      await tx.inventoryCounterpartyPriceList.update({where:{id:listId},data:{effectiveFrom}});
-      const latest=await tx.inventoryCounterpartyPriceList.findFirst({
-        where:{tenantId,counterpartyId:id,parserStatus:'READY'},orderBy:catalogDateOrder,
+      const plan = await planProfessionalPurchaseOrder('supplier-catalog-date', {
+        value: plain(value), today: new Date().toISOString().slice(0,10), listId, lists,
       });
-      if(latest&&latest.id!==previous?.id){
-        await this.refreshActiveCatalogInTx(tx,tenantId,id,company,latest.id,true);
-        if(previous)await tx.inventoryCounterpartyPriceList.update({where:{id:previous.id},data:{historicalOnly:true}});
-        await tx.inventoryCounterpartyPriceList.update({where:{id:latest.id},data:{historicalOnly:false}});
+      const effectiveFrom = new Date(plan.effectiveFrom);
+      const allowed = new Set(lists.map(row=>row.id));
+      if (!Number.isFinite(effectiveFrom.getTime()) || typeof plan.unchanged!=='boolean' ||
+          typeof plan.historicalOnly!=='boolean' || [plan.activate,plan.deactivate].some(key=>key!==null&&!allowed.has(key)))
+        throw new BadRequestException('Некорректный план даты каталога.');
+      if (plan.unchanged) return source;
+      await tx.inventoryCounterpartyPriceList.update({ where: { id:listId }, data: { effectiveFrom } });
+      if (plan.activate) {
+        await this.refreshActiveCatalogInTx(tx,tenantId,id,company,plan.activate,true);
+        if (plan.deactivate) await tx.inventoryCounterpartyPriceList.update({ where: { id:plan.deactivate }, data: { historicalOnly:true } });
+        await tx.inventoryCounterpartyPriceList.update({ where: { id:plan.activate }, data: { historicalOnly:false } });
       }
-      const updated=await tx.inventoryCounterpartyPriceList.update({where:{id:listId},data:{historicalOnly:latest?.id!==listId}});
+      const updated=await tx.inventoryCounterpartyPriceList.update({ where: { id:listId }, data: { historicalOnly:plan.historicalOnly } });
       await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_catalog_periods(${tenantId}, ${listId})) AS periods`;
       return {id:updated.id,effectiveFrom:updated.effectiveFrom,historicalOnly:updated.historicalOnly};
-    },{timeout:60000});
+    }, { timeout:60000 });
   }
 
   async previewGlobal(tenantId: string, file: SupplierFile) {
@@ -474,7 +485,7 @@ export class InventoryCounterpartyService {
       if (parsed.supplierName && normal(company.name) !== normal(parsed.supplierName))
         throw new BadRequestException('В файле указан другой поставщик: ' + parsed.supplierName +
           '. Выберите его или исправьте файл.');
-      const imported = await this.saveParsedInTx(tx, tenantId, company.id, file, parsed, company, catalogEffectiveDate(options.effectiveFrom));
+      const imported = await this.saveParsedInTx(tx, tenantId, company.id, file, parsed, company, await this.catalogEffectiveDate(options.effectiveFrom));
       return { ...imported, counterpartyId: company.id, counterpartyName: company.name, createdCompany };
     }, { timeout: 60000 });
   }
@@ -485,8 +496,9 @@ export class InventoryCounterpartyService {
     const parsed = await this.parsed(file);
     if (parsed.format === 'pdf' && parsed.status === 'READY' && !confirmedPdf)
       throw new BadRequestException('Перед импортом PDF проверьте распознанные строки в предпросмотре');
+    const parsedEffectiveFrom = await this.catalogEffectiveDate(effectiveFrom);
     return this.prisma.$transaction(tx =>
-      this.saveParsedInTx(tx, tenantId, id, file, parsed, company, catalogEffectiveDate(effectiveFrom)), { timeout: 45000 });
+      this.saveParsedInTx(tx, tenantId, id, file, parsed, company, parsedEffectiveFrom), { timeout: 45000 });
   }
   async catalog(tenantId: string, id: string, search = '', skip = 0, excluded = false, requestedTake = 100, listId?: string) {
     await this.requireAccess(tenantId);
@@ -494,10 +506,11 @@ export class InventoryCounterpartyService {
     // The grouped catalog can request up to 500 rows at once. Search/picker
     // keep their existing 100-row default and old endpoints stay compatible.
     const take = Math.max(1, Math.min(500, Math.trunc(Number(requestedTake) || 100)));
-    const list = await this.prisma.inventoryCounterpartyPriceList.findFirst({
-      where: { tenantId, counterpartyId: id, parserStatus: 'READY', ...(listId?{id:listId}:{}) }, orderBy: catalogDateOrder,
-      select: { id: true, revision: true, filename: true, createdAt: true, effectiveFrom: true },
-    });
+    const selectedId = listId || (await this.currentCatalogInTx(this.prisma,tenantId,id))?.id;
+    const list = selectedId ? await this.prisma.inventoryCounterpartyPriceList.findFirst({
+      where: { tenantId,counterpartyId:id,parserStatus:'READY',id:selectedId },
+      select: { id:true,revision:true,filename:true,createdAt:true,effectiveFrom:true },
+    }) : null;
     if (!list) return { priceList: null, count: 0, items: [], pageSize: take };
     const condition = { tenantId, priceListId: list.id,
       excludedAt: excluded ? { not: null } : null,
@@ -624,10 +637,7 @@ export class InventoryCounterpartyService {
   async linkStatuses(tenantId: string, id: string) {
     await this.requireAccess(tenantId);
     await this.company(tenantId, id);
-    const latest = await this.prisma.inventoryCounterpartyPriceList.findFirst({
-      where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
-      orderBy: catalogDateOrder, select: { id: true },
-    });
+    const latest = await this.currentCatalogInTx(this.prisma,tenantId,id);
     if (!latest) return { count: 0, statuses: [] };
     const [rows, items, offers] = await Promise.all([
       this.prisma.inventoryCounterpartyCatalogItem.findMany({
@@ -642,49 +652,10 @@ export class InventoryCounterpartyService {
         select: { catalogItemId: true, inventoryItemId: true },
       }),
     ]);
-    const norm = (value: unknown) => plain(value).toLocaleUpperCase('ru-RU');
-    const index = <T>(values: T[], selector: (entry: T) => string) => {
-      const result = new Map<string, T[]>();
-      for (const entry of values) {
-        const key = selector(entry);
-        if (!key) continue;
-        const set = result.get(key) || [];
-        set.push(entry);
-        result.set(key, set);
-      }
-      return result;
-    };
-    const rowBySku = index(rows, row => norm(row.supplierSku));
-    const rowByBarcode = index(rows, row => norm(row.barcode));
-    const identityRows = items.flatMap(item => stockIdentifierPairs(item).map(pair => ({...item,...pair})));
-    const itemBySku = index(identityRows, row => norm(row.sku));
-    const itemByBarcode = index(identityRows, row => norm(row.barcode));
-    const itemByDbId = new Map(items.map(row => [row.id, row]));
-    const offerByRow = index(offers, row => row.catalogItemId || '');
-    const itemByItemId = new Map(items.map(item => [item.itemId,item]));
-    const linkedStatus = (catalogItemId: string,itemId: string,status: 'linked' | 'matched') => {
-      const item = itemByItemId.get(itemId);
-      return {catalogItemId,status,itemId,code:item?.code || '',shortName:item?.name || ''};
-    };
-    const statuses = rows.map(row => {
-      const confirmed = [...new Set((offerByRow.get(row.id) || [])
-        .map(offer => itemByDbId.get(offer.inventoryItemId)?.itemId).filter(Boolean))];
-      if (confirmed.length === 1) return linkedStatus(row.id,confirmed[0]!, 'linked');
-      if (confirmed.length > 1) return { catalogItemId: row.id,
-        status: 'conflict', itemId: null };
-      const candidates = new Set<string>();
-      const sku = norm(row.supplierSku), barcode = norm(row.barcode);
-      const skuIds = [...new Set((itemBySku.get(sku) || []).map(item=>item.itemId))];
-      const barcodeIds = [...new Set((itemByBarcode.get(barcode) || []).map(item=>item.itemId))];
-      if (sku && rowBySku.get(sku)?.length === 1 && skuIds.length === 1) candidates.add(skuIds[0]);
-      if (barcode && rowByBarcode.get(barcode)?.length === 1 && barcodeIds.length === 1) candidates.add(barcodeIds[0]);
-      if ((sku && skuIds.length > 1) || (barcode && barcodeIds.length > 1))
-        return {catalogItemId:row.id,status:'conflict',itemId:null};
-      if (candidates.size > 1) return { catalogItemId: row.id, status: 'conflict', itemId: null };
-      if (candidates.size === 1) return linkedStatus(row.id,[...candidates][0],'matched');
-      return { catalogItemId: row.id, status: 'unlinked', itemId: null };
-    });
-    return { count: statuses.length, statuses };
+    const result = await planProfessionalPurchaseOrder('supplier-catalog-links-read',{rows,items,offers});
+    if (!Array.isArray(result.statuses) || result.statuses.length !== rows.length)
+      throw new BadRequestException('Некорректный результат проверки связей.');
+    return { count: result.statuses.length, statuses: result.statuses };
   }
 
   async original(tenantId: string, id: string, priceListId: string) {
@@ -755,10 +726,7 @@ export class InventoryCounterpartyService {
       const identityLock = `inventory-order:${tenantId}`;
       await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
-      const latest = await tx.inventoryCounterpartyPriceList.findFirst({
-        where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
-        orderBy: catalogDateOrder, select: { id: true },
-      });
+      const latest = await this.currentCatalogInTx(tx,tenantId,id);
       if (!latest) throw new NotFoundException('Ассортимент не найден');
       const [row, item] = await Promise.all([
         tx.inventoryCounterpartyCatalogItem.findFirst({
