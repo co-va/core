@@ -274,8 +274,12 @@ test('posting a paid recipe, editing by delta and reversing all use the same dat
     await db.record.create({data:{tenantId,recordId,data:record}});
     const item=await db.inventoryItem.create({data:{tenantId,itemId,name:'Окрашивание',position:1,
       unit:'г',receiptUnit:'шт.',consumeUnit:'г',grossWeight:100,tareWeight:15,nominalQuantity:85,nominalUnit:'г'}});
+    const previousSupplier=await db.inventoryCounterparty.create({data:{tenantId,name:'Старый поставщик'}});
+    const oldList=await db.inventoryCounterpartyPriceList.create({data:{tenantId,counterpartyId:previousSupplier.id,
+      revision:1,filename:'old-x.csv',format:'csv',sha256:'proof',sourceFile:Buffer.from('fixture'),
+      effectiveFrom:new Date(visitDay+'T00:00:00Z')}});
     await db.inventoryUnitCostPeriod.createMany({data:[
-      {tenantId,inventoryItemId:item.id,effectiveFrom:new Date(visitDay+'T00:00:00Z'),unitCost:16},
+      {tenantId,inventoryItemId:item.id,effectiveFrom:new Date(visitDay+'T00:00:00Z'),unitCost:16,catalogId:oldList.id},
       {tenantId,inventoryItemId:item.id,effectiveFrom:new Date(dated(1)+'T00:00:00Z'),unitCost:20},
     ]});
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenantId,{kind:'RECEIPT',occurredAt:dated(3)+'T12:00:00Z',
@@ -296,6 +300,10 @@ test('posting a paid recipe, editing by delta and reversing all use the same dat
       allocations:[{walletId:'cash',walletName:'Касса',amount:1200}],serviceAmount:1200,paymentTiming:'settlement',
       occurredAt:now.toISOString(),
     });
+    // Expose the confirmed source even though the item has no current
+    // supplier relationship to that catalog.
+    const snapshot=await inventory.snapshot(tenantId);
+    assert.deepEqual(snapshot.items.find(row=>row.itemId===itemId).purchaseCatalogIds,[oldList.id]);
     const stockFacts=()=>db.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,[]),
       {isolationLevel:'RepeatableRead'});
     const stockFirst=await stockFacts();

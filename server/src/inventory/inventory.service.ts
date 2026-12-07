@@ -454,7 +454,7 @@ export class InventoryService {
   }
 
   async snapshot(tenantId: string) {
-    const [items, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements] = await Promise.all([
+    const [items, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements, purchaseCatalogs] = await Promise.all([
       this.prisma.inventoryItem.findMany({
         where: { tenantId, archivedAt: null },
         orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }, { name: 'asc' }],
@@ -493,7 +493,21 @@ export class InventoryService {
       this.prisma.inventoryLocationTarget.findMany({ where: { tenantId } }),
       this.prisma.inventorySupplierClaim.findMany({ where: { tenantId }, orderBy: { createdAt: 'desc' } }),
       this.prisma.inventorySupplierClaimSettlement.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' } }),
+      // Original catalog provenance remains available after changing the
+      // current supplier. No dated price is selected by this projection.
+      this.prisma.inventoryUnitCostPeriod.findMany({
+        where: { tenantId, catalogId: { not: null }, item: { tenantId, archivedAt: null } },
+        distinct: ['inventoryItemId','catalogId'],
+        select: { inventoryItemId: true, catalogId: true },
+      }),
     ]);
+    const purchaseCatalogIdsByItem=new Map<string,string[]>();
+    for(const fact of purchaseCatalogs) {
+      if(!fact.catalogId)continue;
+      const ids=purchaseCatalogIdsByItem.get(fact.inventoryItemId)??[];
+      ids.push(fact.catalogId);
+      purchaseCatalogIdsByItem.set(fact.inventoryItemId,ids);
+    }
 
     const currentPeriods=await this.pricePeriods(this.prisma,tenantId,items.map(item=>item.itemId),new Date().toISOString().slice(0,10));
 
@@ -708,6 +722,7 @@ export class InventoryService {
           netPackageWeight: grossWeight != null && tareWeight != null ? Math.max(0, grossWeight - tareWeight) : null,
           referencePrice: item.referencePrice == null ? null : decimalNumber(item.referencePrice),
           primaryOfferId: item.primaryOfferId || null,
+          purchaseCatalogIds: (purchaseCatalogIdsByItem.get(item.id)??[]).sort(),
           baseUnitPrice: pricePeriod?.unitCost ?? null,
           lastPurchasePrice: item.lastPurchasePrice == null ? null : decimalNumber(item.lastPurchasePrice),
           supplierOffers: itemOffers,
