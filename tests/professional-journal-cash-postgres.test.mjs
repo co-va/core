@@ -98,6 +98,26 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.equal((await rest.json()).due,0);
     assert.equal(Number((await due())[0].outstandingAmount),0);
     assert.equal(await db.financeOperation.count({where:{tenantId:tenant.id,sourceId:partialId,kind:'payment'}}),2);
+    const uiRecord={id:'visit-browser',person:{key:personKey,name:'Browser fixture'},date:'2026-12-07',
+      from:'12:00',to:'14:00',procedures:[{id:'ui-procedure',name:'Стрижка',cost:1200}]};
+    await db.record.create({data:{tenantId:tenant.id,recordId:uiRecord.id,data:uiRecord}});
+    const {verifyJournalCashBrowser}=await import('./professional-journal-cash-browser.mjs');
+    await verifyJournalCashBrowser({
+      candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,professionalUrl:url.split('/finance/')[0],
+      token,record:uiRecord,wallets:[{id:'cash',name:'Касса'},{id:'card',name:'Карта'}],
+      financeSnapshot:async()=>{
+        const [operations,settlements]=await Promise.all([
+          db.financeOperation.findMany({where:{tenantId:tenant.id,sourceId:uiRecord.id}}),
+          db.financeSettlement.findMany({where:{tenantId:tenant.id,sourceId:uiRecord.id}}),
+        ]);
+        return {operations:operations.map(item=>({...item,source:{type:item.sourceType,id:item.sourceId}})),
+          settlements:settlements.map(item=>({source:{type:item.sourceType,id:item.sourceId},settlement:item.data})),ledger:[]};
+      },
+    });
+    const recorded=await db.financeOperation.findMany({where:{tenantId:tenant.id,sourceId:uiRecord.id,kind:'payment'},include:{ledgerEntries:true}});
+    assert.equal(recorded.length,1);
+    assert.equal(recorded[0].data.serviceAmount,1200);
+    assert.deepEqual(recorded[0].ledgerEntries.map(e=>[e.walletId,Number(e.amount)]),[['cash',1200]]);
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
     await api.close();
