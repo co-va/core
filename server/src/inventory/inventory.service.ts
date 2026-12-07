@@ -1875,10 +1875,9 @@ export class InventoryService {
   private async assertStorageLocations(tx: Tx, tenantId: string, locations: string[]) {
     const selected = [...new Set(locations.filter((id) => id && id !== PRIMARY_STORAGE))];
     if (!selected.length) return;
-    const rows = await tx.inventoryStorageLocation.findMany({
-      where: { tenantId, locationId: { in: selected }, archivedAt: null },
-      select: { locationId: true },
-    });
+    const rows = await tx.$queryRaw`SELECT "locationId" FROM "InventoryStorageLocation"
+      WHERE "tenantId"=${tenantId} AND "locationId" IN (${Prisma.join(selected)}) AND "archivedAt" IS NULL
+      ORDER BY "locationId" FOR SHARE`;
     if (rows.length !== selected.length) throw new BadRequestException('Место хранения не найдено или закрыто.');
   }
 
@@ -1934,19 +1933,20 @@ export class InventoryService {
 
   async createStorageLocation(tenantId: string, body: unknown) {
     const source = objectValue(body);
-    const name = text(source.name);
-    if (!name || name.length > 120) throw new BadRequestException('Название места хранения: 1–120 символов.');
     await this.prisma.$transaction(async (tx: Tx) => {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-storage'))) AS guard`;
-      const locations = await tx.inventoryStorageLocation.findMany({ where: { tenantId, archivedAt: null } });
-      if (name.toLocaleLowerCase('ru-RU') === 'основное'
-        || locations.some((location: AnyRecord) =>
-          location.name.toLocaleLowerCase('ru-RU') === name.toLocaleLowerCase('ru-RU')))
-        throw new BadRequestException('Такое место хранения уже существует.');
-      await tx.inventoryStorageLocation.create({
-        data: { tenantId, locationId: randomUUID(), name },
+      const locations = await tx.inventoryStorageLocation.findMany({
+        where: { tenantId, archivedAt: null }, select: { name: true },
       });
-    });
+      const plan = await planProfessionalPurchaseOrder('storage-location', {
+        operation: 'rename', name: source.name, otherNames: locations.map((row: AnyRecord) => row.name),
+      });
+      if (typeof plan.name !== 'string' || !plan.name || plan.name.length > 120)
+        throw new BadRequestException('Некорректный план места хранения.');
+      await tx.inventoryStorageLocation.create({
+        data: { tenantId, locationId: randomUUID(), name: plan.name },
+      });
+    }, { timeout: 15000 });
     return this.snapshot(tenantId);
   }
 
@@ -1955,31 +1955,34 @@ export class InventoryService {
     const source = objectValue(body);
     await this.prisma.$transaction(async (tx: Tx) => {
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-storage'))) AS guard`;
-      const location = await tx.inventoryStorageLocation.findFirst({
-        where: { tenantId, locationId, archivedAt: null },
-      });
+      const locked = await tx.$queryRaw`SELECT id FROM "InventoryStorageLocation"
+        WHERE "tenantId"=${tenantId} AND "locationId"=${locationId} AND "archivedAt" IS NULL FOR UPDATE`;
+      const location = locked[0];
       if (!location) throw new NotFoundException('Место хранения не найдено.');
       if (source.archived === true) {
-        const rows = await tx.inventoryMovementLine.findMany({ where: { tenantId, storageLocationId: locationId }, select: { inventoryItemId: true, direction: true, quantity: true } });
-        const totals = new Map<string, number>();
-        for (const row of rows as AnyRecord[]) totals.set(row.inventoryItemId, (totals.get(row.inventoryItemId) || 0)
-          + (row.direction === 'OUT' ? -1 : 1) * decimalNumber(row.quantity));
-        if ([...totals.values()].some((n) => Math.abs(n) > EPSILON))
-          throw new BadRequestException('Нельзя закрыть место хранения с остатками.');
-        const unfinished = await tx.inventoryResourceProgress.findFirst({ where: { tenantId, storageLocationId: locationId, progress: { gt: 0 } } });
-        if (unfinished) throw new BadRequestException('Здесь есть незавершённый ресурс использования.');
+        const [balances, unfinished] = await Promise.all([
+          tx.$queryRaw`SELECT sum(CASE WHEN direction='OUT' THEN -quantity ELSE quantity END) AS balance
+            FROM "InventoryMovementLine" WHERE "tenantId"=${tenantId} AND "storageLocationId"=${locationId}
+            GROUP BY "inventoryItemId"`,
+          tx.inventoryResourceProgress.findFirst({ where: { tenantId, storageLocationId: locationId, progress: { gt: 0 } }, select: { progress: true } }),
+        ]);
+        const plan = await planProfessionalPurchaseOrder('storage-location', {
+          operation: 'archive', balances: balances.map((row: AnyRecord) => row.balance), unfinished: Boolean(unfinished),
+        });
+        if (plan.archive !== true) throw new BadRequestException('Некорректный план закрытия места хранения.');
         await tx.inventoryStorageLocation.update({ where: { id: location.id }, data: { archivedAt: new Date() } });
       } else if ('name' in source) {
-        const name = text(source.name);
-        if (!name || name.length > 120) throw new BadRequestException('Название места хранения: 1–120 символов.');
-        const duplicates = await tx.inventoryStorageLocation.findMany({ where: { tenantId, archivedAt: null } });
-        if (name.toLocaleLowerCase('ru-RU') === 'основное'
-          || duplicates.some((other: AnyRecord) => other.id !== location.id
-            && other.name.toLocaleLowerCase('ru-RU') === name.toLocaleLowerCase('ru-RU')))
-          throw new BadRequestException('Такое место хранения уже существует.');
-        await tx.inventoryStorageLocation.update({ where: { id: location.id }, data: { name } });
+        const otherLocations = await tx.inventoryStorageLocation.findMany({
+          where: { tenantId, archivedAt: null, id: { not: location.id } }, select: { name: true },
+        });
+        const plan = await planProfessionalPurchaseOrder('storage-location', {
+          operation: 'rename', name: source.name, otherNames: otherLocations.map((row: AnyRecord) => row.name),
+        });
+        if (typeof plan.name !== 'string' || !plan.name || plan.name.length > 120)
+          throw new BadRequestException('Некорректный план места хранения.');
+        await tx.inventoryStorageLocation.update({ where: { id: location.id }, data: { name: plan.name } });
       }
-    });
+    }, { timeout: 15000 });
     return this.snapshot(tenantId);
   }
 
