@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { calculateSettlement as calculateCanonicalSettlement } from '../../../core/finance/rules.js';
@@ -250,7 +250,8 @@ export class PaymentSettlementService {
     return operation;
   }
 
-  async recordPayment(tenantId: string, body: unknown) {
+  async recordPayment(tenantId: string, body: unknown,
+    persistRecipe?: (tx: Prisma.TransactionClient, recordId: string) => Promise<unknown>) {
     const input = objectValue(body);
     const source = sourceValue(input.source);
     if (!source.type || !source.id) throw new BadRequestException('У оплаты отсутствует источник');
@@ -365,6 +366,18 @@ export class PaymentSettlementService {
         });
       }
 
+      remainingDue = Math.max(0, money(due - serviceAmount));
+      if (!prepayment && !historicalRecordPayment && source.type === 'record' && remainingDue <= 0.009) {
+        const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
+        const record = objectValue(row?.data);
+        if (row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
+          if(persistRecipe)await persistRecipe(tx,source.id);
+          else {
+            await this.inventory.syncRecordConsumptionInTx(tx,tenantId,record,record.consumableTemplates,true);
+            await tx.record.update({where:{id:row.id},data:{data:json({...record,consumablesPosted:true})}});
+          }
+        }
+      }
       await this.saveSettlement(tx, tenantId, source, settlement);
       const components = splitCashComponents(allocations, cashServiceAmount, tips);
       await this.createOperation(tx, tenantId, {
@@ -396,17 +409,6 @@ export class PaymentSettlementService {
         })),
       });
 
-      remainingDue = Math.max(0, money(due - serviceAmount));
-      if (!prepayment && source.type === 'record' && remainingDue <= 0.009) {
-        const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
-        const record = objectValue(row?.data);
-        // A historical invoice must not unexpectedly consume present-day
-        // stock. Inventory transfer has its own dated movement owner.
-        if (!historicalRecordPayment && row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
-          await this.inventory.syncRecordConsumptionInTx(tx, tenantId, record, record.consumableTemplates, true);
-          await tx.record.update({ where: { id: row.id }, data: { data: json({ ...record, consumablesPosted: true }) } });
-        }
-      }
       if (!prepayment && input.finalizeDebt === true && ownerKey) {
         await syncPersonalAccountDebt(tx, {
           tenantId,

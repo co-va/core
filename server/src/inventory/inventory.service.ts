@@ -1,7 +1,8 @@
-import { Prisma } from '@prisma/client';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
+import { Prisma } from '@prisma/client';
+import { readProfessionalRecordStockFacts } from './professional-record-stock-facts';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { InventoryCriteriaService } from './inventory-criteria.service';
 import { PrismaService } from '../prisma.service';
@@ -2266,6 +2267,104 @@ export class InventoryService {
     }, { allowRecordSale: true });
   }
 
+  /** Persist an already resolved, service-authenticated stock plan. The
+   * orchestration caller owns the surrounding serializable transaction
+   * (including Journal/financial facts). This method does not choose rates,
+   * convert units, decide posting state or infer compensating movements. */
+  async persistProfessionalRecordStockPlanInTx(tx: Prisma.TransactionClient, tenantId: string,
+    recordId: string, requestedIds: string[], input: unknown, { allowSaleReturn = false } = {}) {
+    const plan = objectValue(input), documents = plan.movements;
+    if (plan.recordId !== recordId || !/^[a-f0-9]{64}$/.test(text(plan.stockVersion)) ||
+      !Array.isArray(documents) || documents.length > 200 ||
+      !Array.isArray(requestedIds) || requestedIds.length > 1200)
+      throw new BadRequestException('Некорректный документ расхода.');
+    await tx.$queryRaw`SELECT id FROM "BusinessRecord"
+      WHERE "tenantId"=${tenantId} AND "recordId"=${recordId} FOR UPDATE`;
+    const initial = await readProfessionalRecordStockFacts(tx, tenantId, recordId, requestedIds);
+    if (!initial || initial.stockVersion !== plan.stockVersion)
+      throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
+    // Lock every input, including a product the user just removed. Use the
+    // same ordered locks as the existing inventory writers.
+    for (const item of initial.items)
+      await tx.$queryRaw`SELECT id FROM "InventoryItem"
+        WHERE "tenantId"=${tenantId} AND "itemId"=${item.itemId} FOR UPDATE`;
+    const current = await readProfessionalRecordStockFacts(tx, tenantId, recordId, requestedIds);
+    if (!current || current.stockVersion !== plan.stockVersion)
+      throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
+    const ids = new Set(current.items.map(item => item.itemId));
+    const procedures = new Set([
+      ...current.record.procedures.map(proc => text(proc.id)),
+      ...current.movements.map(movement => movement.procedureKey),
+    ]);
+    const prepared = documents.map(inputDoc => {
+      const doc = objectValue(inputDoc), kind = text(doc.kind), procedureKey = text(doc.procedureKey);
+      const time = typeof doc.occurredAt === 'string' ? Date.parse(doc.occurredAt) : NaN;
+      const direction = kind === 'CORRECTION' ? 'IN' : 'OUT';
+      if (!procedures.has(procedureKey) || !['CORRECTION','CONSUMPTION'].includes(kind) ||
+        !Number.isFinite(time) || !Array.isArray(doc.lines) || !doc.lines.length || doc.lines.length > ids.size)
+        throw new BadRequestException('Некорректный документ расхода.');
+      const seen = new Set<string>();
+      const lines = doc.lines.map((value: unknown) => {
+        const line = objectValue(value), itemId = text(line.itemId), quantity = line.quantity, rate = line.unitCost;
+        if (!ids.has(itemId) || seen.has(itemId) || line.direction !== direction ||
+          typeof quantity !== 'number' || !Number.isFinite(quantity) || quantity <= 0 ||
+          quantity >= 100000000000 || Math.abs(quantity * 1000 - Math.round(quantity * 1000)) > 1e-4 ||
+          (rate !== null && (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0 || rate >= 10000000000)))
+          throw new BadRequestException('Некорректная строка расхода.');
+        seen.add(itemId);
+        return { itemId, direction, quantity, unitCost: rate };
+      });
+      return { kind, procedureKey, occurredAt: new Date(time).toISOString(), lines };
+    });
+    let recipe: { templates: unknown[]; posted: boolean; note: string } | null = null;
+    if (plan.recipe !== null) {
+      const value = objectValue(plan.recipe);
+      if (!Array.isArray(value.templates) || value.templates.length > 100 ||
+        typeof value.posted !== 'boolean' || typeof value.note !== 'string')
+        throw new BadRequestException('Некорректный шаблон расхода.');
+      recipe = { templates: value.templates, posted: value.posted, note: value.note };
+    }
+    if (plan.saleReturn != null) {
+      if (!allowSaleReturn || recipe !== null) throw new BadRequestException('Некорректный возврат продажи.');
+      const returned=objectValue(plan.saleReturn), time=typeof returned.occurredAt==='string'?Date.parse(returned.occurredAt):NaN;
+      const saleIds=new Set(current.salesMovements.flatMap(movement=>movement.lines.map(line=>line.item.itemId)));
+      if(!Number.isFinite(time)||!Array.isArray(returned.lines)||!returned.lines.length||returned.lines.length>saleIds.size)
+        throw new BadRequestException('Некорректный возврат продажи.');
+      const seen=new Set<string>();
+      const lines=returned.lines.map((value:unknown)=>{
+        const line=objectValue(value), itemId=text(line.itemId), quantity=line.quantity, containers=line.containerDelta, rate=line.unitCost;
+        if(!saleIds.has(itemId)||seen.has(itemId)||typeof quantity!=='number'||!Number.isFinite(quantity)||quantity<0||
+          quantity>=100000000000||Math.abs(quantity*1000-Math.round(quantity*1000))>1e-4||
+          !Number.isSafeInteger(containers)||containers<0||containers>2147483647||(!quantity&&!containers)||
+          (rate!==null&&(typeof rate!=='number'||!Number.isFinite(rate)||rate<0||rate>=10000000000)))
+          throw new BadRequestException('Некорректная строка возврата.');
+        seen.add(itemId);
+        return {itemId,quantity,containerDelta:containers,unitCost:rate};
+      });
+      await this.createMovementInTx(tx,tenantId,{
+        kind:'RETURN', sourceType:'record-sale',sourceId:recordId,recordId,lines,occurredAt:new Date(time).toISOString(),
+        note:'Корректировка продажи по записи',
+      },{allowRecordSale:true,explicitMovementPrices:true});
+    }
+    for (const doc of prepared) {
+      await this.createMovementInTx(tx, tenantId, {
+        ...doc, sourceType: 'record-consumption', sourceId: recordId, recordId,
+        personKey: current.record.personKey, workplaceKey: current.record.workplaceId,
+        note: doc.kind === 'CORRECTION' ? 'Корректировка расхода по записи' : 'Расход по записи',
+      }, { allowRecordConsumption: true, explicitMovementPrices: true });
+    }
+    if (recipe) {
+      const where = { tenantId_recordId: { tenantId, recordId } };
+      const row = await tx.record.findUniqueOrThrow({ where });
+      await tx.record.update({
+        where,
+        data: { data: { ...objectValue(row.data), consumableTemplates: recipe.templates,
+          consumablesPosted: recipe.posted, consumablesNote: recipe.note } as Prisma.InputJsonValue },
+      });
+    }
+    return { recordId, recipe };
+  }
+
   // Record owns the template. The existing Inventory ledger owns the physical fact.
   // Caller holds the Record row lock and commits both in the same transaction.
   async syncRecordConsumptionInTx(tx: Tx, tenantId: string, record: AnyRecord, input: unknown, post: boolean) {
@@ -3074,7 +3173,7 @@ export class InventoryService {
   }
 
   private async createMovementInTx(tx: Tx, tenantId: string, raw: AnyRecord,
-    options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; consumptionDay?: string } = {}) {
+    options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; consumptionDay?: string; explicitMovementPrices?: boolean } = {}) {
     // The generic movement endpoint cannot impersonate a purchase receipt.
     // The Purchase Order owner alone authorizes this source in its transaction.
     if (text(raw.sourceType) === 'inventory-purchase-order' && !options.allowPurchaseOrderReceipt) {
@@ -3232,7 +3331,7 @@ export class InventoryService {
         // Purchase quantities and costs are always expressed in this item's stock unit.
         // User-supplied actual cost wins; the selected offer supplies only a default.
         const offerUnitPrice = offer ? supplierOfferUnitPrice(offer) : null;
-        const receiptRate = line.unitCost ?? offerUnitPrice ?? (raw.historicalTransfer || item.lastPurchasePrice == null ? null : Number(item.lastPurchasePrice));
+        const receiptRate = options.explicitMovementPrices ? line.unitCost : line.unitCost ?? offerUnitPrice ?? (raw.historicalTransfer || item.lastPurchasePrice == null ? null : Number(item.lastPurchasePrice));
         const knownReceiptRate = receiptRate != null && Number.isFinite(receiptRate) && receiptRate >= 0;
         const unitCost = knownReceiptRate ? (receiptRate ?? 0) : 0;
         const packSize = offer?.unitsPerOffer == null ? null : decimalNumber(offer.unitsPerOffer);
@@ -3314,7 +3413,7 @@ export class InventoryService {
       }
 
       const consumptionRate = pricedConsumption
-        ? (options.allowRecordConsumption && line.unitCost != null ? line.unitCost : await this.consumptionUnitCostInTx(tx, tenantId, item, options.consumptionDay ? new Date(options.consumptionDay + 'T00:00:00.000Z') : movement.occurredAt))
+        ? (options.explicitMovementPrices || options.allowRecordConsumption && line.unitCost != null ? line.unitCost : await this.consumptionUnitCostInTx(tx, tenantId, item, options.consumptionDay ? new Date(options.consumptionDay + 'T00:00:00.000Z') : movement.occurredAt))
         : null;
       const outgoingRate = raw.historicalTransfer ? line.unitCost : consumptionRate;
       const out = await tx.inventoryMovementLine.create({
