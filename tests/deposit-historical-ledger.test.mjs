@@ -9,12 +9,13 @@ const planProfessionalDepositExpiry = async (rows, now) => {
   const deposits = rows.map((row, i) => ({ ref: 'd' + i, state: 'active', termMode: row.terms.termMode, endDay: row.terms.termEndDate }));
   return planDepositExpiry({ today: now.toISOString().slice(0, 10), deposits }).expired.map(ref => rows[Number(ref.slice(1))]);
 };
-const source = readFileSync(new URL('../server/src/loyalty/deposit-history.ts', import.meta.url), 'utf8')
-  .replaceAll('export ', '');
-const { depositHistoricalLedger } = runInNewContext(
-  stripTypeScriptTypes(source, { mode: 'strip' }) + '\n({ depositHistoricalLedger })',
-  { Error }, // Share the native Error constructor with the second VM context.
-);
+const { depositHistoricalLedger } = await importProfessional('backend/finance/deposit-net-ledger.mjs');
+const { planDepositBalanceMovement } = await importProfessional('backend/finance/deposit-balance-plan.mjs');
+const planProfessionalDepositActivity = async (mode,row,allocation,input) =>
+  planDepositBalanceMovement({ mode,row:{ ...row, fundedDay:row.fundedAt?.toISOString().slice(0,10) || '' },
+    allocation, eligibilityDay:(input.eligibilityAt??input.occurredAt).toISOString().slice(0,10),
+    paymentDay:input.occurredAt.toISOString().slice(0,10),today:new Date().toISOString().slice(0,10),
+    historical:input.historical,withdrawalPresent:input.withdrawalPresent,operations:input.operations });
 
 const deposit = 'deposit-2024';
 const terms = { benefitType: 'discount', benefitValue: 20 };
@@ -86,7 +87,7 @@ const body = state.slice(state.indexOf('function objectValue('),
   state.indexOf('export async function restoreDepositAllocations(')).replaceAll('export ', '');
 const { consumeDepositAllocations, expireDepositInstances } = runInNewContext(
   stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ consumeDepositAllocations, expireDepositInstances })',
-  { depositHistoricalLedger, planProfessionalDepositExpiry, Error, BadRequestException: class extends Error {} },
+  { planProfessionalDepositActivity, depositHistoricalLedger, planProfessionalDepositExpiry, Error, BadRequestException: class extends Error {} },
 );
 let updates = 0;
 const autoExpiryWrites = [];
@@ -146,7 +147,7 @@ await assert.rejects(
 );
 
 const currentViewSource = readFileSync(new URL('../server/src/loyalty/deposit.service.ts', import.meta.url), 'utf8');
-assert.match(currentViewSource, /row.status === 'expired'\s*\? depositHistoricalLedger/,
+assert.match(currentViewSource, /row.status === 'expired'\s*\? await planProfessionalDepositNet/,
   'Already-zeroed deposits must display their actual unused balance from FinanceOperation');
 const paySource = readFileSync(new URL('../server/src/finance/payment-settlement.service.ts', import.meta.url), 'utf8');
 assert.match(paySource, /occurredAt,\s*historicalRecordPayment,\s*recordVisitAt/,
@@ -263,7 +264,7 @@ console.log('Historical deposit ledger: PASS');
 
 // Zero principal is a valid explicit fact, not a missing value.
 const restoreBody = state.slice(state.indexOf('function objectValue('), state.indexOf('export async function reconsumeDepositAllocations(')).replaceAll('export ', '');
-const { restoreDepositAllocations } = runInNewContext(stripTypeScriptTypes(restoreBody,{mode:'strip'})+'\n({ restoreDepositAllocations })',{depositHistoricalLedger,Error,BadRequestException:class extends Error{}});
+const { restoreDepositAllocations } = runInNewContext(stripTypeScriptTypes(restoreBody,{mode:'strip'})+'\n({ restoreDepositAllocations })',{planProfessionalDepositActivity,depositHistoricalLedger,Error,BadRequestException:class extends Error{}});
 let restored;
 await restoreDepositAllocations({loyaltyDepositInstance:{
   findUnique:async()=>({id:deposit,status:'active',terms:{},principalBalance:0,benefitBalance:10}),
@@ -278,7 +279,7 @@ assert.ok(!financeSource.includes('original.principalAmount || original.amount')
 
 const { depositDiscountForPayment, depositDiscountForRefund } = runInNewContext(
   stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ depositDiscountForPayment, depositDiscountForRefund })',
-  { depositHistoricalLedger, Error, BadRequestException: class extends Error {} },
+  { planProfessionalDepositActivity, depositHistoricalLedger, Error, BadRequestException: class extends Error {} },
 );
 const sourceCondition = {programType:'deposit',depositId:deposit,percent:20};
 const discountSettlement = {planTotal:8000,pricePercentTotal:2000};
