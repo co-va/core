@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
 import { createDepositInstance } from './deposit-state';
-import { depositHistoricalLedger } from './deposit-history';
+import { planProfessionalDepositNet } from '../finance/professional-payment-plan';
 import { DepositService } from './deposit.service';
 import { depositWorkbook, excelDay, parseDepositWorkbook } from './deposit-excel-format';
 import { planDepositExcel } from './deposit-excel-plan';
@@ -112,7 +112,7 @@ export class DepositExcelService {
             &&op.kind==='deposit-funding').sort((a,b)=>a.occurredAt.getTime()-b.occurredAt.getTime());
           if(!funding.length)throw new Error('Депозит без пополнений');
           const total=funding.reduce((s,o)=>add(s,money(obj(o.data).amount)),0);
-          const state=depositHistoricalLedger(operations,id,row.terms,new Date('9999-12-31T23:59:59Z'));
+          const state=await planProfessionalDepositNet(row,operations,new Date('9999-12-31T23:59:59Z'));
           const terms=obj(row.terms),end=text(terms.termEndDate);
           const expired=['dated','fixed'].includes(text(terms.termMode))&&!!end&&end<new Date().toISOString().slice(0,10);
           await tx.loyaltyDepositInstance.update({where:{id:row.id},data:{
