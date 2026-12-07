@@ -23,7 +23,7 @@ jobs:
           set -euo pipefail
           PROFESSIONAL_PAYMENT_TEST_ROOT="$RUNNER_TEMP/professional-warehouse"
           echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$PROFESSIONAL_PAYMENT_TEST_ROOT" >> "$GITHUB_ENV"
-          echo "PROFESSIONAL_BROWSER_TOOLS=$RUNNER_TEMP/warehouse-browser" >> "$GITHUB_ENV"
+          echo "PROFESSIONAL_BROWSER_TOOLS=$PROFESSIONAL_PAYMENT_TEST_ROOT" >> "$GITHUB_ENV"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" remote add origin https://github.com/co-va/professional.git
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 origin "$PROFESSIONAL_CANDIDATE_SHA"
@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           npm install --prefix "$CORE_RECIPE_TEST_ROOT/server"
           (cd "$CORE_RECIPE_TEST_ROOT/server" && npm run prisma:generate && npm run build)
-          (cd "$PROFESSIONAL_PAYMENT_TEST_ROOT" && npm install --no-save --no-package-lock esbuild@0.25.12 && node scripts/build-web.mjs)
+          (cd "$PROFESSIONAL_PAYMENT_TEST_ROOT" && npm install --no-save --no-package-lock esbuild@0.25.12 playwright@1.56.1 eslint@9.39.1 globals@16.5.0 postcss@8.5.6 && node scripts/build-web.mjs && npx playwright install chromium)
       - name: Verify the full Professional regression scripts
         shell: bash
         run: |
@@ -65,9 +65,6 @@ jobs:
           done
           export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
           (cd "$CORE_RECIPE_TEST_ROOT/server" && npx prisma migrate deploy)
-          mkdir -p "$PROFESSIONAL_BROWSER_TOOLS"
-          npm --prefix "$PROFESSIONAL_BROWSER_TOOLS" install --no-save --no-package-lock playwright@1.56.1
-          "$PROFESSIONAL_BROWSER_TOOLS/node_modules/.bin/playwright" install chromium
           node --test tests/warehouse-professional-core-postgres.test.mjs tests/professional-recipe-auto-postgres.test.mjs \
             tests/inventory-order-counterparty-assignment.test.mjs \
             tests/inventory-criteria-runtime.test.mjs \
