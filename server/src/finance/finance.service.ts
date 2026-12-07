@@ -14,10 +14,8 @@ import {
   depositBenefitRate,
   depositRefundQuote,
   depositDiscountAccounting,
-  depositDiscountForPayment,
   depositDiscountForRefund,
   savedDepositDiscount,
-  assertDepositDiscountRefundAllowed,
   depositTermActiveAt,
   restoreDepositAllocations,
   reconsumeDepositAllocations,
@@ -128,19 +126,6 @@ function normalizeSettlement(value: unknown) {
 function validSettlement(value: unknown) {
   const settlement = normalizeSettlement(value);
   return settlement.items.length > 0 || settlement.planTotal > 0 ? settlement : null;
-}
-
-function canonicalSettlementInput(value: unknown, pricePercent: number) {
-  const requested = validSettlement(value);
-  if (!requested) throw new BadRequestException('У оплаты отсутствует расчёт');
-  const items = requested.items.map((item) => ({
-    ...item,
-    pricePercent: null,
-    pricePercentMoney: undefined,
-    planAmount: undefined,
-    correctedPrice: undefined,
-  }));
-  return calculateCanonicalSettlement(items, { pricePercent });
 }
 
 function allocationsValue(value: unknown) {
@@ -1166,52 +1151,6 @@ export class FinanceService {
     return this.snapshot(tenantId);
   }
 
-  async recordPayment(tenantId: string, body: unknown) {
-    const input = objectValue(body);
-    const source = sourceValue(input.source);
-    if (!source.type || !source.id) throw new BadRequestException('У оплаты отсутствует источник');
-    const requestedSettlement = validSettlement(input.settlement);
-    if (!requestedSettlement) throw new BadRequestException('У оплаты отсутствует расчёт');
-    const allocations = allocationsValue(input.allocations);
-    const requestedDepositAllocations = depositAllocationsValue(input.depositAllocations);
-    if (!allocations.length && !requestedDepositAllocations.length) throw new BadRequestException('Не выбран источник оплаты');
-    const cashAllocated = money(allocations.reduce((sum, entry) => sum + entry.amount, 0));
-    const depositAllocated = money(requestedDepositAllocations.reduce((sum, entry) => sum + entry.amount, 0));
-    const tips = Math.min(cashAllocated, money(input.tips));
-    const defaultService = money(cashAllocated - tips + depositAllocated);
-    const serviceAmount = money(input.serviceAmount == null ? defaultService : input.serviceAmount);
-    if (serviceAmount < 0 || (serviceAmount <= 0 && tips <= 0) || money(serviceAmount + tips) !== money(cashAllocated + depositAllocated)) {
-      throw new BadRequestException('Сумма оплаты не совпадает с распределением по источникам');
-    }
-    const cashServiceAmount = money(cashAllocated - tips);
-    const operationId = randomUUID();
-    const occurredAt = requiredOccurredAt(input.occurredAt);
-    await this.serializable(async (tx) => {
-      const condition = await resolvePersonPricePercent(tx, tenantId, input.person, occurredAt);
-      const settlement = canonicalSettlementInput(requestedSettlement, condition.percent);
-      const paid = Math.max(0, await this.serviceNet(tx, tenantId, source.type, source.id));
-      const due = Math.max(0, money(settlement.planTotal - paid));
-      if (serviceAmount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
-      const depositAllocations = await consumeDepositAllocations(tx, tenantId, requestedDepositAllocations, personKey(input.person), occurredAt);
-      await this.saveSettlementWith(tx, tenantId, source.type, source.id, settlement);
-      const components = splitAllocationComponents(allocations, cashServiceAmount, tips);
-      await this.createOperationWithEntries(tx, tenantId, {
-        operationId,
-        kind: 'payment',
-        source,
-        occurredAt,
-        data: {
-          workplace: text(input.workplace), person: clone(objectValue(input.person)), allocations, depositAllocations,
-          priceCondition: condition.source ? clone(condition.source) : null,
-          depositDiscount: depositDiscountForPayment(condition.source, settlement, serviceAmount, paid),
-          cashTotal: cashAllocated, cashServiceAmount, total: money(serviceAmount + tips), serviceAmount, tips, settlement,
-        },
-        entries: components.map((entry) => ({ ...entry, direction: 'IN', economicType: entry.component === 'tips' ? 'TIPS' : 'SERVICE_REVENUE' })),
-      });
-    });
-    return this.snapshot(tenantId);
-  }
-
   async importRecordSettlement(tenantId: string, recordId: string, procedures: JsonObject[], tx: Prisma.TransactionClient) {
     // Actual work price and historical catalog price are independent input facts.
     if (!procedures.length || procedures.some(item => item.cost == null || item.cost === '')) return;
@@ -1289,84 +1228,6 @@ export class FinanceService {
     } else await this.createOperationWithEntries(tx, tenantId, { operationId, kind: 'payment', source, occurredAt, data, entries });
     // A payment never manufactures a Record settlement.
     return operationId;
-  }
-
-  async recordRefund(tenantId: string, operationId: string, body: unknown) {
-    const id = text(operationId);
-    await this.serializable(async (tx) => {
-    const payment = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
-    if (!payment || payment.kind !== 'payment') throw new NotFoundException('Оплата не найдена');
-    if (payment.status === 'cancelled') throw new BadRequestException('Отменённую оплату вернуть нельзя');
-    const paymentData = objectValue(payment.data);
-    await assertDepositDiscountRefundAllowed(tx,tenantId,paymentData);
-    const refunds = await tx.financeOperation.findMany({ where: { tenantId, kind: 'refund', originalOperationId: id, status: 'completed' } });
-    const refundedTips = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).tips), 0));
-    const refundedService = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).serviceAmount), 0));
-    const tipsRemaining = Math.max(0, money(paymentData.tips - refundedTips));
-    const serviceRemaining = Math.max(0, money(paymentData.serviceAmount - refundedService));
-    const remaining = money(tipsRemaining + serviceRemaining);
-    if (remaining <= 0.009) throw new BadRequestException('Оплата уже возвращена полностью');
-    const input = objectValue(body);
-    const requested = Math.min(remaining, money(input.amount == null ? remaining : input.amount));
-    if (requested <= 0) throw new BadRequestException('Некорректная сумма возврата');
-    const serviceAmount = Math.min(requested, serviceRemaining);
-    const tips = Math.min(money(requested - serviceAmount), tipsRemaining);
-
-    const originalDeposits = depositAllocationsValue(paymentData.depositAllocations);
-    const restoredByDeposit = new Map<string, { amount: number; principalAmount: number; benefitAmount: number }>();
-    for (const refund of refunds) {
-      for (const allocation of depositAllocationsValue(objectValue(refund.data).depositAllocations)) {
-        const previous = restoredByDeposit.get(allocation.depositId) || { amount: 0, principalAmount: 0, benefitAmount: 0 };
-        restoredByDeposit.set(allocation.depositId, {
-          amount: money(previous.amount + allocation.amount),
-          principalAmount: money(previous.principalAmount + allocation.principalAmount),
-          benefitAmount: money(previous.benefitAmount + allocation.benefitAmount),
-        });
-      }
-    }
-    let depositLeft = serviceAmount;
-    const restoredDeposits: JsonObject[] = [];
-    for (const original of originalDeposits) {
-      const previous = restoredByDeposit.get(original.depositId) || { amount: 0, principalAmount: 0, benefitAmount: 0 };
-      const originalPrincipal = original.principalAmount;
-      const originalBenefit = original.benefitAmount;
-      const principalAvailable = Math.max(0, money(originalPrincipal - previous.principalAmount));
-      const benefitAvailable = Math.max(0, money(originalBenefit - previous.benefitAmount));
-      const available = money(principalAvailable + benefitAvailable);
-      const restore = Math.min(depositLeft, available);
-      const principalAmount = Math.min(restore, principalAvailable);
-      const benefitAmount = Math.min(money(restore - principalAmount), benefitAvailable);
-      if (restore > 0) restoredDeposits.push({ ...original, amount: restore, principalAmount, benefitAmount });
-      depositLeft = money(depositLeft - restore);
-      if (depositLeft <= 0.009) break;
-    }
-    const cashServiceAmount = money(depositLeft);
-    const cashRefund = money(cashServiceAmount + tips);
-    const walletId = text(input.walletId);
-    const walletName = text(input.walletName);
-    if (cashRefund > 0.009 && !walletId) throw new BadRequestException('Не выбран кошелёк возврата');
-    const refundId = randomUUID();
-    const occurredAt = requiredOccurredAt(input.occurredAt);
-      await restoreDepositAllocations(tx, tenantId, restoredDeposits, occurredAt);
-      await this.createOperationWithEntries(tx, tenantId, {
-        operationId: refundId,
-        kind: 'refund',
-        source: { type: payment.sourceType, id: payment.sourceId },
-        originalOperationId: payment.operationId,
-        occurredAt,
-        data: {
-          workplace: text(paymentData.workplace), person: clone(objectValue(paymentData.person)), walletId, walletName,
-          total: money(serviceAmount + tips), cashTotal: cashRefund, cashServiceAmount, serviceAmount, tips,
-          depositAllocations: restoredDeposits, reason: text(input.reason), settlement: clone(objectValue(paymentData.settlement)),
-          depositDiscount: depositDiscountForRefund(paymentData, serviceAmount, refundedService),
-        },
-        entries: [
-          ...(cashServiceAmount > 0 ? [{ walletId, walletName, amount: cashServiceAmount, component: 'service', direction: 'OUT', economicType: 'SERVICE_REFUND' }] : []),
-          ...(tips > 0 ? [{ walletId, walletName, amount: tips, component: 'tips', direction: 'OUT', economicType: 'TIPS_REFUND' }] : []),
-        ],
-      });
-    });
-    return this.snapshot(tenantId);
   }
 
   async correctOperation(tenantId: string, operationId: string, body: unknown) {
