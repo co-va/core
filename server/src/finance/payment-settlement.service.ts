@@ -15,7 +15,7 @@ import { resolvePersonPricePercent, resolveSelectedRecordProgramPricePercent, vi
 import {
   applyPersonalAccountMovement,
   personalAccountMoney,
-  personalAccountSpendAvailability,
+  personalAccountPaymentFacts,
   syncPersonalAccountDebt,
 } from '../loyalty/personal-account-state';
 import { FinanceService } from './finance.service';
@@ -24,6 +24,7 @@ import {
   planProfessionalDepositDiscountRefund,
   planProfessionalPaymentFunding,
   planProfessionalPaymentRefund,
+  planProfessionalSettlementExecution,
 } from './professional-payment-plan';
 import { splitCashByComponent } from './position-movements';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
@@ -239,15 +240,13 @@ export class PaymentSettlementService {
 
     const occurredAt = requiredOccurredAt(input.occurredAt);
     const paymentTiming=text(input.paymentTiming);
-    const prepayment=paymentTiming==='prepayment';
-    if(paymentTiming&&!['prepayment','settlement'].includes(paymentTiming))throw new BadRequestException('Некорректный вид оплаты');
-    if(paymentTiming&&occurredAt.getTime()>Date.now()+60000)throw new BadRequestException('Дата фактической оплаты не может быть в будущем');
-    if(prepayment&&(source.type!=='record'||tips>0||depositAllocated>0||personalAccountAmount>0||input.finalizeDebt===true))throw new BadRequestException('Предоплата записи принимается в кошелёк без чаевых, списания лояльности и оформления долга');
     const operationId = randomUUID();
     let remainingDue = 0;
+    let fullyPaid = false;
     await this.serializable(async (tx) => {
       let condition;
-      let historicalRecordPayment = false;
+      let visitStart: Date | null = null;
+      let recordUnavailable = false;
       let recordVisitAt: Date | null = null;
       let visitDate='';
       if (source.type === 'record') {
@@ -262,20 +261,12 @@ export class PaymentSettlementService {
         visitDate=visitDay;
         if(paymentTiming){
           const workplace=await tx.workplace.findUnique({where:{tenantId_key:{tenantId,key:text(record.workplaceId)}}});
-          const start=zonedDateTimeToDate(visitDay+'T'+text(record.from),workplace?.timeZone);
-          if(!start)throw new BadRequestException('Не определено время визита');
-          if(prepayment&&occurredAt>=start)throw new BadRequestException('Предоплата проводится до начала визита');
-          if(!prepayment&&occurredAt<start)throw new BadRequestException('До начала визита оформите предоплату');
-          if(prepayment){
+          visitStart=zonedDateTimeToDate(visitDay+'T'+text(record.from),workplace?.timeZone);
+          if(paymentTiming==='prepayment'){
             const events=await tx.recordEvent.findMany({where:{tenantId,recordId:source.id},select:{data:true}});
-            if(['Отменил','Удалена'].includes(text(record.historicalAction))||events.some(e=>['cancelled','completed'].includes(text(objectValue(e.data).type))))throw new BadRequestException('Предоплата недоступна для завершённой или отменённой записи');
+            recordUnavailable=['Отменил','Удалена'].includes(text(record.historicalAction))||events.some(e=>['cancelled','completed'].includes(text(objectValue(e.data).type)));
           }
         }
-        const paymentDay = occurredAt.toISOString().slice(0, 10);
-        const today = new Date().toISOString().slice(0, 10);
-        // Historical entry is identified by the dated service AND dated
-        // operation. Current-day payment of a past record is not backfill.
-        historicalRecordPayment = Boolean(visitDay && visitDay < today && paymentDay < today);
         // The visit, not the money transfer, determines the deposit percent.
         condition = await resolveSelectedRecordProgramPricePercent(
           tx, tenantId, objectValue(record.person), record.loyaltyProgram,
@@ -286,25 +277,19 @@ export class PaymentSettlementService {
       }
       const settlement = canonicalSettlementInput(input.settlement, condition.percent);
       const paid = await this.serviceNet(tx, tenantId, source);
-      const due = Math.max(0, money(settlement.planTotal - paid));
-      if (serviceAmount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
-      // Explicitly accept partial advances only. Fully prepaid completion and
-      // conditional deposit benefit require the service-completion contract.
-      if(prepayment&&(serviceAmount>=due-0.009||settlement.items.some((i:any)=>i.sourceType==='product')||condition.source?.programType==='deposit'&&condition.percent>0))throw new BadRequestException('Предоплата должна быть частичной оплатой услуг без условной выгоды по депозиту');
-
-      let canonicalPersonKey = ownerKey;
-      if (personalAccountAmount > 0) {
-        const availability = await personalAccountSpendAvailability(tx, tenantId, ownerKey, settlement.planTotal);
-        const alreadyUsed = await this.personalAccountUsed(tx, tenantId, source);
-        const totalLimit = money(settlement.planTotal * availability.spendLimitPercent / 100);
-        const remainingLimit = Math.max(0, money(totalLimit - alreadyUsed));
-        const allowed = Math.min(availability.balance, remainingLimit, due);
-        if (personalAccountAmount > allowed + 0.009) {
-          throw new BadRequestException(`С Личного счёта для этой операции доступно не более ${allowed}`);
-        }
-        canonicalPersonKey = availability.personKey;
-      }
-
+      const account = personalAccountAmount > 0 ? await personalAccountPaymentFacts(tx, tenantId, ownerKey) : null;
+      const plan = await planProfessionalSettlementExecution({
+        timing:paymentTiming, occurredAt, record:source.type==='record', visitDay:visitDate, visitStart, recordUnavailable,
+        tips, depositAllocated, personalAccountAmount, finalizeDebt:input.finalizeDebt,
+        containsProducts:settlement.items.some((i:any)=>i.sourceType==='product'),
+        conditionalDepositBenefit:condition.source?.programType==='deposit'&&condition.percent>0,
+        planTotal:settlement.planTotal, paid, serviceAmount, balance:account?.balance, spendLimitPercent:account?.spendLimitPercent,
+        alreadyUsed:account ? await this.personalAccountUsed(tx, tenantId, source) : 0,
+      });
+      const { prepayment, historicalRecordPayment } = plan;
+      const canonicalPersonKey = account?.personKey || ownerKey;
+      remainingDue = plan.remainingDue;
+      fullyPaid = plan.fullyPaid;
       const depositAllocations = await consumeDepositAllocations(
         tx, tenantId, requestedDepositAllocations, ownerKey,
         // Keep the actual money-operation date separate from the visit date.
@@ -328,8 +313,7 @@ export class PaymentSettlementService {
         });
       }
 
-      remainingDue = Math.max(0, money(due - serviceAmount));
-      if (!prepayment && !historicalRecordPayment && source.type === 'record' && remainingDue <= 0.009) {
+      if (!prepayment && !historicalRecordPayment && source.type === 'record' && fullyPaid) {
         const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
         const record = objectValue(row?.data);
         if (row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
@@ -411,13 +395,14 @@ export class PaymentSettlementService {
           data: clone(operation.data),
         },
       },
-      payment: { due: remainingDue, state: remainingDue <= 0.009 ? 'paid' : 'partial' },
+      payment: { due: remainingDue, state: fullyPaid ? 'paid' : 'partial' },
     };
   }
 
   async recordRefund(tenantId: string, operationIdValue: string, body: unknown) {
     const operationId = text(operationIdValue);
     await this.serializable(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${operationId} FOR UPDATE`;
     const payment = await tx.financeOperation.findUnique({
       where: { tenantId_operationId: { tenantId, operationId } },
     });
