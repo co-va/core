@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -443,7 +443,11 @@ export async function planProfessionalCanonicalSettlement(value: unknown, priceP
       correctionPercent:num(row.correctionPercent), correctionMoney:num(row.correctionMoney) };
   });
   const result = await calculate('canonical-settlement', { items, pricePercent });
-  if (!result || !Array.isArray(result.items) || result.items.length !== items.length) throw unavailable();
+  return decodeProfessionalSettlement(result,identities,items.length);
+}
+
+function decodeProfessionalSettlement(result: Row | null, identities: Map<string,{sourceType:string;sourceId:string;name:string}>, count: number) {
+  if (!result || !Array.isArray(result.items) || result.items.length !== count) throw unavailable();
   const stored = result.items.map(value => {
     const item = obj(value), identity = identities.get(item.ref);
     if (!identity || ![item.price,item.correctionMoney,item.correctedPrice,item.pricePercentMoney,item.planAmount].every(validMoney) ||
@@ -586,4 +590,36 @@ export async function requestProfessionalPositionPlan(intent:'position-movements
   const plan=await calculate(intent,facts);
   if(!plan)throw unavailable();
   return plan;
+}
+
+export async function planProfessionalRepricedSettlement(mode:'calculate'|'reprice', value:unknown, pricePercent:unknown, previous?:unknown) {
+  const identities=new Map<string,{sourceType:string;sourceId:string;name:string}>();
+  const sourceIds=new Map<string,string>(),types=new Map<string,string>();
+  const aliasId=(value:string)=>{
+    if(!value)return '';
+    let alias=sourceIds.get(value);
+    if(!alias){alias='m'+sourceIds.size;sourceIds.set(value,alias);}
+    return alias;
+  };
+  const aliasType=(value:string)=>{
+    if(['procedure','product'].includes(value))return value;
+    let alias=types.get(value);
+    if(!alias){alias='t'+types.size;types.set(value,alias);}
+    return alias;
+  };
+  const encode=(row:Row,i:number,store:boolean)=>{
+    const sourceType=String(row.sourceType||'procedure'),sourceId=String(row.sourceId||row.id||''),ref='i'+i;
+    if(store)identities.set(ref,{sourceType,sourceId,name:String(row.name||'')});
+    return {ref,kind:aliasType(sourceType),matchId:aliasId(sourceId),
+      price:optionalNumber(row.price),cost:optionalNumber(row.cost),pricePercent:optionalNumber(row.pricePercent),
+      correctionMode:['none','money','percent'].includes(text(row.correctionMode))?text(row.correctionMode):'',
+      correctionMoney:optionalNumber(row.correctionMoney),correctionPercent:optionalNumber(row.correctionPercent)};
+  };
+  const items=rows(value).map((row,i)=>encode(row,i,true)),old=obj(previous);
+  const oldFacts=Array.isArray(old.items)&&Number.isFinite(Number(old.planTotal))?{
+    pricePercent:optionalNumber(old.pricePercent), planTotal:num(old.planTotal),
+    items:rows(old.items).map((row,i)=>encode(row,i,false)),
+  }:null;
+  const result=await calculate('reprice-settlement',{mode,items,pricePercent:optionalNumber(pricePercent),previous:oldFacts});
+  return decodeProfessionalSettlement(result,identities,items.length);
 }
