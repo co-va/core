@@ -7,19 +7,6 @@ const cents=(v:any)=>Math.round(Number(v||0)*100);
 const key=(...v:any[])=>JSON.stringify(v);
 const time=(v:any)=>new Date(v||0).getTime()||0;
 
-// Reserve tips in the stable system cash wallet first, without changing
-// any wallet total. Historical ledger components are never rewritten.
-export function splitCashByComponent(allocations:Row[],serviceAmount:number,tips:number){
- const rows=allocations.map(a=>({a,left:cents(a.amount),tip:0}));
- let rest=cents(tips);
- const order=[...rows.filter(r=>r.a.walletId==='cash'),...rows.filter(r=>r.a.walletId!=='cash').reverse()];
- for(const row of order){row.tip=Math.min(row.left,rest);row.left-=row.tip;rest-=row.tip;}
- if(rest!==0||rows.reduce((n,r)=>n+r.left,0)!==cents(serviceAmount))return null;
- return rows.flatMap(r=>[
-  ...(r.left>0?[{walletId:r.a.walletId,walletName:r.a.walletName,amount:r.left/100,component:'service'}]:[]),
-  ...(r.tip>0?[{walletId:r.a.walletId,walletName:r.a.walletName,amount:r.tip/100,component:'tips'}]:[]),
- ]);
-}
 function positions(data:Row){
  const rows=arr(obj(data.settlement).items),seen=new Map<string,number>(),result:Row[]=[];
  if(!rows.length)return null;
