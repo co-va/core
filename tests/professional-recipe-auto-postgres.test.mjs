@@ -77,7 +77,7 @@ test('existing Journal URLs with physically removed Core planner and no new sett
       if(url==='https://prof.va-tools.ru/api/professional/finance/payment-plan'){
         const data=JSON.parse(init.body);
         assert.equal(new Headers(init.headers).has('authorization'),false);
-        assert.doesNotMatch(init.body,/Касса|fixture|release-recipe|walletName|personKey|private-deposit|private-wallet|Private name|private-price|private-client|Private price/);
+        assert.doesNotMatch(init.body,/Касса|fixture|release-recipe|walletName|personKey|private-deposit|private-wallet|Private name|private-price|private-client|Private price|private-history/);
         financePlans.push(data.intent);
         return realFetch(professionalUrl+'/finance/payment-plan',init);
       }
@@ -127,7 +127,7 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.equal((await resolveSelectedRecordProgramPricePercent(db,programTenant.id,customer,{type:'club'},validAt)).percent,0);
     await assert.rejects(resolveSelectedRecordProgramPricePercent(db,programTenant.id,{key:'another-person'},
       {type:'deposit',assignmentId:'private-price-deposit'},validAt),/принадлежит другому человеку/);
-    const {createDepositInstance,expireDepositInstances}=require('./dist/loyalty/deposit-state.js');
+    const {closeDepositForRefund,createDepositInstance,expireDepositInstances}=require('./dist/loyalty/deposit-state.js');
     const opened=await createDepositInstance(db,programTenant.id,{
       depositId:'private-price-opened',programId:'private-price-program',programName:'Private price program',
       person:{key:'private-client'},terms:{termMode:'fixed',termEndDate:date(-1),benefitType:'accrual',benefitValue:12.5},
@@ -168,6 +168,30 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     await cards.deleteFunding(programTenant.id,liveDeposit.depositId,change.operationId);
     const reverted=await db.loyaltyDepositInstance.findUnique({where:{id:liveDeposit.id}});
     assert.deepEqual([Number(reverted.initialAmount),Number(reverted.balance)],[100,120]);
+    const withdrawalCard=await createDepositInstance(db,programTenant.id,{
+      depositId:'private-history-card',programId:'private-price-program',programName:'Private price program',person:{key:'private-client'},
+      terms:{termMode:'indefinite',benefitType:'discount',benefitValue:10},
+      amount:100,occurredAt:validAt,fundingOperationId:'private-history-funding',
+    });
+    const insertHistory=(operationId,kind,sourceType,sourceId,data,originalOperationId='')=>db.financeOperation.create({
+      data:{tenantId:programTenant.id,operationId,kind,status:'completed',sourceType,sourceId,occurredAt:new Date(validAt.getTime()+({payment:1000,refund:2000}[kind]||0)),data,originalOperationId},
+    });
+    await insertHistory('private-history-funding','deposit-funding','deposit',withdrawalCard.depositId,{amount:100});
+    await insertHistory('private-history-paid','payment','record','private-history-record',{
+      serviceAmount:36,depositAllocations:[{depositId:withdrawalCard.depositId,amount:36}],
+      depositDiscount:{depositId:withdrawalCard.depositId,netAmount:36,benefitAmount:4},
+    });
+    await insertHistory('private-history-refund','refund','record','private-history-record',{
+      serviceAmount:18,depositAllocations:[{depositId:withdrawalCard.depositId,amount:18}],
+    },'private-history-paid');
+    await db.loyaltyDepositInstance.update({where:{id:withdrawalCard.id},data:{principalBalance:82,balance:82}});
+    await assert.rejects(db.$transaction(tx=>closeDepositForRefund(tx,programTenant.id,withdrawalCard.depositId,82,validAt)),/соответствовать остатку/);
+    const stillOpen=await db.loyaltyDepositInstance.findUnique({where:{id:withdrawalCard.id}});
+    assert.deepEqual([stillOpen.status,Number(stillOpen.balance)],['active',82]);
+    const closed=await db.$transaction(tx=>closeDepositForRefund(tx,programTenant.id,withdrawalCard.depositId,80,validAt));
+    assert.deepEqual([closed.refundableAmount,closed.conditionalWrittenOff],[80,2]);
+    const afterClose=await db.loyaltyDepositInstance.findUnique({where:{id:withdrawalCard.id}});
+    assert.deepEqual([afterClose.status,Number(afterClose.balance)],['closed',0]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
