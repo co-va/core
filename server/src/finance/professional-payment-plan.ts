@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -493,4 +493,23 @@ export async function planProfessionalManualFinance(lines: Row[], input: Row) {
     return { ...wallet, total:doc.total, lines:parts };
   });
   return { documents, total:result.total };
+}
+
+export async function planProfessionalSpecialFinance(input: Row) {
+  const role = text(input.role);
+  const plan=await calculate('special-finance',{
+    kind:safeKind(input.kind), amount:num(input.amount), correction:input.correction===true,
+    fromPresent:input.fromPresent===true, toPresent:input.toPresent===true, sameWallet:input.sameWallet===true,
+    walletPresent:input.walletPresent===true, role:['raise','external','self'].includes(role) ? role : null,
+  });
+  if (!plan || plan.kind !== safeKind(input.kind) || !validMoney(plan.amount) || plan.amount <= 0 ||
+    typeof plan.systemKey !== 'string' || !/^[A-Z_]{1,60}$/.test(plan.systemKey)) throw unavailable();
+  if (plan.kind === 'transfer') {
+    if (!Array.isArray(plan.entries) || plan.entries.length!==2 ||
+      new Set(plan.entries.map(row=>obj(row).side)).size!==2 || plan.entries.some(row=>
+        !['from','to'].includes(obj(row).side) || !['IN','OUT'].includes(obj(row).direction) ||
+        obj(row).economicType!=='TRANSFER' || !['transfer-out','transfer-in'].includes(obj(row).component))) throw unavailable();
+  } else if (!['loan','investment'].includes(plan.entityType) || !['IN','OUT'].includes(plan.direction) ||
+    plan.economicType!==plan.systemKey) throw unavailable();
+  return plan;
 }
