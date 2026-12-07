@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -451,4 +451,46 @@ export async function planProfessionalCanonicalSettlement(value: unknown, priceP
     !(result.pricePercent === null || typeof result.pricePercent === 'number' && Number.isFinite(result.pricePercent) &&
       result.pricePercent >= 0 && result.pricePercent <= 100)) throw unavailable();
   return { items:stored, serviceTotal, correctionTotal, pricePercentTotal, planTotal, pricePercent:result.pricePercent };
+}
+
+export async function planProfessionalManualFinance(lines: Row[], input: Row) {
+  const identities = new Map<string,{ walletId:string; walletName:string }>();
+  const aliases = new Map<string,string>();
+  const alias = (wallet: Row) => {
+    const walletId=text(wallet.walletId);
+    if (!walletId) return '';
+    let ref=aliases.get(walletId);
+    if (!ref) {
+      ref='w'+aliases.size;
+      aliases.set(walletId,ref);
+      identities.set(ref,{ walletId,walletName:text(wallet.walletName) });
+    }
+    return ref;
+  };
+  const defaultWallet = input.allocations == null ? alias(input) : '';
+  const allocations = input.allocations == null ? null : rows(input.allocations).map(row=>{
+    const amount=Number(row.amount);
+    return { ref:alias(row), amount:Number.isFinite(amount) ? amount : null };
+  });
+  const result = await calculate('manual-finance',{
+    lines:lines.map((row,i)=>({ ref:'i'+i, quantity:num(row.quantity ?? 1), unitPrice:num(row.unitPrice) })),
+    allocations, defaultWallet,
+  });
+  if (!result || !validMoney(result.total) || !Array.isArray(result.documents)) throw unavailable();
+  const documents=result.documents.map(value=>{
+    const doc=obj(value);
+    const wallet=typeof doc.ref==='string'?identities.get(doc.ref):undefined;
+    if (!wallet || !validMoney(doc.total) || !Array.isArray(doc.lines)) throw unavailable();
+    identities.delete(doc.ref);
+    const parts=doc.lines.map(value=>{
+      const row=obj(value);
+      const original=Number.isInteger(row.positionIndex)&&row.ref==='i'+row.positionIndex ? lines[row.positionIndex] : undefined;
+      if (!original || typeof row.quantity!=='number' || !Number.isFinite(row.quantity) || row.quantity<=0 ||
+        ![row.unitPrice,row.total,row.positionTotal].every(validMoney) || typeof row.partial!=='boolean') throw unavailable();
+      return { lineName:text(original.lineName), quantity:row.quantity, unitPrice:row.unitPrice, total:row.total,
+        articleId:text(original.articleId), positionIndex:row.positionIndex, positionTotal:row.positionTotal, partial:row.partial };
+    });
+    return { ...wallet, total:doc.total, lines:parts };
+  });
+  return { documents, total:result.total };
 }
