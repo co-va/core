@@ -127,6 +127,17 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.equal((await resolveSelectedRecordProgramPricePercent(db,programTenant.id,customer,{type:'club'},validAt)).percent,0);
     await assert.rejects(resolveSelectedRecordProgramPricePercent(db,programTenant.id,{key:'another-person'},
       {type:'deposit',assignmentId:'private-price-deposit'},validAt),/принадлежит другому человеку/);
+    const {createDepositInstance,expireDepositInstances}=require('./dist/loyalty/deposit-state.js');
+    const opened=await createDepositInstance(db,programTenant.id,{
+      depositId:'private-price-opened',programId:'private-price-program',programName:'Private price program',
+      person:{key:'private-client'},terms:{termMode:'fixed',termEndDate:date(-1),benefitType:'accrual',benefitValue:12.5},
+      amount:500.17,occurredAt:validAt,fundingOperationId:'private-funding-fact-2',
+    });
+    assert.deepEqual([opened.initialAmount,opened.principalBalance,opened.benefitBalance,opened.balance].map(Number),
+      [500.17,500.17,62.52,562.69]);
+    await expireDepositInstances(db,programTenant.id,opened.depositId);
+    const expired=await db.loyaltyDepositInstance.findUnique({where:{id:opened.id}});
+    assert.deepEqual([expired.status,Number(expired.balance)],['expired',562.69]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
