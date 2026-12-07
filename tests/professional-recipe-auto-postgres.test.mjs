@@ -281,6 +281,19 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.deepEqual(documents.map(doc=>[doc.data.walletId,doc.data.total]),[['cash',10],['cashless',20.01]]);
     assert.equal(documents[0].ledgerEntries[0].data.positionQuantity,2);
     assert.deepEqual(documents[1].ledgerEntries.map(entry=>Number(entry.amount)).sort((a,b)=>a-b),[5.01,15]);
+    const special=new FinanceService(db,null);
+    const transfer={kind:'transfer',amount:12.34,fromWalletId:'cash',fromWalletName:'Private name',
+      toWalletId:'cashless',toWalletName:'Private price service',occurredAt:new Date().toISOString()};
+    await assert.rejects(special.recordSpecialOperation(programTenant.id,{...transfer,toWalletId:'cash'}),/разные кошельки/);
+    await special.recordSpecialOperation(programTenant.id,transfer);
+    const createdTransfer=await db.financeOperation.findFirst({where:{tenantId:programTenant.id,kind:'transfer'},include:{ledgerEntries:true}});
+    const signature=row=>row.ledgerEntries.map(entry=>[entry.walletId,entry.direction,entry.economicType,Number(entry.amount)])
+      .sort((a,b)=>a[0].localeCompare(b[0]));
+    assert.deepEqual(signature(createdTransfer),[['cash','OUT','TRANSFER',12.34],['cashless','IN','TRANSFER',12.34]]);
+    await special.correctOperation(programTenant.id,createdTransfer.operationId,{amount:34.56});
+    const editedTransfer=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:programTenant.id,
+      operationId:createdTransfer.operationId}},include:{ledgerEntries:true}});
+    assert.deepEqual(signature(editedTransfer),[['cash','OUT','TRANSFER',34.56],['cashless','IN','TRANSFER',34.56]]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
