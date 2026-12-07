@@ -97,7 +97,7 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.equal(Object.hasOwn(stockBefore,'basePrice'),false);
     assert.equal(Object.hasOwn(stockBefore.supplierOffers[0],'effectivePrice'),false);
 
-    const foreign=await db.inventoryItem.create({data:{tenantId:foreignId,itemId:'private-other',name:'Foreign fixture',unit:'шт.'}});
+    const foreign=await db.inventoryItem.create({data:{tenantId:foreignId,itemId:'private-other',name:'Foreign fixture',unit:'шт.',position:1}});
     const products=packages=>[{itemId:'colour',packages,sku:'OLD',offerId}];
     const find=()=>db.inventoryPurchaseOrder.findFirst({where:{tenantId},include:{lines:true}});
     await call('POST','/orders',{lines:products(2)});
