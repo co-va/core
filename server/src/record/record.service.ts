@@ -259,7 +259,7 @@ export class RecordService {
     if (group?.participants?.length) person = clone(group.participants[0]);
     const loyaltyProgram = nullableObject(input.loyaltyProgram);
     const pricePercent = await this.pricePercent(tenantId, person, loyaltyProgram, date);
-    const settlement = this.finance.calculateSettlement(this.settlementSources(procedureSnapshots, products), pricePercent);
+    const settlement = await this.finance.calculateSettlement(this.settlementSources(procedureSnapshots, products), pricePercent);
 
     const now = new Date().toISOString();
     const createdAt = text(input.createdAt) || now;
@@ -575,7 +575,7 @@ export class RecordService {
       const events = byRecord.get(text(record.id)) || [];
       const lifecycle = this.projectLifecycle(record, events);
       const pricePercent = await this.pricePercent(tenantId, person, record.loyaltyProgram, record.date);
-      const fallbackSettlement = this.finance.calculateSettlement(
+      const fallbackSettlement = await this.finance.calculateSettlement(
         this.settlementSources(
           arrayValue(record.procedures).map((item) => objectValue(item)),
           arrayValue(record.products).map((item) => objectValue(item)),
@@ -596,7 +596,7 @@ export class RecordService {
         tenantId, text(record.id), storedSettlement,
       );
       const settlement = storedSettlement && storedPayment.paid <= 0.009
-        ? this.finance.repriceSettlement(
+        ? await this.finance.repriceSettlement(
             this.settlementSources(
               arrayValue(record.procedures).map((item) => objectValue(item)),
               arrayValue(record.products).map((item) => objectValue(item)),
@@ -746,7 +746,7 @@ export class RecordService {
 
     const currentPerson = objectValue(current.person);
     const currentPricePercent = await this.pricePercent(tenantId, currentPerson, current.loyaltyProgram, current.date);
-    const currentFallbackSettlement = this.finance.calculateSettlement(
+    const currentFallbackSettlement = await this.finance.calculateSettlement(
       this.settlementSources(
         arrayValue(current.procedures).map((item) => objectValue(item)),
         arrayValue(current.products).map((item) => objectValue(item)),
@@ -767,9 +767,9 @@ export class RecordService {
     const repriceUnpaidVisit = visitPriceChanged
       && (await this.finance.recordSettlementPaymentState(tenantId, id, currentSettlement)).paid <= 0.009;
     const settlement = personChanged
-      ? this.finance.calculateSettlement(nextSettlementSources, nextPricePercent)
+      ? await this.finance.calculateSettlement(nextSettlementSources, nextPricePercent)
       : (refreshProcedures || productsChanged || programChanged || repriceUnpaidVisit)
-        ? this.finance.repriceSettlement(nextSettlementSources, currentSettlement, nextPricePercent)
+        ? await this.finance.repriceSettlement(nextSettlementSources, currentSettlement, nextPricePercent)
         : null;
 
     const { finance: _financeProjection, ...currentRecord } = current;
