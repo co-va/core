@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -253,4 +253,92 @@ export async function planProfessionalDepositFunding(
   if (![principalBalance, benefitBalance, balance].every(validMoney) ||
     (mode === 'add' ? status !== 'active' : status !== undefined)) throw unavailable();
   return { initialAmount, principalBalance, benefitBalance, balance, ...(status === 'active' ? { status } : {}) };
+}
+
+function safeTimestamp(value: unknown) {
+  if (!value) return '';
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isFinite(date.getTime()) ? date.toISOString() : '';
+}
+
+export async function planProfessionalDepositHistory(row: Row, ledger: Row[], withdrawal?: { amount: number; at: Date }) {
+  const depositId = text(row.depositId), terms = obj(row.terms);
+  const links = new Map<string,string>(), originalIds = new Map<string,string>();
+  const alias = (idValue: unknown) => {
+    const id = text(idValue);
+    if (!id) return '';
+    let ref = links.get(id);
+    if (!ref) {
+      ref = 'o' + links.size;
+      links.set(id, ref);
+      originalIds.set(ref,id);
+    }
+    return ref;
+  };
+  const same = (value: unknown) => Boolean(depositId) && text(value) === depositId;
+  const redactDeposit = (value: unknown) => same(value) ? 'd0' : '';
+  const allocationId = (row: Row) => row.depositId ?? row.sourceId ?? row.id;
+  const facts = (op: Row) => obj(op.data);
+  const earlier = new Set(ledger.filter(op => {
+    if (op.kind !== 'payment') return false;
+    const data = facts(op);
+    return same(obj(data.depositDiscount).depositId) || same(obj(data.priceCondition).depositId)
+      || rows(data.depositAllocations).some(a => same(allocationId(a)));
+  }).map(op => text(op.operationId)).filter(Boolean));
+  const participates = (op: Row) => {
+    if (op.kind === 'deposit-funding' || op.kind === 'deposit-withdrawal') return op.sourceType === 'deposit' && same(op.sourceId);
+    if (op.kind === 'payment') return earlier.has(text(op.operationId));
+    if (op.kind === 'refund' && earlier.has(text(op.originalOperationId))) return true;
+    return ['payment','refund','deposit-import-spend'].includes(op.kind) &&
+      rows(facts(op).depositAllocations).some(a => same(allocationId(a)));
+  };
+  const operations = safeKind(terms.benefitType) !== 'discount' ? [] : ledger.filter(participates).map(op => {
+    const data = facts(op), discount = obj(data.depositDiscount), condition = obj(data.priceCondition), settlement = obj(data.settlement);
+    // Keep presence of a different deposit (d1) distinct from no assigned
+    // deposit, without sending its identity or linking it to this history.
+    const distinct = (value: unknown) => redactDeposit(value) || (text(value) ? 'd1' : '');
+    return {
+      operationId: alias(op.operationId), originalOperationId: alias(op.originalOperationId),
+      sourceId: redactDeposit(op.sourceId), sourceType: op.sourceType === 'deposit' ? 'deposit' : 'other',
+      kind: safeKind(op.kind), status: safeKind(op.status),
+      occurredAt: safeTimestamp(op.occurredAt), createdAt: safeTimestamp(op.createdAt),
+      data: {
+        amount: optionalNumber(data.amount), total: optionalNumber(data.total), serviceAmount: optionalNumber(data.serviceAmount),
+        depositAllocations: rows(data.depositAllocations).filter(a => same(allocationId(a))).map(a => ({ depositId:'d0', amount:num(a.amount) })),
+        depositDiscount: { depositId: distinct(discount.depositId), netAmount: optionalNumber(discount.netAmount), benefitAmount: optionalNumber(discount.benefitAmount) },
+        priceCondition: { depositId: distinct(condition.depositId), programType: safeKind(condition.programType), type: text(condition.type) ? 'present' : '' },
+        settlement: { planTotal: optionalNumber(settlement.planTotal), pricePercentTotal: optionalNumber(settlement.pricePercentTotal) },
+      },
+    };
+  });
+  const result = await calculate('deposit-history', {
+    row: { depositId:'d0', status: safeKind(row.status), terms: { benefitType:safeKind(terms.benefitType),
+      termMode:safeKind(terms.termMode), termStartDate:safeDay(terms.termStartDate), termEndDate:safeDay(terms.termEndDate) },
+      principalBalance:num(row.principalBalance), benefitBalance:num(row.benefitBalance), balance:num(row.balance) },
+    operations, withdrawal:withdrawal ? { amount:withdrawal.amount, day:safeDay(withdrawal.at) } : null,
+  });
+  if (!result) throw unavailable();
+  const q = obj(result.quote);
+  const { refundableAmount, conditionalBenefit, conditionalWrittenOff, benefitWrittenOff, balanceBefore,
+    realBalance, conditionalBenefitBalance, accountingComplete } = q;
+  if (![refundableAmount, conditionalBenefit, conditionalWrittenOff, benefitWrittenOff, balanceBefore].every(validMoney) ||
+    ![realBalance,conditionalBenefitBalance].every(value=>value === null || validMoney(value)) ||
+    typeof accountingComplete !== 'boolean') throw unavailable();
+  const projection = result.projection === null ? null : obj(result.projection);
+  const decode = (value:unknown) => {
+    if (!Array.isArray(value)) throw unavailable();
+    const decoded = new Map<string,Row>();
+    for (const pair of value) {
+      const id = Array.isArray(pair) && pair.length === 2 ? originalIds.get(pair[0]) : undefined;
+      if (!id || decoded.has(id) || !pair[1] || typeof pair[1] !== 'object') throw unavailable();
+      const entry = obj(pair[1]);
+      decoded.set(id, { ...entry, ...(entry.depositId === 'd0' ? { depositId } : {}) });
+    }
+    return decoded;
+  };
+  return {
+    quote: { refundableAmount, conditionalBenefit, conditionalWrittenOff, benefitWrittenOff, balanceBefore,
+      realBalance, conditionalBenefitBalance, accountingComplete },
+    projection: projection && { complete: projection.complete === true, entries: decode(projection.entries), balances: decode(projection.balances) },
+  };
 }
