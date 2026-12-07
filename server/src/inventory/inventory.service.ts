@@ -1,3 +1,4 @@
+import { planProfessionalPurchaseOrder } from './professional-purchase-order-plan';
 import { Prisma } from '@prisma/client';
 import { readProfessionalRecordStockFacts } from './professional-record-stock-facts';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
@@ -921,94 +922,76 @@ export class InventoryService {
 
   // Purchase orders are stored independently of movements. Only receiving one
   // paid order posts a canonical RECEIPT, inside the same database transaction.
-  private async preparePurchaseOrderLines(tx: Tx, tenantId: string, body: unknown, supplier: string = '') {
-    const rows = Array.isArray(body) ? body.map(objectValue) : [];
-    if (!rows.length || rows.length > 500) throw new BadRequestException('Выберите позиции заказа');
-    const ids = [...new Set(rows.map(row=>text(row.itemId)))];
-    if (ids.some(id=>!id)) throw new BadRequestException('В заказе не может быть пустых позиций');
-    const items = await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null}});
-    const byId = new Map((items as AnyRecord[]).map(row=>[row.itemId,row]));
-    if (byId.size !== ids.length) throw new BadRequestException('Не все позиции заказа найдены в складе');
-    const offers = await tx.inventorySupplierOffer.findMany({
-      where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},
-    });
-    const catalogIds = [...new Set((offers as AnyRecord[]).map(offer=>offer.catalogItemId).filter(Boolean))];
-    const catalog = catalogIds.length ? await tx.inventoryCounterpartyCatalogItem.findMany({
+  private async planPurchaseOrderStorageRows(tx: Tx, tenantId:string, body:unknown, supplier:string='') {
+    // Limit the payload, fetch tenant-scoped facts, and check references
+    // before storage. Supplier/price/pack selection belongs to Professional.
+    const input=Array.isArray(body)?body.map(row=>{
+      const value=objectValue(row);
+      return {itemId:text(value.itemId),offerId:value.offerId,sku:value.sku,barcode:value.barcode,
+        packages:value.packages,packPrice:value.packPrice};
+    }):[];
+    if(input.length>500)throw new BadRequestException('Слишком много позиций заказа.');
+    const ids=[...new Set(input.map(row=>row.itemId).filter(Boolean))].sort();
+    const items=ids.length?await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null},
+      select:{id:true,itemId:true,name:true,manufacturer:true,unit:true,packageQuantity:true,primaryOfferId:true,
+        sku:true,barcode:true,referencePrice:true,supplier:true},orderBy:{itemId:'asc'}}):[];
+    const itemById=new Map<string,string>(items.map((item:AnyRecord)=>[item.id,item.itemId]));
+    const active=itemById.size?await tx.inventorySupplierOffer.findMany({where:{tenantId,inventoryItemId:{in:[...itemById.keys()]},isActive:true},
+      select:{inventoryItemId:true,offerId:true,supplier:true,catalogItemId:true,supplierSku:true,listPrice:true,
+        actualPrice:true,discountPercent:true,agreementPriced:true,unitsPerOffer:true},orderBy:{offerId:'asc'}}):[];
+    const catalogIds=[...new Set<string>(active.map((offer:AnyRecord)=>text(offer.catalogItemId)).filter(Boolean))];
+    const catalog=catalogIds.length?await tx.inventoryCounterpartyCatalogItem.findMany({
       where:{tenantId,id:{in:catalogIds}},select:{id:true,barcode:true},
-    }) : [];
-    const barcodes = new Map((catalog as AnyRecord[]).map(row=>[row.id,text(row.barcode)]));
-    const normalize = (value: unknown)=>text(value).replace(/\s+/g,' ').toLocaleUpperCase('ru-RU');
-    const seen=new Set();
-    return rows.map((row,index)=>{
-      const item = byId.get(text(row.itemId)) as AnyRecord;
-      const packages = Number(row.packages);
-      if (!Number.isSafeInteger(packages) || packages<1 || packages>100000)
-        throw new BadRequestException('Количество упаковок должно быть целым положительным числом');
-      const unit = text(item.unit) || 'шт.';
-      const weighted = ['г','гр','гр.','грамм','граммы'].includes(unit.toLocaleLowerCase('ru-RU'));
-      const configuredSize = item.packageQuantity == null ? 0 : decimalNumber(item.packageQuantity);
-      const packageSize = configuredSize > 0 ? configuredSize : weighted ? 0 : 1;
-      const all = (offers as AnyRecord[]).filter(offer=>offer.inventoryItemId===item.id);
-      const eligible = all.filter(offer=>!supplier || normalize(offer.supplier)===normalize(supplier));
-      const requestedOffer = text(row.offerId);
-      const sku = text(row.sku ?? item.sku), barcode = text(row.barcode ?? item.barcode);
-      const exact = eligible.filter(offer=>
-        (!sku || normalize(offer.supplierSku)===normalize(sku)) &&
-        (!barcode || normalize(barcodes.get(offer.catalogItemId))===normalize(barcode)) &&
-        !!(sku || barcode));
-      const primary = eligible.find(offer=>offer.offerId===item.primaryOfferId);
-      const offer = requestedOffer
-        ? eligible.find(offer=>offer.offerId===requestedOffer)
-        : exact.length===1 ? exact[0]
-          : eligible.length===1 ? eligible[0]
-            : !supplier ? primary : undefined;
-      if (requestedOffer && !offer)
-        throw new BadRequestException('Поставщик не соответствует позиции: '+text(item.name));
-      const key=JSON.stringify([item.itemId,offer?.offerId || '']);
-      if (seen.has(key) || (!offer && rows.filter(value=>text(value.itemId)===item.itemId).length>1))
-        throw new BadRequestException('В заказе повторяется одно предложение: '+text(item.name));
-      seen.add(key);
-      const offeredUnitCost = offer ? supplierOfferUnitPrice(offer) : null;
-      const offeredPrice = offer ? effectiveSupplierOfferPrice(offer) : null;
-      const suggestedPrice = offer
-        ? offeredUnitCost != null && packageSize>0 ? offeredUnitCost*packageSize : offeredPrice ?? 0
-        : eligible.length || (supplier && (all.length || item.primaryOfferId || (item.supplier && normalize(item.supplier)!==normalize(supplier))))
-          ? 0 : item.referencePrice == null ? 0 : decimalNumber(item.referencePrice);
-      const price = row.packPrice == null || row.packPrice === '' || Number(row.packPrice)===0
-        ? suggestedPrice : Number(String(row.packPrice).replace(',','.'));
-      if (!Number.isFinite(price) || price<0 || price>100000000)
-        throw new BadRequestException('Проверьте цену упаковки: '+text(item.name));
-      const savedSku = offer ? text(offer.supplierSku) || sku : sku;
-      const savedBarcode = offer
-        ? text(barcodes.get(offer.catalogItemId)) || (normalize(savedSku)===normalize(item.sku) ? text(item.barcode) : '')
-        : barcode;
-      return {
-        tenantId,itemId:item.itemId,name:text(item.name),manufacturer:text(item.manufacturer),unit,packageSize,
-        packages,packPrice:Math.round(price*100)/100,offerId:offer?.offerId || '',
-        sku:savedSku,barcode:savedBarcode,position:index,
-      };
+    }):[];
+    const barcodes=new Map<string,string>(catalog.map((row:AnyRecord)=>[row.id,text(row.barcode)]));
+    const offers=active.map(({inventoryItemId,catalogItemId,...offer}:AnyRecord)=>({
+      ...offer,itemId:itemById.get(inventoryItemId),catalogBarcode:barcodes.get(catalogItemId)||'',
+    }));
+    const rows=await planProfessionalPurchaseOrder('lines',{lines:input,items:items.map(({id,...item}:AnyRecord)=>item),offers,supplier});
+    if(!Array.isArray(rows)||rows.length!==input.length)throw new BadRequestException('Неполный план заказа.');
+    const activeOffers=new Map<string,string>(offers.map((offer:AnyRecord)=>[offer.offerId,offer.itemId]));
+    return rows.map((row:AnyRecord,position:number)=>{
+      if(!row||row.itemId!==input[position].itemId||![...itemById.values()].includes(row.itemId)||
+        row.position!==position||(row.offerId&&activeOffers.get(row.offerId)!==row.itemId)||
+        typeof row.name!=='string'||typeof row.manufacturer!=='string'||typeof row.unit!=='string'||
+        typeof row.sku!=='string'||typeof row.barcode!=='string'||typeof row.offerId!=='string'||
+        !Number.isSafeInteger(row.packages)||row.packages<1||row.packages>100000||
+        !Number.isFinite(row.packPrice)||row.packPrice<0||row.packPrice>100000000||
+        !Number.isFinite(row.packageSize)||row.packageSize<0)
+        throw new BadRequestException('Некорректный план позиции заказа.');
+      const {itemId,name,manufacturer,unit,packageSize,packages,packPrice,offerId,sku,barcode}=row;
+      return {tenantId,itemId,name,manufacturer,unit,packageSize,packages,packPrice,offerId,sku,barcode,position};
     });
+  }
+
+  private async planPurchaseOrderSupplier(tx:Tx,tenantId:string,id:string){
+    const companies=await tx.inventoryCounterparty.findMany({where:{tenantId,archivedAt:null},
+      select:{id:true,name:true},orderBy:{id:'asc'}});
+    const plan=await planProfessionalPurchaseOrder('supplier',{companies,id});
+    const result=companies.find((row:{id:string;name:string})=>row.id===id);
+    if(!plan||plan.id!==id||!result||result.name!==plan.supplier)throw new BadRequestException('Некорректный контрагент.');
+    return result.name;
   }
 
   async createPurchaseOrder(tenantId: string, body: unknown) {
     const raw = objectValue(body);
     const orderId = randomUUID();
     await this.prisma.$transaction(async (tx: Tx) => {
-      const lines = await this.preparePurchaseOrderLines(tx, tenantId, raw.lines, optionalText(raw.supplier));
+      const lines = await this.planPurchaseOrderStorageRows(tx, tenantId, raw.lines, optionalText(raw.supplier));
       await tx.inventoryPurchaseOrder.create({
         data: {
           tenantId, orderId, supplier: optionalText(raw.supplier), note: optionalText(raw.note),
           lines: { create: lines },
         },
       });
-    });
+    },{timeout:12000});
     return this.snapshot(tenantId);
   }
 
   async updatePurchaseOrder(tenantId: string, orderId: string, body: unknown) {
     const raw = objectValue(body);
     await this.prisma.$transaction(async (tx: Tx) => {
-      const lines = await this.preparePurchaseOrderLines(tx, tenantId, raw.lines, optionalText(raw.supplier));
+      const lines = await this.planPurchaseOrderStorageRows(tx, tenantId, raw.lines, optionalText(raw.supplier));
       const claimed = await tx.inventoryPurchaseOrder.updateMany({
         where: { tenantId, orderId, status: 'formed' },
         data: { supplier: optionalText(raw.supplier), note: optionalText(raw.note) },
@@ -1026,7 +1009,7 @@ export class InventoryService {
       await tx.inventoryPurchaseOrderLine.createMany({
         data: lines.map(line => ({ ...line, purchaseOrderId: order.id })),
       });
-    });
+    },{timeout:12000});
     return this.snapshot(tenantId);
   }
 
@@ -1035,22 +1018,13 @@ export class InventoryService {
     const id = text(objectValue(body).counterpartyId);
     if (!id) throw new BadRequestException('Выберите контрагента');
     await this.prisma.$transaction(async (tx: Tx) => {
-      const company = await tx.inventoryCounterparty.findFirst({
-        where: { tenantId, id, archivedAt: null },
-      });
-      if (!company) throw new BadRequestException('Контрагент не найден');
-      const normalize = (value: string) => value.trim().replace(/\s+/g, ' ').toLocaleLowerCase('ru-RU');
-      const companies = await tx.inventoryCounterparty.findMany({
-        where: { tenantId, archivedAt: null }, select: { id: true, name: true },
-      });
-      if (companies.filter((row: { name: string }) => normalize(row.name) === normalize(company.name)).length !== 1)
-        throw new BadRequestException('У контрагентов одинаковые названия. Уточните название.');
+      const supplier=await this.planPurchaseOrderSupplier(tx,tenantId,id);
       const changed = await tx.inventoryPurchaseOrder.updateMany({
         where: { tenantId, orderId, status: 'formed' },
-        data: { supplier: company.name },
+        data: { supplier },
       });
       if (changed.count !== 1) throw new BadRequestException('Контрагента можно изменить только до оплаты заказа');
-    });
+    },{timeout:12000});
     return this.snapshot(tenantId);
   }
 
@@ -2007,17 +1981,9 @@ export class InventoryService {
         throw new BadRequestException('Заказ изменился или уже получен. Обновите его.');
       let supplier=text(order.supplier);
       const counterpartyId=text(raw.counterpartyId);
-      if(counterpartyId) {
-        const company=await tx.inventoryCounterparty.findFirst({where:{tenantId,id:counterpartyId,archivedAt:null}});
-        if(!company) throw new BadRequestException('Контрагент не найден.');
-        const companies=await tx.inventoryCounterparty.findMany({where:{tenantId,archivedAt:null},select:{name:true}});
-        const key=(value:unknown)=>text(value).replace(/\s+/g,' ').toLocaleLowerCase('ru-RU');
-        if(companies.filter((value:AnyRecord)=>key(value.name)===key(company.name)).length!==1)
-          throw new BadRequestException('Уточните наименование контрагента.');
-        supplier=company.name;
-      }
+      if(counterpartyId) supplier=await this.planPurchaseOrderSupplier(tx,tenantId,counterpartyId);
       if(!supplier) throw new BadRequestException('Выберите контрагента.');
-      const lines=await this.preparePurchaseOrderLines(tx,tenantId,raw.lines,supplier);
+      const lines=await this.planPurchaseOrderStorageRows(tx,tenantId,raw.lines,supplier);
       const note=raw.note==null?order.note:optionalText(raw.note);
       await this.finance.correctInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,order.financeOperationId,orderId,
         lines.map(line=>({name:line.name,packages:line.packages,packPrice:line.packPrice})),
