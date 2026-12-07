@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -422,4 +422,33 @@ export async function planProfessionalReverseEntries<T extends { direction: stri
     byRef.delete(row.ref);
     return { original, direction:row.direction as 'IN'|'OUT', economicType:'REVERSAL' };
   });
+}
+
+export async function planProfessionalCanonicalSettlement(value: unknown, pricePercent: number) {
+  const identities = new Map<string,{ sourceType:string; sourceId:string; name:string }>();
+  const items = rows(obj(value).items).map((row, i) => {
+    const ref = 'i' + i, sourceType = text(row.sourceType) || 'procedure';
+    identities.set(ref, { sourceType, sourceId:text(row.sourceId ?? row.id), name:text(row.name) });
+    return { ref, kind:['procedure','product'].includes(sourceType) ? sourceType : 'other',
+      price:num(row.price ?? row.cost),
+      correctionMode:['percent','money','none'].includes(text(row.correctionMode)) ? text(row.correctionMode) : 'none',
+      correctionPercent:num(row.correctionPercent), correctionMoney:num(row.correctionMoney) };
+  });
+  const result = await calculate('canonical-settlement', { items, pricePercent });
+  if (!result || !Array.isArray(result.items) || result.items.length !== items.length) throw unavailable();
+  const stored = result.items.map(value => {
+    const item = obj(value), identity = identities.get(item.ref);
+    if (!identity || ![item.price,item.correctionMoney,item.correctedPrice,item.pricePercentMoney,item.planAmount].every(validMoney) ||
+      ![item.pricePercent,item.correctionPercent].every(v=>typeof v==='number' && Number.isFinite(v) && v>=0 && v<=100) ||
+      !['percent','money','none'].includes(item.correctionMode)) throw unavailable();
+    identities.delete(item.ref);
+    return { ...identity, price:item.price, correctionMode:item.correctionMode, correctionPercent:item.correctionPercent,
+      correctionMoney:item.correctionMoney, correctedPrice:item.correctedPrice, pricePercent:item.pricePercent,
+      pricePercentMoney:item.pricePercentMoney, planAmount:item.planAmount };
+  });
+  const { serviceTotal, correctionTotal, pricePercentTotal, planTotal } = result;
+  if (![serviceTotal,correctionTotal,pricePercentTotal,planTotal].every(validMoney) ||
+    !(result.pricePercent === null || typeof result.pricePercent === 'number' && Number.isFinite(result.pricePercent) &&
+      result.pricePercent >= 0 && result.pricePercent <= 100)) throw unavailable();
+  return { items:stored, serviceTotal, correctionTotal, pricePercentTotal, planTotal, pricePercent:result.pricePercent };
 }
