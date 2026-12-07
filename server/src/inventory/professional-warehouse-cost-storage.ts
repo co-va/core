@@ -93,3 +93,16 @@ export async function readProfessionalWarehouseRate(tx:Prisma.TransactionClient,
     throw new BadRequestException('Некорректная себестоимость.');
   return plan.unitCost as number|null;
 }
+
+export async function flushProfessionalWarehouseCosts(tx:Prisma.TransactionClient,tenantId:string,itemIds:string[],limit=20) {
+  const pending=await tx.inventoryCostRefresh.findMany({
+    where:{tenantId,...(itemIds.length?{inventoryItemId:{in:itemIds}}:{})},
+    orderBy:[{queuedAt:'asc'},{inventoryItemId:'asc'}],take:limit,
+  });
+  // Lock the material facts before removal; later writes can mark a higher
+  // generation and won’t be accidentally acknowledged by this request.
+  for(const entry of pending){
+    await refreshProfessionalWarehouseCost(tx,tenantId,entry.inventoryItemId);
+    await tx.inventoryCostRefresh.deleteMany({where:{tenantId,inventoryItemId:entry.inventoryItemId,generation:entry.generation}});
+  }
+}

@@ -1221,6 +1221,15 @@ model InventoryCounterparty {
   priceLists InventoryCounterpartyPriceList[]
   @@index([tenantId, archivedAt, name])
 }
+model InventoryCostRefresh {
+  tenantId        String
+  inventoryItemId String
+  generation      Int      @default(1)
+  queuedAt        DateTime @default(now()) @db.Timestamp(3)
+  @@id([tenantId,inventoryItemId])
+  @@index([tenantId,queuedAt])
+}
+
 model InventoryUnitCostPeriod {
   id                String @id @default(cuid())
   tenantId          String
