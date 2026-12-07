@@ -18,7 +18,7 @@ import {
   syncPersonalAccountDebt,
 } from '../loyalty/personal-account-state';
 import { FinanceService } from './finance.service';
-import {
+import { planProfessionalCashComponents,
   planProfessionalDepositDiscountPayment,
   planProfessionalDepositDiscountRefund,
   planProfessionalPaymentFunding,
@@ -26,7 +26,6 @@ import {
   planProfessionalSettlementExecution,
   planProfessionalCanonicalSettlement,
 } from './professional-payment-plan';
-import { splitCashByComponent } from './position-movements';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
 
 type JsonObject = Record<string, any>;
@@ -83,11 +82,6 @@ function personKey(value: unknown) {
 }
 
 
-function splitCashComponents(allocations: JsonObject[], serviceAmount: number, tips: number) {
-  const entries=splitCashByComponent(allocations,serviceAmount,tips);
-  if(!entries)throw new BadRequestException('Сумма по кошелькам не совпадает с оплатой');
-  return entries;
-}
 
 @Injectable()
 export class PaymentSettlementService {
@@ -296,7 +290,7 @@ export class PaymentSettlementService {
         }
       }
       await this.saveSettlement(tx, tenantId, source, settlement);
-      const components = splitCashComponents(allocations, cashServiceAmount, tips);
+      const components = await planProfessionalCashComponents(allocations, cashServiceAmount, tips);
       await this.createOperation(tx, tenantId, {
         operationId,
         kind: 'payment',
