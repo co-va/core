@@ -88,7 +88,7 @@ jobs:
           root="$(mktemp -d)"
           export PROFESSIONAL_PAYMENT_TEST_ROOT="$root/professional"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 7f17e8d89780e10d73683ef95db2ece4a932ebf7
+          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 16c848bf7a74afc9104f6bd91aedce4877a7ebbd
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
           export PROFESSIONAL_BROWSER_TOOLS="$root/browser"
           mkdir -p "$PROFESSIONAL_BROWSER_TOOLS"

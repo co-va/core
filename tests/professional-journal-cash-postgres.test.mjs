@@ -299,6 +299,20 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     const drop=await sell(0);
     assert.equal(drop.status,200,await drop.clone().text());
     assert.equal((await drop.json()).settlement.planTotal,1200);
+
+    const uiStock={id:'visit-browser-stock',person:{key:personKey},date:visitDate,from:'12:00',to:'13:00',
+      procedures:[{id:procedureId,name:'Окрашивание',cost:1200}],
+      consumableTemplates:[{procedureId,groups:[{name:'Корни',items:[{itemId:stockId,unit:'г',quantity:10}]}]}]};
+    await db.record.create({data:{tenantId:tenant.id,recordId:uiStock.id,data:uiStock}});
+    const {verifyJournalStockBrowser}=await import('./professional-journal-stock-browser.mjs');
+    await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
+      professionalUrl:url.split('/finance/')[0],token,record:uiStock,item:{
+        itemId:stockId,name:'Краситель',unit:'г',receiptUnit:'шт.',grossWeight:100,tareWeight:15,
+      }});
+    const uiStockSaved=await db.record.findUniqueOrThrow({where:{tenantId_recordId:{tenantId:tenant.id,recordId:uiStock.id}}});
+    assert.equal(uiStockSaved.data.consumableTemplates[0].groups[0].items[0].quantity,11);
+    assert.equal(uiStockSaved.data.consumablesPosted,false);
+
     assert.deepEqual((await editDocs()).filter(l=>l.direction==='IN').map(l=>[Number(l.quantity),l.containerDelta]),[[170,2]]);
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
