@@ -1,3 +1,4 @@
+import { planProfessionalPurchaseOrder } from './professional-purchase-order-plan';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import ExcelJS from 'exceljs';
@@ -361,66 +362,65 @@ export class InventoryCounterpartyService {
     return companies.map(company=>{const latest=company.priceLists.find(list=>list.parserStatus==='READY');
       return {...company,priceLists:company.priceLists.map(list=>({...list,historicalOnly:list.parserStatus==='READY'&&list.id!==latest?.id}))};});
   }
+  private counterpartyFactInput(input:Record<string,unknown>){
+    const keys=['name','kind','contactName','phone','email','website','note','discountPercent'];
+    return Object.fromEntries(keys.filter(key=>Object.hasOwn(input||{},key)).map(key=>[key,input[key]]));
+  }
+  private readCounterpartyPlan(raw:unknown) {
+    const plan=raw&&typeof raw==='object'&&!Array.isArray(raw)?raw as Record<string,unknown>:null;
+    const allowed=['name','kind','contactName','phone','email','website','note','discountPercent'];
+    if(!plan||Object.keys(plan).some(key=>!allowed.includes(key))||
+      Object.entries(plan).some(([key,value])=>key==='discountPercent'
+        ? value!==null&&(!Number.isFinite(value)||Number(value)<0||Number(value)>100)
+        : typeof value!=='string'))throw new BadRequestException('Некорректные данные контрагента.');
+    return plan as Record<string,any>;
+  }
   async create(tenantId: string, input: Record<string, unknown>) {
     await this.requireAccess(tenantId);
-    const name = plain(input?.name).slice(0, 160);
-    if (!name) throw new BadRequestException('Укажите название контрагента');
-    const kinds = ['SUPPLIER','MANUFACTURER','DISTRIBUTOR','MARKETPLACE','STORE','OTHER'];
-    const kind = plain(input?.kind).toUpperCase() || 'SUPPLIER';
-    if (!kinds.includes(kind)) throw new BadRequestException('Неизвестный тип контрагента');
-    return this.prisma.inventoryCounterparty.create({ data: { tenantId, name, kind,
-      contactName: plain(input?.contactName).slice(0, 160),
-      phone: plain(input?.phone).slice(0, 100), email: plain(input?.email).slice(0, 254),
-      website: plain(input?.website).slice(0, 500), note: plain(input?.note).slice(0, 2000),
-      discountPercent: this.discount(input?.discountPercent) } });
+    const plan=this.readCounterpartyPlan(await planProfessionalPurchaseOrder('counterparty-card',{mode:'create',input:this.counterpartyFactInput(input)}));
+    return this.prisma.inventoryCounterparty.create({data:{
+      tenantId,name:plan.name,kind:plan.kind,contactName:plan.contactName,phone:plan.phone,
+      email:plan.email,website:plan.website,note:plan.note,discountPercent:plan.discountPercent,
+    }});
   }
   async update(tenantId: string, id: string, input: Record<string, unknown>) {
     await this.requireAccess(tenantId);
-    await this.company(tenantId, id);
-    const allowed = ['name','kind','contactName','phone','email','website','note'] as const;
-    const changes: Record<string, any> = {};
-    for (const key of allowed) if (Object.prototype.hasOwnProperty.call(input || {}, key)) {
-      changes[key] = plain(input[key]).slice(0, key === 'note' ? 2000 : key === 'website' ? 500 : 254);
+    await this.company(tenantId,id);
+    const plan=this.readCounterpartyPlan(await planProfessionalPurchaseOrder('counterparty-card',{mode:'update',input:this.counterpartyFactInput(input)}));
+    if(!Object.hasOwn(plan,'discountPercent')){
+      await this.prisma.inventoryCounterparty.updateMany({where:{tenantId,id,archivedAt:null},data:plan});
+      return this.company(tenantId,id);
     }
-    if ('name' in changes && !changes.name) throw new BadRequestException('Название не может быть пустым');
-    if ('kind' in changes) {
-      changes.kind = changes.kind.toUpperCase();
-      if (!['SUPPLIER','MANUFACTURER','DISTRIBUTOR','MARKETPLACE','STORE','OTHER'].includes(changes.kind)) throw new BadRequestException('Неизвестный тип');
-    }
-    if (Object.prototype.hasOwnProperty.call(input || {}, 'discountPercent')) {
-      changes.discountPercent = this.discount(input.discountPercent);
-    }
-    if (!Object.prototype.hasOwnProperty.call(changes, 'discountPercent')) {
-      await this.prisma.inventoryCounterparty.updateMany({ where: { tenantId, id, archivedAt: null }, data: changes });
-      return this.company(tenantId, id);
-    }
-    // An agreement change affects future offers, not already-paid invoices or receipts.
-    await this.prisma.$transaction(async tx => {
+    await this.prisma.$transaction(async tx=>{
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}),hashtext(${id}))) AS guard`;
-      await tx.inventoryCounterparty.updateMany({ where: { tenantId, id, archivedAt: null }, data: changes });
-      const latest = await tx.inventoryCounterpartyPriceList.findFirst({
-        where: { tenantId, counterpartyId: id, parserStatus: 'READY' },
-        orderBy: catalogDateOrder, select: { id: true },
+      await tx.inventoryCounterparty.updateMany({where:{tenantId,id,archivedAt:null},data:plan});
+      const lists=await tx.inventoryCounterpartyPriceList.findMany({
+        where:{tenantId,counterpartyId:id},select:{id:true,parserStatus:true,effectiveFrom:true,revision:true},
       });
-      if (!latest) return;
-      const rows = await tx.inventoryCounterpartyCatalogItem.findMany({
-        where: { tenantId, priceListId: latest.id, excludedAt: null },
-        select: { id: true, discountPercent: true },
+      const selected=await planProfessionalPurchaseOrder('counterparty-price-list',{lists});
+      if(selected.id===null)return;
+      if(!lists.some(row=>row.id===selected.id))throw new BadRequestException('Прайс не относится к контрагенту.');
+      const rows=await tx.inventoryCounterpartyCatalogItem.findMany({
+        where:{tenantId,priceListId:selected.id,excludedAt:null},select:{id:true,discountPercent:true},
       });
-      const grouped = new Map<number, string[]>();
-      for (const row of rows) {
-        const applied = this.appliedDiscount(row, changes.discountPercent);
-        const ids = grouped.get(applied) || [];
-        ids.push(row.id); grouped.set(applied, ids);
+      for(let offset=0;offset<rows.length;offset+=500){
+        const batch=rows.slice(offset,offset+500);
+        const groups=await planProfessionalPurchaseOrder('counterparty-discounts',{rows:batch,agreement:plan.discountPercent});
+        if(!Array.isArray(groups))throw new BadRequestException('Некорректный план скидок.');
+        const pending=new Set(batch.map(row=>row.id));
+        for(const group of groups){
+          if(!group||!Number.isFinite(group.discountPercent)||group.discountPercent<0||group.discountPercent>100||
+            !Array.isArray(group.ids)||!group.ids.every((id:string)=>pending.delete(id)))
+            throw new BadRequestException('Некорректный план скидок.');
+          await tx.inventorySupplierOffer.updateMany({
+            where:{tenantId,counterpartyId:id,isActive:true,catalogItemId:{in:group.ids}},
+            data:{discountPercent:group.discountPercent,agreementPriced:true},
+          });
+        }
+        if(pending.size)throw new BadRequestException('Неполный план скидок.');
       }
-      for (const [discountPercent, ids] of grouped) {
-        await tx.inventorySupplierOffer.updateMany({
-          where: { tenantId, counterpartyId: id, isActive: true, catalogItemId: { in: ids } },
-          data: { discountPercent, agreementPriced: true },
-        });
-      }
-    }, { timeout: 60000 });
-    return this.company(tenantId, id);
+    },{timeout:60000});
+    return this.company(tenantId,id);
   }
   async template(tenantId: string) {
     await this.requireAccess(tenantId);
