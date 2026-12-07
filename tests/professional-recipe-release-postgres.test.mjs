@@ -14,12 +14,13 @@ const u=new URL(process.env.DATABASE_URL);
 assert.equal(u.hostname,'127.0.0.1');
 assert.equal(u.port,'54329');
 assert.equal(u.pathname,'/book_staging');
+const bridgeFirst=process.env.CORE_RECIPE_LEGACY==='present';
 for(const [file,removed] of [
   ['server/src/record/record.service.ts','async saveConsumables('],
   ['server/src/inventory/inventory.service.ts','syncRecordConsumptionInTx('],
   ['server/src/finance/payment-settlement.service.ts','syncRecordConsumptionInTx('],
   ['server/src/business-state/business-state.controller.ts',"@Put('records/:recordId/consumables')"],
-])assert.equal(readFileSync(join(root,file),'utf8').includes(removed),false,removed);
+])assert.equal(readFileSync(join(root,file),'utf8').includes(removed),bridgeFirst,removed);
 const require=createRequire(join(root,'server/package.json'));
 const {PrismaService}=require('./dist/prisma.service.js');
 const {InventoryService}=require('./dist/inventory/inventory.service.js');
@@ -30,14 +31,14 @@ const {ProfessionalRecordStockController}=require('./dist/finance/professional-r
 const {JwtAuthGuard}=require('./dist/auth/jwt-auth.guard.js');
 const {Module}=require('@nestjs/common'),{NestFactory}=require('@nestjs/core'),{JwtModule,JwtService}=require('@nestjs/jwt');
 
-test('narrow release after physical Core removal: native Journal, payment, stock edit and deletion',async()=>{
+test('narrow release: selected new owner works before and after the physical Core removal',async()=>{
   const key=randomUUID();
   process.env.INTERNAL_PROFESSIONAL_STOCK_KEY=key;
   class Fixture {}
   Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[ProfessionalRecordStockController],
     providers:[PrismaService,JwtAuthGuard,
       {provide:InventoryService,inject:[PrismaService],useFactory:db=>new InventoryService(db,new FinanceService(db,null),new InventoryCriteriaService(db))},
-      {provide:PaymentSettlementService,inject:[PrismaService],useFactory:db=>new PaymentSettlementService(db,new FinanceService(db,null))},
+      {provide:PaymentSettlementService,inject:[PrismaService,InventoryService],useFactory:(db,inventory)=>new PaymentSettlementService(db,new FinanceService(db,null),inventory)},
     ]})(Fixture);
   const api=await NestFactory.create(Fixture,{logger:false,abortOnError:false});
   let professional;

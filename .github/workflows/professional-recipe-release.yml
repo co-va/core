@@ -12,6 +12,14 @@ jobs:
   paired-recipe-only:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - core: 4c4c766773b867e7c552fb56eb0db9f57ccf4077
+            legacy: present
+          - core: 762144040f9012a3e07e90147099e20f8e23e3aa
+            legacy: removed
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,8 +30,8 @@ jobs:
         run: |
           set -euo pipefail
           root="$(mktemp -d)"
-          git fetch --no-tags --depth=1 origin b05c7775f992a1d5d8710914e54f9e90390532ce
-          git worktree add --detach "$root/core" b05c7775f992a1d5d8710914e54f9e90390532ce
+          git fetch --no-tags --depth=1 origin ${{ matrix.core }}
+          git worktree add --detach "$root/core" ${{ matrix.core }}
           git init -q "$root/professional"
           git -C "$root/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 0d766dd8e35a92570922752f4b3facacb13c6a33
           git -C "$root/professional" checkout --detach -q FETCH_HEAD
@@ -32,6 +40,8 @@ jobs:
           echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$root/professional" >> "$GITHUB_ENV"
           echo "PROFESSIONAL_BROWSER_TOOLS=$root/browser" >> "$GITHUB_ENV"
       - name: Compile Core and run Chromium with isolated PostgreSQL
+        env:
+          CORE_RECIPE_LEGACY: ${{ matrix.legacy }}
         shell: bash
         run: |
           set -euo pipefail
