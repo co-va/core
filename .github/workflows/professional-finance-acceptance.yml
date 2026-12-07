@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: 192c6c5e4c8d76964fefff45377d2f45734209a2
+      PROFESSIONAL_CANDIDATE_SHA: 5237343587d21aefe1025d6f6a05c757f8ab7f94
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -52,6 +52,7 @@ jobs:
           node scripts/ci/professional-deposit-lifecycle-smoke.mjs
           node scripts/ci/professional-deposit-funding-lifecycle-smoke.mjs
           node scripts/ci/professional-deposit-history-smoke.mjs
+          node scripts/ci/professional-deposit-display-smoke.mjs
           node scripts/ci/professional-personal-account-smoke.mjs
           node scripts/ci/professional-settlement-execution-smoke.mjs
           node scripts/ci/professional-operation-change-smoke.mjs

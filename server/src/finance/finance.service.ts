@@ -18,7 +18,6 @@ import {
   expireDepositInstances,
   depositBenefitRate,
   paymentDepositDiscountId,
-  depositTermActiveAt,
   restoreDepositAllocations,
   reconsumeDepositAllocations,
 } from '../loyalty/deposit-state';
@@ -422,44 +421,6 @@ export class FinanceService {
       fundedAt: row.fundedAt.toISOString(),
       fundingOperationId: row.fundingOperationId,
     };
-  }
-
-  private async validateDepositAllocationsWith(
-    db: Db,
-    tenantId: string,
-    values: JsonObject[],
-    expectedPersonKey: string,
-    occurredAt: Date,
-    excludeOperationId = '',
-  ) {
-    const allocations = depositAllocationsValue(values);
-    const seen = new Set<string>();
-    const excluded = excludeOperationId
-      ? await db.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: excludeOperationId } } })
-      : null;
-
-    for (const allocation of allocations) {
-      if (seen.has(allocation.depositId)) throw new BadRequestException('Один депозит нельзя указать дважды');
-      seen.add(allocation.depositId);
-      const deposit = await this.canonicalDepositWith(db, tenantId, allocation.depositId);
-      if (expectedPersonKey && personKey(deposit.person) !== expectedPersonKey) throw new BadRequestException('Депозит принадлежит другому человеку');
-      if (!depositTermActiveAt(deposit.terms, occurredAt)) throw new BadRequestException(`Срок депозита «${deposit.programName || 'Депозит'}» завершён`);
-      if (deposit.status !== 'active' && !(excluded && deposit.status === 'closed')) {
-        throw new BadRequestException(`Депозит «${deposit.programName || 'Депозит'}» недоступен для оплаты`);
-      }
-
-      let available = deposit.balance;
-      if (excluded?.kind === 'payment' && excluded.status === 'completed') {
-        const previousAllocation = depositAllocationsValue(objectValue(excluded.data).depositAllocations)
-          .filter((entry) => entry.depositId === allocation.depositId)
-          .reduce((sum, entry) => sum + entry.amount, 0);
-        available = Math.max(0, money(available + previousAllocation));
-      }
-
-      if (allocation.amount > available + 0.009) throw new BadRequestException(`На депозите «${deposit.programName || 'Депозит'}» недостаточно средств`);
-      allocation.name = allocation.name || `${deposit.programName || 'Депозит'} · остаток ${available}`;
-    }
-    return allocations;
   }
 
   async listDeposits(tenantId: string, personId = '') {

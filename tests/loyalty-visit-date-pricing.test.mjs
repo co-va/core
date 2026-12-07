@@ -9,18 +9,9 @@ const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf
 const price = read('server/src/loyalty/price-condition.ts');
 const record = read('server/src/record/record.service.ts');
 const payment = read('server/src/finance/payment-settlement.service.ts');
-const depositState = read('server/src/loyalty/deposit-state.ts');
 
 const priceSource = price.slice(price.indexOf('function objectValue(')).replaceAll('export ', '');
 assert.ok(priceSource.includes('function visitDatePriceMoment('));
-const depositSource = depositState.slice(
-  depositState.indexOf('function objectValue('),
-  depositState.indexOf('export function depositPersonKey('),
-).replaceAll('export ', '');
-
-const depositRules = runInNewContext(
-  stripTypeScriptTypes(depositSource, { mode: 'strip' }) + '\n({ depositTermActiveAt })',
-);
 const rows = [{
   personKey: 'person-1', depositId: 'deposit-1', status: 'active',
   terms: { termMode: 'dated', termStartDate: '2026-11-01', termEndDate: '2026-11-30',

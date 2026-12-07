@@ -1,4 +1,4 @@
-import { mapProfessionalDepositPlans, planProfessionalDepositFunding, planProfessionalDepositHistory, planProfessionalDepositNet } from '../finance/professional-payment-plan';
+import { mapProfessionalDepositPlans, planProfessionalDepositFunding, planProfessionalDepositHistory, planProfessionalDepositNet, planProfessionalDepositDisplay } from '../finance/professional-payment-plan';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
@@ -6,8 +6,6 @@ import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
 import {
   depositBenefitMode,
-  depositBenefitRate,
-  depositTermActiveAt,
   expireDepositInstances,
 } from './deposit-state';
 
@@ -65,24 +63,6 @@ function requiredOccurredAt(value: unknown) {
   return date;
 }
 
-function depositAllocations(value: unknown) {
-  return arrayValue(value)
-    .map((entry) => {
-      const row = objectValue(entry);
-      return {
-        depositId: text(row.depositId ?? row.sourceId ?? row.id),
-        amount: money(row.amount),
-      };
-    })
-    .filter((entry) => entry.depositId && entry.amount > 0);
-}
-
-function allocationFor(value: unknown, depositId: string) {
-  return money(depositAllocations(value)
-    .filter((entry) => entry.depositId === depositId)
-    .reduce((sum, entry) => sum + entry.amount, 0));
-}
-
 @Injectable()
 export class DepositService {
   constructor(
@@ -129,112 +109,35 @@ export class DepositService {
     });
   }
 
-  private history(row: DepositRow, operations: any[], discountAccounting: Awaited<ReturnType<typeof planProfessionalDepositHistory>>['projection']): JsonObject[] {
-    const id = row.depositId;
-    const terms = objectValue(row.terms);
-    const mode = depositBenefitMode(terms);
-    const rate = depositBenefitRate(terms);
-    const items: JsonObject[] = [];
-    for (const operation of operations) {
-      if (!operation || operation.status !== 'completed') continue;
-      const data = objectValue(operation.data);
-      const occurredAt = operation.occurredAt instanceof Date ? operation.occurredAt : new Date(operation.occurredAt);
-      const meta = {
-        occurredAt: occurredAt.toISOString(),
-        recordedAt: operation.createdAt instanceof Date ? operation.createdAt.toISOString() : '',
-        status: operation.status,
-        origin: text(operation.origin) || 'application',
-        importBatchId: text(operation.importBatchId),
-        externalOperationId: text(operation.externalOperationId),
-        sourceRow: Number(operation.sourceRow || 0),
-        walletResolution: text(operation.walletResolution) || 'resolved',
-        reconciliationStatus: text(operation.reconciliationStatus) || 'not_applicable',
-        recordId: text(operation.linkedRecordId) ||
-          (operation.sourceType === 'record' ? text(operation.sourceId) : ''),
-        description: text(data.description || data.note),
-        source: { type: operation.sourceType, id: operation.sourceId },
-      };
-      if (operation.kind === 'deposit-funding' && operation.sourceType === 'deposit' && operation.sourceId === id) {
-        const amount = money(data.amount ?? data.total);
-        if (amount > 0) items.push({ ...meta, operationId: operation.operationId,
-          kind: 'deposit-funding', amount, direction: 'IN',
-          walletId: text(data.walletId), walletName: text(data.walletName),
-        });
-        if (mode === 'accrual' && rate > 0) {
-          const gain = money(amount * rate / 100);
-          if (gain > 0) items.push({ ...meta, operationId: operation.operationId + ':benefit',
-            kind: 'deposit-benefit', amount: gain, direction: 'IN',
-          });
-        }
-        continue;
-      }
-      if (operation.kind === 'deposit-withdrawal' && operation.sourceType === 'deposit' && operation.sourceId === id) {
-        const amount = money(data.amount ?? data.total);
-        if (amount > 0) items.push({ ...meta, operationId: operation.operationId,
-          kind: 'deposit-withdrawal', amount, direction: 'OUT',
-          walletId: text(data.walletId), walletName: text(data.walletName),
-        });
-        continue;
-      }
-      if (operation.kind === 'deposit-import-spend' && operation.sourceType === 'deposit' && operation.sourceId === id) {
-        const amount = allocationFor(data.depositAllocations, id);
-        if (amount > 0) items.push({ ...meta, operationId: operation.operationId,
-          kind: 'deposit-import-spend', amount, direction: 'OUT',
-        });
-        continue;
-      }
-      if (operation.kind === 'payment' || operation.kind === 'refund') {
-        const amount = allocationFor(data.depositAllocations, id);
-        if (amount > 0) items.push({ ...meta, operationId: operation.operationId,
-          kind: operation.kind, amount, direction: operation.kind === 'refund' ? 'IN' : 'OUT',
-        });
-      }
-    }
-
-    // Display balances are derived from the canonical stream. Storing an immutable
-    // "balance after" column would go stale when an earlier payment is imported.
-    items.sort((a, b) => String(a.occurredAt).localeCompare(String(b.occurredAt)));
-    const byOperation = new Map(operations.map(op => [text(op.operationId), op]));
-    let principal = 0, bonus = 0, funded = 0;
-    const nominal = money(terms.amount);
-    const fixed = text(terms.amountMode) === 'fixed' && nominal > 0;
-    return items.map(item => {
-      const amount = money(item.amount);
-      const operation = byOperation.get(text(item.operationId).replace(/:benefit$/, ''));
-      const data = objectValue(operation?.data);
-      const components = arrayValue(data.depositAllocations)
-        .map(entry => objectValue(entry))
-        .find(entry => text(entry.depositId ?? entry.sourceId ?? entry.id) === id);
-      if (item.kind === 'deposit-funding') {
-        principal = money(principal + amount);
-        funded = money(funded + amount);
-      } else if (item.kind === 'deposit-benefit') {
-        // The separate benefit line owns this increment, not the preceding
-        // funding row: preserve the true balance after *each* history line.
-        bonus = money(bonus + amount);
-      } else if (item.kind === 'deposit-withdrawal') {
-        principal = 0;
-        bonus = 0;
-      } else if (item.kind === 'refund') {
-        const p = components?.principalAmount == null ? amount : money(components.principalAmount);
-        const b = components?.benefitAmount == null ? money(amount - p) : money(components.benefitAmount);
-        principal = money(principal + p);
-        bonus = money(bonus + b);
-      } else if (item.kind === 'payment' || item.kind === 'deposit-import-spend') {
-        const p = components?.principalAmount == null ? Math.min(principal, amount) : money(components.principalAmount);
-        const b = components?.benefitAmount == null ? money(amount - p) : money(components.benefitAmount);
-        principal = Math.max(0, money(principal - p));
-        bonus = Math.max(0, money(bonus - b));
-      }
-      const accounting = discountAccounting?.complete ? discountAccounting.entries.get(text(item.operationId)) : null;
-      const splitAfter = discountAccounting?.complete ? discountAccounting.balances.get(text(item.operationId)) : null;
-      return { ...item,
-        ...(accounting ? { grossAmount:accounting.grossAmount, benefitGranted:accounting.benefitGranted, benefitReversed:accounting.benefitReversed } : {}),
-        principalAfter: splitAfter ? splitAfter.realBalance : principal,
-        benefitAfter: splitAfter ? splitAfter.benefitBalance : bonus,
-        balanceAfter: money(principal + bonus),
-        fundedTotal: funded,
-        dueToFund: fixed ? Math.max(0, money(nominal - funded)) : null,
+  private history(
+    operations: any[],
+    calculated: Awaited<ReturnType<typeof planProfessionalDepositDisplay>>['history'],
+    discountAccounting: Awaited<ReturnType<typeof planProfessionalDepositHistory>>['projection'],
+  ): JsonObject[] {
+    const byOperation=new Map(operations.map(op=>[text(op.operationId),op]));
+    const complete=discountAccounting?.complete===true;
+    return calculated.map(line=>{
+      const op=byOperation.get(line.operationId);
+      if(!op)throw new NotFoundException('Операция депозита не найдена');
+      const data=objectValue(op.data);
+      const occurredAt=op.occurredAt instanceof Date?op.occurredAt:new Date(op.occurredAt);
+      const isBonus=line.kind==='deposit-benefit';
+      const hasWallet=['deposit-funding','deposit-withdrawal'].includes(line.kind);
+      const accounting=complete?discountAccounting.entries.get(line.operationId):null;
+      const split=complete?discountAccounting.balances.get(line.operationId):null;
+      return {...line,
+        operationId:isBonus?line.operationId+':benefit':line.operationId,
+        occurredAt:occurredAt.toISOString(),
+        recordedAt:op.createdAt instanceof Date?op.createdAt.toISOString():'',
+        status:op.status,origin:text(op.origin)||'application',
+        importBatchId:text(op.importBatchId),externalOperationId:text(op.externalOperationId),
+        sourceRow:Number(op.sourceRow||0),walletResolution:text(op.walletResolution)||'resolved',
+        reconciliationStatus:text(op.reconciliationStatus)||'not_applicable',
+        recordId:text(op.linkedRecordId)||(op.sourceType==='record'?text(op.sourceId):''),
+        description:text(data.description||data.note),source:{type:op.sourceType,id:op.sourceId},
+        ...(hasWallet?{walletId:text(data.walletId),walletName:text(data.walletName)}:{}),
+        ...(accounting?{grossAmount:accounting.grossAmount,benefitGranted:accounting.benefitGranted,benefitReversed:accounting.benefitReversed}:{}),
+        principalAfter:split?split.realBalance:line.principalAfter,benefitAfter:split?split.benefitBalance:line.benefitAfter,
       };
     });
   }
@@ -253,6 +156,7 @@ export class DepositService {
     const mode = depositBenefitMode(terms);
     const presentation = objectValue(terms.presentation);
     const { quote, projection } = await planProfessionalDepositHistory({ ...row, principalBalance, benefitBalance, balance }, operations);
+    const display = await planProfessionalDepositDisplay(row,operations,quote,asOf);
     return {
       depositId: row.depositId,
       programId: row.programId,
@@ -263,7 +167,7 @@ export class DepositService {
       fundedAmount: money(row.initialAmount),
       principalBalance,
       benefitBalance,
-      refundableAmount: row.status === 'active' && quote.accountingComplete ? quote.refundableAmount : 0,
+      refundableAmount: display.refundableAmount,
       conditionalBenefit: quote.conditionalBenefit,
       realBalance: quote.realBalance,
       conditionalBenefitBalance: quote.conditionalBenefitBalance,
@@ -273,18 +177,15 @@ export class DepositService {
       // Expired funds are visible but can only be spent by a historic visit
       // that was inside the original term and has a sufficient as-of balance.
       expiredUnusedAmount: row.status === 'expired' ? balance : 0,
-      ...(asOf ? { availableAt: ['active', 'expired'].includes(row.status)
-        && depositTermActiveAt(terms, asOf) && row.fundedAt <= asOf
-        ? (await planProfessionalDepositNet(row, operations, asOf)).available
-        : 0 } : {}),
+      ...(asOf ? { availableAt: display.availableAt } : {}),
       terms,
       benefitMode: mode,
-      discountPercent: mode === 'discount' && row.status === 'active' && depositTermActiveAt(terms, new Date()) ? depositBenefitRate(terms) : 0,
+      discountPercent: display.discountPercent,
       status: row.status,
-      canRefund: row.status === 'active' && quote.accountingComplete && quote.refundableAmount > 0.009 && depositTermActiveAt(terms, new Date()),
+      canRefund: display.canRefund,
       fundedAt: row.fundedAt.toISOString(),
       fundingOperationId: row.fundingOperationId,
-      history: this.history(row, operations, projection),
+      history: this.history(operations,display.history,projection),
     };
   }
 

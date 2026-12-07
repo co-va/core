@@ -52,18 +52,6 @@ export async function paymentDepositDiscountId(value: unknown) {
     (await planProfessionalDepositDiscountPayment(data.priceCondition,data.settlement,data.serviceAmount))?.depositId || '';
 }
 
-export function depositTermActiveAt(value: unknown, at: Date) {
-  const terms = objectValue(value);
-  const mode = text(terms.termMode).toLowerCase();
-  if (mode !== 'dated' && mode !== 'fixed') return true;
-  const day = at.toISOString().slice(0, 10);
-  const start = text(terms.termStartDate).slice(0, 10);
-  const end = text(terms.termEndDate).slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(end)) return false;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(start) && day < start) return false;
-  return day <= end;
-}
-
 export function depositPersonKey(value: unknown) {
   const person = objectValue(value);
   return text(person.key ?? person.personKey ?? person.id);

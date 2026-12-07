@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance' | 'article-classification', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance' | 'article-classification' | 'deposit-display' | 'deposit-excel-policy', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -273,7 +273,7 @@ function safeTimestamp(value: unknown) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : '';
 }
 
-function depositHistoryPayload(row: Row, ledger: Row[], discountOnly: boolean) {
+function depositHistoryPayload(row: Row, ledger: Row[], discountOnly: boolean, explicitAllocationId = false) {
   const depositId = text(row.depositId), terms = obj(row.terms);
   const links = new Map<string,string>(), originalIds = new Map<string,string>();
   const alias = (idValue: unknown) => {
@@ -289,7 +289,7 @@ function depositHistoryPayload(row: Row, ledger: Row[], discountOnly: boolean) {
   };
   const same = (value: unknown) => Boolean(depositId) && text(value) === depositId;
   const redactDeposit = (value: unknown) => same(value) ? 'd0' : '';
-  const allocationId = (row: Row) => discountOnly ? (row.depositId ?? row.sourceId ?? row.id) : (row.depositId || row.sourceId || row.id);
+  const allocationId = (row: Row) => (discountOnly || explicitAllocationId) ? (row.depositId ?? row.sourceId ?? row.id) : (row.depositId || row.sourceId || row.id);
   const facts = (op: Row) => obj(op.data);
   const earlier = new Set(ledger.filter(op => {
     if (op.kind !== 'payment') return false;
@@ -685,4 +685,38 @@ export async function requestProfessionalArticlePlan(facts:unknown) {
   const plan=await calculate('article-classification',facts);
   if(!plan)throw unavailable();
   return plan;
+}
+
+
+export async function planProfessionalDepositDisplay(row:Row,ledger:Row[],quote:Row,asOf:Date|null) {
+  const {wireRow,operations,originalIds}=depositHistoryPayload(row,ledger,false,true);
+  const terms=obj(row.terms);
+  const plan=await calculate('deposit-display',{row:wireRow,operations,presentDay:safeDay(new Date()),
+    asOf:safeTimestamp(asOf),fundedAt:safeTimestamp(row.fundedAt),nominal:num(terms.amount),amountMode:safeKind(terms.amountMode),
+    refundableAmount:num(quote.refundableAmount),accountingComplete:quote.accountingComplete===true});
+  if(!plan||!Array.isArray(plan.history)||!validMoney(plan.discountPercent)||plan.discountPercent>100||
+    !validMoney(plan.refundableAmount)||typeof plan.canRefund!=='boolean'||(asOf&&!validMoney(plan.availableAt)))throw unavailable();
+  const seen=new Set<string>();
+  const history=plan.history.map(value=>{
+    const row=obj(value), operationId=originalIds.get(row.ref);
+    const kind=text(row.kind),key=operationId+':'+kind;
+    if(!operationId||seen.has(key)||!['deposit-funding','deposit-benefit','deposit-withdrawal','deposit-import-spend','payment','refund'].includes(kind)||
+      !['IN','OUT'].includes(row.direction)||![row.amount,row.principalAfter,row.benefitAfter,row.balanceAfter,row.fundedTotal].every(validMoney)||
+      (row.dueToFund!==null&&!validMoney(row.dueToFund)))throw unavailable();
+    seen.add(key);
+    return {operationId,kind,amount:row.amount,direction:row.direction,principalAfter:row.principalAfter,
+      benefitAfter:row.benefitAfter,balanceAfter:row.balanceAfter,fundedTotal:row.fundedTotal,dueToFund:row.dueToFund};
+  });
+  return {history,discountPercent:plan.discountPercent,refundableAmount:plan.refundableAmount,
+    canRefund:plan.canRefund,availableAt:plan.availableAt};
+}
+
+export async function planProfessionalExcelDepositRules(mode:'term'|'funding',row:Row,date:Date,toAdd=0) {
+  const terms=obj(row.terms);
+  const plan=await calculate('deposit-excel-policy',{mode,status:safeKind(row.status),day:safeDay(date),
+    terms:{benefitType:safeKind(terms.benefitType),benefitValue:num(terms.benefitValue),termMode:safeKind(terms.termMode),
+      termStartDate:safeDay(terms.termStartDate),termEndDate:safeDay(terms.termEndDate)},
+    initialAmount:num(row.initialAmount),toAdd,nominal:num(terms.amount),amountMode:safeKind(terms.amountMode)});
+  if(!plan||!validMoney(plan.initialAmount))throw unavailable();
+  return {initialAmount:plan.initialAmount};
 }
