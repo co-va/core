@@ -1891,60 +1891,37 @@ export class InventoryService {
       sum + (row.direction === 'OUT' ? -1 : 1) * decimalNumber(row.quantity), 0);
   }
 
-  // Desired stock is planning metadata, never a physical movement. The effective
-  // global target is either the manually declared total (at least the location
-  // allocation sum) or the sum of individual locations, as explicitly selected.
   async updateStockTargets(tenantId: string, itemId: string, body: unknown) {
-    const source = objectValue(body);
-    const mode = text(source.mode);
-    if (mode !== 'overall' && mode !== 'locations')
-      throw new BadRequestException('Выберите расчёт: от общего или по складам.');
-    if (!Array.isArray(source.locations) || source.locations.length > 100)
-      throw new BadRequestException('Передайте распределение по складам.');
-    const parseTarget = (raw: unknown): number | null => {
-      if (raw == null || raw === '') return null;
-      const numeric = Number(String(raw).replace(',', '.'));
-      if (!Number.isFinite(numeric) || numeric < 0 || numeric > 999999999)
-        throw new BadRequestException('Некорректный желаемый остаток.');
-      return Math.round(numeric * 1000) / 1000;
-    };
-    const targets = new Map<string, number>();
-    for (const value of source.locations) {
-      const line = objectValue(value);
-      const locationId = text(line.locationId);
-      if (!locationId || targets.has(locationId))
-        throw new BadRequestException('Повторяющееся или пустое место хранения.');
-      if (line.targetStock == null || line.targetStock === '') continue;
-      const amount = parseTarget(line.targetStock);
-      if (amount == null) continue;
-      targets.set(locationId, amount);
-    }
-    let manualTarget: number | null = null;
-    if (mode === 'overall') {
-      manualTarget = parseTarget(source.targetStock);
-    }
     await this.prisma.$transaction(async (tx: Tx) => {
       await tx.$queryRaw`SELECT id FROM "InventoryItem"
         WHERE "tenantId" = ${tenantId} AND "itemId" = ${itemId} FOR UPDATE`;
       const item = await tx.inventoryItem.findFirst({
         where: { tenantId, itemId, archivedAt: null },
+        select: { id: true, minStock: true },
       });
       if (!item) throw new NotFoundException('Товар не найден.');
-      await this.assertStorageLocations(tx, tenantId, [...targets.keys()]);
-      const allocated = Math.round([...targets.values()]
-        .reduce((total, value) => total + value, 0) * 1000) / 1000;
-      const targetStock = mode === 'locations'
-        ? targets.size ? allocated : null
-        : manualTarget == null ? (targets.size ? allocated : null)
-          : Math.max(manualTarget, allocated);
-      if (item.minStock != null && targetStock != null &&
-          targetStock <= decimalNumber(item.minStock))
-        throw new BadRequestException('Желаемый остаток должен быть больше критического.');
+      const source = objectValue(body);
+      const input = {
+        mode: source.mode, targetStock: source.targetStock,
+        locations: Array.isArray(source.locations) && source.locations.length <= 100
+          ? source.locations.map(value => {
+            const row = objectValue(value);
+            return { locationId: row.locationId, targetStock: row.targetStock };
+          }) : null,
+      };
+      const plan = await planProfessionalPurchaseOrder('stock-targets', { input, minStock: item.minStock });
+      const { mode, targetStock, locations } = plan;
+      const allowedIds = new Set((input.locations ?? []).map(row => text(row.locationId)));
+      if ((mode !== 'locations' && mode !== 'overall') || (targetStock !== null && !Number.isFinite(targetStock))
+          || !Array.isArray(locations) || locations.length > 100
+          || locations.some((row: AnyRecord) => !row || !allowedIds.delete(row.locationId) || !Number.isFinite(row.targetStock)))
+        throw new BadRequestException('Некорректный план желаемого остатка.');
+      await this.assertStorageLocations(tx, tenantId, locations.map((row: AnyRecord) => row.locationId));
       await tx.inventoryLocationTarget.deleteMany({ where: { tenantId, inventoryItemId: item.id } });
-      if (targets.size) {
+      if (locations.length) {
         await tx.inventoryLocationTarget.createMany({
-          data: [...targets.entries()].map(([locationId, targetStock]) => ({
-            tenantId, inventoryItemId: item.id, locationId, targetStock,
+          data: locations.map((row: AnyRecord) => ({
+            tenantId, inventoryItemId: item.id, locationId: row.locationId, targetStock: row.targetStock,
           })),
         });
       }
