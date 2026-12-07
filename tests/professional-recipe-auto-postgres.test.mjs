@@ -192,6 +192,25 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.deepEqual([closed.refundableAmount,closed.conditionalWrittenOff],[80,2]);
     const afterClose=await db.loyaltyDepositInstance.findUnique({where:{id:withdrawalCard.id}});
     assert.deepEqual([afterClose.status,Number(afterClose.balance)],['closed',0]);
+    const accountFns=require('./dist/loyalty/personal-account-state.js');
+    await db.person.create({data:{tenantId:programTenant.id,key:'private-client',data:{key:'private-client',name:'Private name'}}});
+    const accountParams={tenantId:programTenant.id,personKey:'private-client',sourceType:'record',sourceId:'private-history-account-record',occurredAt:validAt};
+    const move=(direction,amount,extra={})=>db.$transaction(tx=>accountFns.applyPersonalAccountMovement(tx,
+      {...accountParams,kind:'test-finance',eventId:'private-history-'+randomUUID(),direction,amount,...extra}));
+    assert.equal((await move('IN',70)).balanceAfter,70);
+    await db.$transaction(tx=>accountFns.updatePersonalAccountSettingsWith(tx,programTenant.id,'private-client',{spendLimitPercent:25.5}));
+    const limits=await accountFns.personalAccountSpendAvailability(db,programTenant.id,'private-client',100);
+    assert.deepEqual([limits.balance,limits.maxSpend],[70,25.5]);
+    await assert.rejects(move('OUT',25.51,{chargeTotal:100,enforceSpendLimit:true}),/не более 25.5%/);
+    const paid=await move('OUT',25.5,{chargeTotal:100,enforceSpendLimit:true});
+    assert.equal(paid.balanceAfter,44.5);
+    assert.equal((await move('IN',5.50)).balanceAfter,50);
+    const debt=await db.$transaction(tx=>accountFns.syncPersonalAccountDebt(tx,{...accountParams,outstandingAmount:30}));
+    await assert.rejects(db.$transaction(tx=>accountFns.reducePersonalAccountDebt(tx,programTenant.id,debt.id,30.01)),/превышает задолженность/);
+    const part=await db.$transaction(tx=>accountFns.reducePersonalAccountDebt(tx,programTenant.id,debt.id,10));
+    assert.deepEqual([part.status,part.outstandingAmount],['open',20]);
+    const cleared=await db.$transaction(tx=>accountFns.reducePersonalAccountDebt(tx,programTenant.id,debt.id,20));
+    assert.deepEqual([cleared.status,cleared.outstandingAmount],['closed',0]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
