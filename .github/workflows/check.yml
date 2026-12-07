@@ -88,12 +88,13 @@ jobs:
           root="$(mktemp -d)"
           export PROFESSIONAL_PAYMENT_TEST_ROOT="$root/professional"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 7783912f75ac7849a2760d6916749b0737297a7b
+          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git d013a9b21b616d81f68cfdc1866a352a80a079a5
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
           export PROFESSIONAL_BROWSER_TOOLS="$root/browser"
           mkdir -p "$PROFESSIONAL_BROWSER_TOOLS"
           npm --prefix "$PROFESSIONAL_BROWSER_TOOLS" install --no-save --no-package-lock playwright@1.56.1
           "$PROFESSIONAL_BROWSER_TOOLS/node_modules/.bin/playwright" install chromium
+          node --test "$PROFESSIONAL_PAYMENT_TEST_ROOT/scripts/ci/journal-cash-command.test.mjs"
           node --test tests/professional-journal-cash-postgres.test.mjs
       - name: Verify independent Inventory criteria runtime
         run: node tests/inventory-criteria-runtime.test.mjs
@@ -946,9 +947,9 @@ jobs:
           candidate="$(mktemp -d)"
           trap 'rm -rf "$candidate"' EXIT
           git -C "$candidate" init -q
-          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 7783912f75ac7849a2760d6916749b0737297a7b
+          git -C "$candidate" fetch --no-tags --depth=1 https://github.com/co-va/professional.git d013a9b21b616d81f68cfdc1866a352a80a079a5
           git -C "$candidate" checkout --detach -q FETCH_HEAD
-          test "$(git -C "$candidate" rev-parse HEAD)" = "7783912f75ac7849a2760d6916749b0737297a7b"
+          test "$(git -C "$candidate" rev-parse HEAD)" = "d013a9b21b616d81f68cfdc1866a352a80a079a5"
           cid="$(docker compose -f docker-compose.staging.yml ps -q backend)"
           docker exec "$cid" mkdir -p /app/server/professional-candidate
           for component in package.json backend professional core; do

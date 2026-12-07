@@ -55,12 +55,16 @@ function checkWrites(plan:Obj,kind:'payment'|'refund'){
   const entries=arr(plan.entries).map(obj),data=obj(plan.data),settlement=obj(plan.settlement);
   const entryIds=new Set<string>();
   if(!entries.length||entries.length>40||!Array.isArray(settlement.items)||!settlement.items.length)throw new Error('INVALID_PAYMENT_FACTS');
+  if(kind==='payment'&&!['prepayment','settlement'].includes(text(data.paymentTiming)))
+    throw new Error('INVALID_PAYMENT_FACTS');
+  const serviceType=kind==='refund'?'SERVICE_REFUND':
+    data.paymentTiming==='prepayment'?'SERVICE_PREPAYMENT':'SERVICE_REVENUE';
   let service=0,tips=0;
   for(const entry of entries){
     const id=text(entry.entryId),walletId=text(entry.walletId),amount=cents(entry.amount);
     const component=text(entry.component);
     if(!id||entryIds.has(id)||!walletId||!amount||entry.direction!==(kind==='refund'?'OUT':'IN'))throw new Error('INVALID_PAYMENT_FACTS');
-    if(component==='service'&&entry.economicType===(kind==='refund'?'SERVICE_REFUND':'SERVICE_REVENUE'))service+=amount;
+    if(component==='service'&&entry.economicType===serviceType)service+=amount;
     else if(component==='tips'&&entry.economicType===(kind==='refund'?'TIPS_REFUND':'TIPS'))tips+=amount;
     else throw new Error('INVALID_PAYMENT_FACTS');
     entryIds.add(id);

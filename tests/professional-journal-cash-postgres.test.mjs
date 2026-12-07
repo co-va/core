@@ -49,7 +49,8 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     const {startProfessionalBackend}=await m('backend/server.mjs');
     const {createJournalCashStore}=await m('backend/finance/journal-cash-store.mjs');
     const now=new Date('2026-12-07T10:00:00Z');
-    professional=await startProfessionalBackend({port:0,clock:()=>now,
+    let clockNow=now;
+    professional=await startProfessionalBackend({port:0,clock:()=>clockNow,
       journalCashStore:createJournalCashStore({origin:await api.getUrl(),key:secret})});
     const url='http://127.0.0.1:'+professional.address().port+'/finance/journal-cash/'+recordId;
     assert.equal((await fetch(url)).status,401);
@@ -113,6 +114,37 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.equal((await rest.json()).due,0);
     assert.equal(Number((await due())[0].outstandingAmount),0);
     assert.equal(await db.financeOperation.count({where:{tenantId:tenant.id,sourceId:partialId,kind:'payment'}}),2);
+    const advanceId='visit-advance';
+    await db.record.create({data:{tenantId:tenant.id,recordId:advanceId,data:{
+      person:{key:personKey},date:'2026-12-07',from:'14:00',to:'15:00',
+      procedures:[{id:'advance-service',name:'Окрашивание',cost:3000}],
+    }}});
+    const advanceUrl=url.replace(/visit-cash$/,advanceId);
+    const postAdvance=body=>fetch(advanceUrl,{method:'POST',headers,body:JSON.stringify(body)});
+    const advanceInput={requestId:randomUUID(),serviceAmount:1000,expectedDue:3000,paymentTiming:'prepayment',
+      allocations:[{walletId:'cash',amount:1000}]};
+    assert.equal((await postAdvance({...advanceInput,serviceAmount:3000,allocations:[{walletId:'cash',amount:3000}]})).status,409);
+    assert.equal(await db.financeOperation.count({where:{tenantId:tenant.id,sourceId:advanceId}}),0);
+    const advance=await postAdvance(advanceInput);
+    assert.equal(advance.status,200,advance.ok?undefined:await advance.clone().text());
+    const advanceReceipt=await advance.json();
+    assert.equal(advanceReceipt.due,2000);
+    assert.deepEqual(await (await postAdvance(advanceInput)).json(),{...advanceReceipt,replayed:true});
+    const advances=await db.financeOperation.findMany({where:{tenantId:tenant.id,sourceId:advanceId},include:{ledgerEntries:true}});
+    assert.equal(advances.length,1);
+    assert.equal(advances[0].data.paymentTiming,'prepayment');
+    assert.deepEqual(advances[0].ledgerEntries.map(e=>[e.economicType,Number(e.amount)]),[['SERVICE_PREPAYMENT',1000]]);
+    assert.equal(Number((await db.$queryRaw`SELECT count(*) AS count FROM "LoyaltyPersonalAccountDebt" WHERE "tenantId"=${tenant.id} AND "sourceId"=${advanceId}`)[0].count),0);
+    clockNow=new Date('2026-12-07T15:00:00Z');
+    const balance=await postAdvance({...advanceInput,requestId:randomUUID(),paymentTiming:'settlement',
+      serviceAmount:2000,expectedDue:2000,allocations:[{walletId:'card',amount:2000}]});
+    assert.equal(balance.status,200,balance.ok?undefined:await balance.clone().text());
+    const balanceReceipt=await balance.json();
+    assert.equal(balanceReceipt.due,0);
+    const balanceOperation=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:tenant.id,operationId:balanceReceipt.operationId}},include:{ledgerEntries:true}});
+    assert.deepEqual(balanceOperation.ledgerEntries.map(e=>[e.economicType,Number(e.amount)]),[['SERVICE_REVENUE',2000]]);
+    assert.equal(await db.financeOperation.count({where:{tenantId:tenant.id,sourceId:advanceId}}),2);
+    clockNow=now;
     const uiRecord={id:'visit-browser',person:{key:personKey,name:'Browser fixture'},date:'2026-12-07',
       from:'12:00',to:'14:00',procedures:[{id:'ui-procedure',name:'Стрижка',cost:1200}]};
     await db.record.create({data:{tenantId:tenant.id,recordId:uiRecord.id,data:uiRecord}});
