@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -196,4 +196,35 @@ export async function planProfessionalPriceCondition(
   const source = plan.selected === null ? null : byRef.get(plan.selected);
   if (source === undefined || (source ? source.percent !== plan.percent : plan.percent !== 0)) throw unavailable();
   return { percent: plan.percent, source, sources: [...byRef.values()], conflict: plan.conflict, unavailable: plan.unavailable };
+}
+
+export async function planProfessionalDepositOpening(initialAmount: unknown, termsValue: unknown) {
+  const terms = obj(termsValue);
+  const plan = await calculate('deposit-opening', { initialAmount: num(initialAmount),
+    benefitType: safeKind(terms.benefitType), benefitValue: num(terms.benefitValue) });
+  if (!plan) throw unavailable();
+  const { initialAmount: principal, principalBalance, benefitBalance, balance } = plan;
+  if (![principal, principalBalance, benefitBalance, balance].every(validMoney)) throw unavailable();
+  return { initialAmount: principal, principalBalance, benefitBalance, balance };
+}
+
+export async function planProfessionalDepositExpiry<T extends { terms: unknown }>(activeRows: T[], today: Date): Promise<T[]> {
+  const expired: T[] = [];
+  for (let offset = 0; offset < activeRows.length; offset += 500) {
+    const rows = activeRows.slice(offset, offset + 500);
+    const deposits = rows.map((row, i) => {
+      const terms = obj(row.terms);
+      return { ref: 'd' + i, state: 'active', termMode: safeKind(terms.termMode), endDay: safeDay(terms.termEndDate) };
+    });
+    const plan = await calculate('deposit-expiry', { today: safeDay(today), deposits });
+    if (!plan || !Array.isArray(plan.expired)) throw unavailable();
+    const available = new Map(rows.map((row, i) => ['d' + i, row]));
+    for (const ref of plan.expired) {
+      const row = typeof ref === 'string' ? available.get(ref) : undefined;
+      if (!row) throw unavailable();
+      expired.push(row);
+      available.delete(ref);
+    }
+  }
+  return expired;
 }
