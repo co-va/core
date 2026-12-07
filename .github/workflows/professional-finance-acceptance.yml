@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: a35a3a3339ddf9b8c91ace500126be961442161d
+      PROFESSIONAL_CANDIDATE_SHA: 9495842a546429cda93e0de5f830868da238ab5a
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -55,6 +55,7 @@ jobs:
           node scripts/ci/professional-settlement-execution-smoke.mjs
           node scripts/ci/professional-operation-change-smoke.mjs
           node scripts/ci/professional-canonical-settlement-smoke.mjs
+          node scripts/ci/professional-manual-finance-smoke.mjs
           node scripts/ci/professional-payment-plan-http-smoke.mjs
       - name: Verify existing Journal payments and stock with both candidates and isolated PostgreSQL
         shell: bash
@@ -71,4 +72,4 @@ jobs:
           done
           export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
           (cd "$CORE_RECIPE_TEST_ROOT/server" && npx prisma migrate deploy)
-          node --test tests/professional-recipe-auto-postgres.test.mjs tests/deposit-historical-ledger.test.mjs tests/loyalty-visit-date-pricing.test.mjs
+          node --test tests/professional-recipe-auto-postgres.test.mjs tests/deposit-historical-ledger.test.mjs tests/loyalty-visit-date-pricing.test.mjs tests/manual-finance-wallets.test.mjs
