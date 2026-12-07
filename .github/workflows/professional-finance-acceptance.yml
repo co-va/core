@@ -75,4 +75,5 @@ jobs:
           done
           export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
           (cd "$CORE_RECIPE_TEST_ROOT/server" && npx prisma migrate deploy)
+          node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-deposit-excel.mjs
           node --test tests/professional-recipe-auto-postgres.test.mjs tests/deposit-historical-ledger.test.mjs tests/loyalty-visit-date-pricing.test.mjs tests/manual-finance-wallets.test.mjs
