@@ -4,8 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
-import { effectiveSupplierOfferPrice } from './inventory-pricing';
-import { assertStockBarcodeAvailable, sameSupplierArticle } from './inventory-identity';
+import { assertStockBarcodeAvailable } from './inventory-identity';
 
 export type SupplierFile = { originalname: string; buffer: Buffer; size: number };
 type Row = {
@@ -31,40 +30,30 @@ function plain(value: unknown): string {
   }
   return String(value).trim();
 }
-function catalogArticleIndex<T extends {supplierSku?:unknown;barcode?:unknown}>(rows:T[]) {
-  const norm=(value:unknown)=>plain(value).toLocaleUpperCase('ru-RU');
-  const bySku=new Map<string,T[]>(),byBarcode=new Map<string,T[]>();
-  for(const row of rows)for(const [value,index] of [[norm(row.supplierSku),bySku],[norm(row.barcode),byBarcode]] as const){
-    if(!value)continue;
-    const items=index.get(value)||[];items.push(row);index.set(value,items);
-  }
-  const matches=(row:{supplierSku?:unknown;barcode?:unknown})=>[...new Set([
-    ...(bySku.get(norm(row.supplierSku))||[]),...(byBarcode.get(norm(row.barcode))||[]),
-  ])].filter(candidate=>sameSupplierArticle(row,candidate));
-  return {matches,bySku,byBarcode,norm};
-}
 const catalogDateOrder=[{effectiveFrom:'desc' as const},{revision:'desc' as const}];
-function normal(value: unknown) {
-  return plain(value).toLocaleLowerCase('ru-RU').replace(/[.,:;()№*/\\-]/g, ' ').replace(/\s+/g, ' ').trim();
-}
 @Injectable()
 export class InventoryCounterpartyService {
   constructor(private readonly prisma: PrismaService, private readonly access: SaasAccessService) {}
 
-  private appliedDiscount(row: {discountPercent?: unknown}, agreement: unknown): number {
-    return Number(row.discountPercent ?? agreement ?? 0);
-  }
-
-  private catalogView<T extends {listPrice?: unknown;discountPercent?: unknown}>(row: T, agreement: unknown) {
-    const discount = this.appliedDiscount(row, agreement);
-    const discountSource = row.discountPercent != null ? 'product' : agreement != null ? 'agreement' : 'none';
-    const price = row.listPrice == null ? null : Number(row.listPrice);
-    return {
-      ...row,
-      appliedDiscountPercent: discountSource === 'none' ? null : discount,
-      effectivePrice: price == null ? null : Math.round((price * (1 - discount / 100) + Number.EPSILON) * 100) / 100,
-      discountSource,
-    };
+  private async projectCatalogPrices<T extends {id:string;listPrice:unknown;discountPercent:unknown;actualPrice:unknown}>(
+    rows:T[], agreement:unknown, historical=false,
+  ) {
+    if(!rows.length)return [];
+    const result=await planProfessionalPurchaseOrder('supplier-catalog-prices-read',{
+      rows:rows.map(({id,listPrice,discountPercent,actualPrice})=>({id,listPrice,discountPercent,actualPrice})),
+      agreement,historical,
+    });
+    const allowed=new Set(rows.map(row=>row.id));
+    if(!Array.isArray(result.prices)||result.prices.length!==allowed.size||result.prices.some((row:any)=>
+      !row||!allowed.delete(row.id)||(row.effectivePrice!==null&&!Number.isFinite(row.effectivePrice))))
+      throw new BadRequestException('Некорректная проекция цен прайса.');
+    const byId=new Map<string,any>(result.prices.map((row:any)=>[row.id,row]));
+    return rows.map(row=>{
+      const view=byId.get(row.id);
+      return {...row,effectivePrice:view.effectivePrice,...(historical?{}:{
+        appliedDiscountPercent:view.appliedDiscountPercent,discountSource:view.discountSource,
+      })};
+    });
   }
 
   private async currentCatalogInTx(tx: any, tenantId: string, id: string) {
@@ -419,43 +408,39 @@ export class InventoryCounterpartyService {
   async previewGlobal(tenantId: string, file: SupplierFile) {
     await this.requireAccess(tenantId);
     const parsed = await this.parsed(file);
-    const filename = file.originalname.replace(/\.(xlsx|pdf)$/i, '').trim().slice(0, 160);
-    const hintNames = parsed.supplierName ? [parsed.supplierName]
-      : [filename, ...new Set(parsed.rows.map(row => row.sourceSheet))].filter(value =>
-        value && !/^(?:лист\s*\d+|sheet\s*\d+|прайс|catalog|каталог|supplier)$/i.test(value));
-    const matches = new Map<string, { id: string; name: string }>();
-    for (const hint of [...new Set(hintNames)].slice(0, 8)) {
-      const found = await this.prisma.inventoryCounterparty.findMany({
-        where: { tenantId, archivedAt: null, name: { equals: hint, mode: 'insensitive' } },
-        select: { id: true, name: true },
-      });
-      found.forEach(company => matches.set(company.id, company));
-    }
-    const exact = [...matches.values()];
-    const matched = exact.length === 1 ? exact[0] : null;
-    return { format: parsed.format, status: parsed.status, count: parsed.rows.length,
-      sample: parsed.rows.slice(0, 30), errors: parsed.errors.slice(0, 30),
-      supplierName: parsed.supplierName || matched?.name || '',
-      matchedCounterpartyId: matched?.id || null,
-      ambiguousMatch: exact.length > 1 };
+    const hints=await planProfessionalPurchaseOrder('supplier-catalog-import',{
+      operation:'preview-hints',file:file.originalname,parsed:{supplierName:parsed.supplierName,
+        sourceSheets:[...new Set(parsed.rows.map(row=>row.sourceSheet))]},
+    });
+    if(!Array.isArray(hints.hints)||hints.hints.length>8||hints.hints.some((name:unknown)=>typeof name!=='string'))
+      throw new BadRequestException('Некорректный план предпросмотра прайса.');
+    const matches=hints.hints.length?await this.prisma.inventoryCounterparty.findMany({
+      where:{tenantId,archivedAt:null,OR:hints.hints.map((name:string)=>({name:{equals:name,mode:'insensitive' as const}}))},
+      select:{id:true,name:true},
+    }):[];
+    const view=await planProfessionalPurchaseOrder('supplier-catalog-import',{
+      operation:'preview-match',parsed:{supplierName:parsed.supplierName},matches,
+    });
+    if(typeof view.supplierName!=='string'||typeof view.ambiguousMatch!=='boolean'||
+        (view.matchedCounterpartyId!==null&&!matches.some(row=>row.id===view.matchedCounterpartyId)))
+      throw new BadRequestException('Некорректный выбор поставщика.');
+    return {format:parsed.format,status:parsed.status,count:parsed.rows.length,
+      sample:parsed.rows.slice(0,30),errors:parsed.errors.slice(0,30),
+      supplierName:view.supplierName,matchedCounterpartyId:view.matchedCounterpartyId,ambiguousMatch:view.ambiguousMatch};
   }
 
   async importGlobal(tenantId: string, file: SupplierFile,
     options: { counterpartyId?: string; name?: string; confirmedPdf?: boolean; effectiveFrom?: string } = {}) {
     await this.requireAccess(tenantId);
     const parsed = await this.parsed(file);
-    const selectedId = plain(options.counterpartyId);
-    // Preserve an unrecognized original only under an explicitly selected existing
-    // company. Never create an empty supplier or merge files containing multiple suppliers.
-    const originalOnly = parsed.status !== 'READY' || !parsed.rows.length;
-    if (originalOnly && (!selectedId ||
-      parsed.errors.some(error => /несколько поставщиков/i.test(error))))
-      throw new BadRequestException(parsed.errors[0] || 'Не удалось распознать прайс. Используйте шаблон Excel.');
-    if (parsed.format === 'pdf' && parsed.status === 'READY' && !options.confirmedPdf)
-      throw new BadRequestException('Подтвердите распознанный PDF перед загрузкой.');
-    const name = (plain(options.name) || plain(parsed.supplierName)).slice(0, 160);
-    if (!selectedId && !name)
-      throw new BadRequestException('Укажите поставщика или выберите существующего.');
+    const plan=await planProfessionalPurchaseOrder('supplier-catalog-import',{
+      operation:'global',parsed:{format:parsed.format,status:parsed.status,rowCount:parsed.rows.length,
+        supplierName:parsed.supplierName,errors:parsed.errors},
+      options:{counterpartyId:plain(options.counterpartyId),name:plain(options.name),confirmedPdf:options.confirmedPdf},
+    });
+    const {selectedId,name}=plan;
+    if(typeof selectedId!=='string'||selectedId!==plain(options.counterpartyId)||typeof name!=='string'||name.length>160)
+      throw new BadRequestException('Некорректный план импорта прайса.');
     return this.prisma.$transaction(async tx => {
       let company: { id: string; name: string; discountPercent?: unknown };
       let createdCompany = false;
@@ -482,9 +467,10 @@ export class InventoryCounterpartyService {
           createdCompany = true;
         }
       }
-      if (parsed.supplierName && normal(company.name) !== normal(parsed.supplierName))
-        throw new BadRequestException('В файле указан другой поставщик: ' + parsed.supplierName +
-          '. Выберите его или исправьте файл.');
+      const confirmation=await planProfessionalPurchaseOrder('supplier-catalog-import',{
+        operation:'confirm-company',parsed:{supplierName:parsed.supplierName},companyName:company.name,
+      });
+      if(confirmation.accept!==true)throw new BadRequestException('Не подтверждён контрагент прайса.');
       const imported = await this.saveParsedInTx(tx, tenantId, company.id, file, parsed, company, await this.catalogEffectiveDate(options.effectiveFrom));
       return { ...imported, counterpartyId: company.id, counterpartyName: company.name, createdCompany };
     }, { timeout: 60000 });
@@ -494,8 +480,10 @@ export class InventoryCounterpartyService {
     await this.requireAccess(tenantId);
     const company = await this.company(tenantId, id);
     const parsed = await this.parsed(file);
-    if (parsed.format === 'pdf' && parsed.status === 'READY' && !confirmedPdf)
-      throw new BadRequestException('Перед импортом PDF проверьте распознанные строки в предпросмотре');
+    const confirmation=await planProfessionalPurchaseOrder('supplier-catalog-import',{
+      operation:'specific',parsed:{format:parsed.format,status:parsed.status},options:{confirmedPdf},
+    });
+    if(confirmation.accept!==true)throw new BadRequestException('Не подтверждён импорт прайса.');
     const parsedEffectiveFrom = await this.catalogEffectiveDate(effectiveFrom);
     return this.prisma.$transaction(tx =>
       this.saveParsedInTx(tx, tenantId, id, file, parsed, company, parsedEffectiveFrom), { timeout: 45000 });
@@ -529,7 +517,7 @@ export class InventoryCounterpartyService {
       }),
     ]);
     return { priceList: list, count, pageSize: take,
-      items: items.map(row => listId?{...row,effectivePrice:effectiveSupplierOfferPrice({...row,listPrice:row.listPrice?.toString(),actualPrice:row.actualPrice?.toString(),discountPercent:row.discountPercent?.toString(),agreementPriced:false})}:this.catalogView(row, company.discountPercent)) };
+      items: await this.projectCatalogPrices(items,company.discountPercent,Boolean(listId)) };
   }
   // Shared validation for individual and selected supplier catalog updates.
   private catalogPatch(raw: any) {
@@ -571,7 +559,7 @@ export class InventoryCounterpartyService {
       const [write] = this.catalogWrites(plan,[row]);
       const updated = await tx.inventoryCounterpartyCatalogItem.update({ where: { id: row.id }, data: this.catalogPatch(plan.patch) });
       await this.persistCatalogOfferPatch(tx,tenantId,id,row.id,write.offer);
-      return this.catalogView(updated,company.discountPercent);
+      return (await this.projectCatalogPrices([updated],company.discountPercent))[0];
     }, { timeout: 60000 });
   }
 
@@ -597,7 +585,7 @@ export class InventoryCounterpartyService {
       if (updated.count !== rowIds.length) throw new BadRequestException('Не все позиции прайса удалось изменить.');
       for (const row of writes) await this.persistCatalogOfferPatch(tx,tenantId,id,row.id,row.offer);
       const current = await tx.inventoryCounterpartyCatalogItem.findMany({ where, orderBy: { position: 'asc' } });
-      return { items: current.map(row => this.catalogView(row,company.discountPercent)) };
+      return { items: await this.projectCatalogPrices(current,company.discountPercent) };
     }, { timeout: 120000 });
   }
 
