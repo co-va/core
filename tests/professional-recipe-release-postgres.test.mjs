@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {randomUUID} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {readFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {verifyJournalStockBrowser} from './professional-journal-stock-browser.mjs';
+
+const root=process.env.CORE_RECIPE_TEST_ROOT;
+const candidateRoot=process.env.PROFESSIONAL_PAYMENT_TEST_ROOT;
+assert.ok(root&&candidateRoot);
+const u=new URL(process.env.DATABASE_URL);
+assert.equal(u.hostname,'127.0.0.1');
+assert.equal(u.port,'54329');
+assert.equal(u.pathname,'/book_staging');
+for(const [file,removed] of [
+  ['server/src/record/record.service.ts','async saveConsumables('],
+  ['server/src/inventory/inventory.service.ts','syncRecordConsumptionInTx('],
+  ['server/src/finance/payment-settlement.service.ts','syncRecordConsumptionInTx('],
+  ['server/src/business-state/business-state.controller.ts',"@Put('records/:recordId/consumables')"],
+])assert.equal(readFileSync(join(root,file),'utf8').includes(removed),false,removed);
+const require=createRequire(join(root,'server/package.json'));
+const {PrismaService}=require('./dist/prisma.service.js');
+const {InventoryService}=require('./dist/inventory/inventory.service.js');
+const {InventoryCriteriaService}=require('./dist/inventory/inventory-criteria.service.js');
+const {FinanceService}=require('./dist/finance/finance.service.js');
+const {PaymentSettlementService}=require('./dist/finance/payment-settlement.service.js');
+const {ProfessionalRecordStockController}=require('./dist/finance/professional-record-stock.controller.js');
+const {JwtAuthGuard}=require('./dist/auth/jwt-auth.guard.js');
+const {Module}=require('@nestjs/common'),{NestFactory}=require('@nestjs/core'),{JwtModule,JwtService}=require('@nestjs/jwt');
+
+test('narrow release after physical Core removal: native Journal, payment, stock edit and deletion',async()=>{
+  const key=randomUUID();
+  process.env.INTERNAL_PROFESSIONAL_STOCK_KEY=key;
+  class Fixture {}
+  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[ProfessionalRecordStockController],
+    providers:[PrismaService,JwtAuthGuard,
+      {provide:InventoryService,inject:[PrismaService],useFactory:db=>new InventoryService(db,new FinanceService(db,null),new InventoryCriteriaService(db))},
+      {provide:PaymentSettlementService,inject:[PrismaService],useFactory:db=>new PaymentSettlementService(db,new FinanceService(db,null))},
+    ]})(Fixture);
+  const api=await NestFactory.create(Fixture,{logger:false,abortOnError:false});
+  let professional;
+  try{
+    await api.listen(0,'127.0.0.1');
+    const db=api.get(PrismaService),jwt=api.get(JwtService),inventory=api.get(InventoryService);
+    const tenant=await db.tenant.create({data:{name:'Narrow recipe release '+randomUUID()}});
+    const owner=await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
+    await db.membership.create({data:{tenantId:tenant.id,platformAccountId:owner.id,role:'OWNER'}});
+    const token=await jwt.signAsync({sub:owner.id,tenantId:tenant.id,role:'OWNER'});
+    const recordId='release-recipe',itemId='release-colour',procedureId='colour-service',personKey='fixture';
+    const date=days=>new Date(Date.now()+days*86400000).toISOString().slice(0,10),visit=date(-2);
+    const template=quantity=>[{procedureId,groups:[{name:'Корни',items:[{itemId,unit:'г',quantity}]}]}];
+    const record={id:recordId,person:{key:personKey},date:visit,from:'12:00',to:'13:00',
+      procedures:[{id:procedureId,name:'Окрашивание',cost:1200}],consumableTemplates:template(10),consumablesNote:'Сохранить примечание'};
+    await db.person.create({data:{tenantId:tenant.id,key:personKey,data:{key:personKey}}});
+    await db.businessAuxiliaryState.create({data:{tenantId:tenant.id,data:{wallets:[{id:'cash',name:'Касса'}]}}});
+    await db.record.create({data:{tenantId:tenant.id,recordId,data:record}});
+    const colour=await db.inventoryItem.create({data:{tenantId:tenant.id,itemId,name:'Краситель',unit:'г',receiptUnit:'шт.',grossWeight:100,tareWeight:15,position:1}});
+    await db.inventoryUnitCostPeriod.createMany({data:[
+      {tenantId:tenant.id,inventoryItemId:colour.id,effectiveFrom:new Date(date(-4)),unitCost:16},
+      {tenantId:tenant.id,inventoryItemId:colour.id,effectiveFrom:new Date(date(-1)),unitCost:20},
+    ]});
+    await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
+      lines:[{itemId,quantity:170,unitCost:12}]}));
+    const m=async p=>import(pathToFileURL(join(candidateRoot,p)).href);
+    const {startProfessionalBackend}=await m('backend/server.mjs');
+    const {createRecordStockStore}=await m('backend/inventory/record-stock-store.mjs');
+    professional=await startProfessionalBackend({port:0,recordStockStore:createRecordStockStore({origin:await api.getUrl(),key})});
+    const professionalUrl='http://127.0.0.1:'+professional.address().port;
+    await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
+      professionalUrl,token,record,item:{itemId,name:'Краситель',unit:'г',receiptUnit:'шт.',grossWeight:100,tareWeight:15}});
+    const lineRows=()=>db.inventoryMovementLine.findMany({where:{tenantId:tenant.id,
+      movement:{tenantId:tenant.id,sourceType:'record-consumption',sourceId:recordId}},orderBy:{quantity:'asc'}});
+    const headers={authorization:'Bearer '+token,'content-type':'application/json'};
+    const base=professionalUrl+'/inventory/records/'+recordId;
+    const pay=amount=>fetch(base+'/payment-with-stock',{method:'POST',headers,body:JSON.stringify({
+      source:{type:'record',id:recordId},person:{key:personKey},
+      settlement:{items:[{sourceType:'procedure',sourceId:procedureId,name:'Окрашивание',price:1200}]},
+      allocations:[{walletId:'cash',walletName:'Касса',amount}],serviceAmount:amount,paymentTiming:'settlement',
+      occurredAt:new Date().toISOString(),
+    })});
+    const partial=await pay(400);assert.equal(partial.status,200,await partial.clone().text());
+    assert.deepEqual(await lineRows(),[]);
+    const complete=await pay(800);assert.equal(complete.status,200,await complete.clone().text());
+    assert.deepEqual((await lineRows()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost),Number(l.amount)]),[['OUT',11,16,176]]);
+    const edit=await fetch(base+'/consumables',{method:'PUT',headers,body:JSON.stringify({templates:template(14)})});
+    assert.equal(edit.status,200,await edit.clone().text());
+    assert.equal((await edit.json()).note,'Сохранить примечание');
+    assert.deepEqual((await lineRows()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost)]),[['OUT',3,16],['OUT',11,16]]);
+    const remove=await fetch(base,{method:'DELETE',headers});assert.equal(remove.status,200,await remove.clone().text());
+    assert.deepEqual((await lineRows()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost)]),[['OUT',3,16],['OUT',11,16],['IN',14,16]]);
+    const repeated=await fetch(base,{method:'DELETE',headers});assert.equal(repeated.status,404);
+    assert.equal((await lineRows()).length,3);
+  }finally{if(professional)await new Promise(resolve=>professional.close(resolve));await api.close();}
+});
