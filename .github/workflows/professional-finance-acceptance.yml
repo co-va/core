@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: a415269fb212f121e3794108db8449130bc31801
+      PROFESSIONAL_CANDIDATE_SHA: bc99832ec19a105be6d24027e8c33adfd5438f1a
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -50,6 +50,7 @@ jobs:
           node scripts/ci/professional-finance-price-condition-smoke.mjs
           node scripts/ci/professional-deposit-lifecycle-smoke.mjs
           node scripts/ci/professional-deposit-funding-lifecycle-smoke.mjs
+          node scripts/ci/professional-deposit-history-smoke.mjs
           node scripts/ci/professional-payment-plan-http-smoke.mjs
       - name: Verify existing Journal payments and stock with both candidates and isolated PostgreSQL
         shell: bash
