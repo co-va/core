@@ -11,7 +11,7 @@ assert.ok(root&&pro);
 const dbUrl=new URL(process.env.DATABASE_URL);
 assert.equal(dbUrl.hostname,'127.0.0.1');assert.equal(dbUrl.port,'54329');assert.equal(dbUrl.pathname,'/book_staging');
 const runtime=readFileSync(join(root,'server/src/inventory/inventory.service.ts'),'utf8');
-assert.doesNotMatch(runtime,/async preparePurchaseOrderLines/);
+assert.doesNotMatch(runtime,/async preparePurchaseOrderLines|const plannedReceipts = receiptParts\.map/);
 const require=createRequire(join(root,'server/package.json'));
 const {PrismaService}=require('./dist/prisma.service.js');
 const {InventoryService}=require('./dist/inventory/inventory.service.js');
@@ -56,5 +56,21 @@ test('existing Core order operations persist only the plan from Professional',as
     await assert.rejects(warehouse.updatePurchaseOrder(tenant,order.orderId,{supplier:'Поставка',note:'Не записывать',lines:products(1)}),/Professional не подтвердил/);
     order=await find();assert.equal(order.note,'Проверка');assert.equal(order.lines[0].packages,3);
     assert.deepEqual(requests,['lines','supplier','lines','lines','lines','lines']);
+    offline=false;
+    await db.inventoryPurchaseOrder.update({where:{id:order.id},data:{status:'paid',financeOperationId:'isolated-payment',paidAt:new Date()}});
+    const receipt=packages=>({receivedAt:new Date().toISOString(),
+      allocations:[{lineId:order.lines[0].id,itemId:item.itemId,storageLocationId:'primary',packages}],
+      rejections:[{lineId:order.lines[0].id,itemId:item.itemId,packages:1,reason:'Брак упаковки'}],
+    });
+    await assert.rejects(warehouse.receivePurchaseOrder(tenant,order.orderId,receipt(1)),/точно совпадать/);
+    assert.equal((await find()).status,'paid');
+    await warehouse.receivePurchaseOrder(tenant,order.orderId,receipt(2));
+    assert.equal((await find()).status,'received');
+    await warehouse.receivePurchaseOrder(tenant,order.orderId,receipt(2));
+    const moves=await db.inventoryMovement.findMany({where:{tenantId:tenant,sourceId:order.orderId,sourceType:'inventory-purchase-order'},include:{lines:true}});
+    assert.equal(moves.length,1);
+    assert.deepEqual(moves[0].lines.map(line=>[Number(line.quantity),Number(line.unitCost),line.containerDelta]),[[170,9,2]]);
+    const claims=await db.inventorySupplierClaim.findMany({where:{tenantId:tenant,orderId:order.orderId}});
+    assert.deepEqual(claims.map(claim=>[claim.packages,Number(claim.amount),claim.reason]),[[1,765,'Брак упаковки']]);
   }finally{globalThis.fetch=actualFetch;if(professional)await new Promise(resolve=>professional.close(resolve));await db.$disconnect();}
 });

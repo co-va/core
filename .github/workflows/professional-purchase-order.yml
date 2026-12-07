@@ -22,12 +22,12 @@ jobs:
         run: |
           set -euo pipefail
           root="$(mktemp -d)"
-          git fetch --no-tags --depth=1 origin 933699b28bb3eb4ef7f35c722cf0b11bb6b92634
-          git worktree add --detach "$root/core" 933699b28bb3eb4ef7f35c722cf0b11bb6b92634
+          git fetch --no-tags --depth=1 origin 5e6bc3c2dc6eedc507a814171e0df87fd0e5d8f8
+          git worktree add --detach "$root/core" 5e6bc3c2dc6eedc507a814171e0df87fd0e5d8f8
           git init -q "$root/professional"
-          git -C "$root/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 02c6842e83fe0a415023b642bf11e7ca27471cce
+          git -C "$root/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git c84caeba5d9eda9a852f270cbc24cf7d11c73ff7
           git -C "$root/professional" checkout --detach -q FETCH_HEAD
-          test "$(git -C "$root/professional" rev-parse HEAD)" = "02c6842e83fe0a415023b642bf11e7ca27471cce"
+          test "$(git -C "$root/professional" rev-parse HEAD)" = "c84caeba5d9eda9a852f270cbc24cf7d11c73ff7"
           echo "CORE_RECIPE_TEST_ROOT=$root/core" >> "$GITHUB_ENV"
           echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$root/professional" >> "$GITHUB_ENV"
       - name: Build Core and verify order storage with PostgreSQL
