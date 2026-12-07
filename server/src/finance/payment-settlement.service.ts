@@ -9,8 +9,6 @@ import { PrismaService } from '../prisma.service';
 import {
   consumeDepositAllocations,
   restoreDepositAllocations,
-  depositDiscountForPayment,
-  depositDiscountForRefund,
   assertDepositDiscountRefundAllowed,
 } from '../loyalty/deposit-state';
 import { resolvePersonPricePercent, resolveSelectedRecordProgramPricePercent, visitDatePriceMoment } from '../loyalty/price-condition';
@@ -21,7 +19,12 @@ import {
   syncPersonalAccountDebt,
 } from '../loyalty/personal-account-state';
 import { FinanceService } from './finance.service';
-import { planProfessionalPaymentFunding, planProfessionalPaymentRefund } from './professional-payment-plan';
+import {
+  planProfessionalDepositDiscountPayment,
+  planProfessionalDepositDiscountRefund,
+  planProfessionalPaymentFunding,
+  planProfessionalPaymentRefund,
+} from './professional-payment-plan';
 import { splitCashByComponent } from './position-movements';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
 
@@ -351,7 +354,7 @@ export class PaymentSettlementService {
           depositAllocations,
           personalAccountAmount,
           priceCondition: condition.source ? clone(condition.source) : null,
-          depositDiscount: prepayment?null:depositDiscountForPayment(condition.source, settlement, serviceAmount, paid),
+          depositDiscount: prepayment ? null : await planProfessionalDepositDiscountPayment(condition.source, settlement, serviceAmount, paid),
           ...(paymentTiming?{paymentTiming,visitDate}:{}),
           ...(historicalRecordPayment ? { historicalBackfill: true } : {}),
           cashTotal: cashAllocated,
@@ -426,7 +429,7 @@ export class PaymentSettlementService {
     const refunds = await tx.financeOperation.findMany({
       where: { tenantId, kind: 'refund', originalOperationId: operationId, status: 'completed' },
     });
-    // The existing deposit-discount reversal still consumes this ledger fact.
+    // Read the amount already refunded; Professional applies the discount rule.
     const refundedService = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).serviceAmount), 0));
     const input = objectValue(body);
     const { serviceAmount, tips, restoredDeposits, personalAccountRestored,
@@ -475,7 +478,7 @@ export class PaymentSettlementService {
           personalAccountRestored,
           reason: text(input.reason),
           settlement: clone(objectValue(paymentData.settlement)),
-          depositDiscount: depositDiscountForRefund(paymentData, serviceAmount, refundedService),
+          depositDiscount: await planProfessionalDepositDiscountRefund(paymentData, serviceAmount, refundedService),
           ...(paymentData.paymentTiming==='prepayment'?{refundOfPrepayment:true}:{}),
         },
         entries: [
