@@ -67,7 +67,7 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.equal(committed.length,1,JSON.stringify(outcomes));
     assert.ok(outcomes.every(item=>item.status===200||item.status===409),JSON.stringify(outcomes));
     const receipt=committed[0].body;
-    assert.deepEqual(await (await post(payment)).json(),{operationId:receipt.operationId,replayed:true});
+    assert.deepEqual(await (await post(payment)).json(),{operationId:receipt.operationId,replayed:true,due:0});
     assert.equal((await post({...payment,tips:190})).status,409);
     assert.equal(await db.financeOperation.count({where:{tenantId:tenant.id}}),1);
     const rows=await db.financeLedgerEntry.findMany({where:{tenantId:tenant.id},orderBy:{entryId:'asc'}});
@@ -77,6 +77,27 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.equal(operation.data.serviceAmount,3000);
     assert.deepEqual(operation.data.positionMovements.filter(x=>x.component==='position').map(x=>[x.positionId,x.amount]),
       [['p1',1200],['p2',800],['p2',1000]]);
+
+    const partialId='visit-partial';
+    await db.record.create({data:{tenantId:tenant.id,recordId:partialId,data:{
+      person:{key:personKey},date:'2026-12-07',from:'12:00',to:'14:00',
+      procedures:[{id:'p1',name:'Окрашивание',cost:1200},{id:'p2',name:'Стрижка',cost:1800}],
+    }}});
+    const partialUrl=url.replace(/visit-cash$/,partialId);
+    const postPart=payment=>fetch(partialUrl,{method:'POST',headers,body:JSON.stringify(payment)});
+    const firstAmount=await postPart({requestId:randomUUID(),serviceAmount:1000,expectedDue:3000,finalizeDebt:true,
+      allocations:[{walletId:'cash',amount:1000}]});
+    assert.equal(firstAmount.status,200,await (firstAmount.ok?Promise.resolve(''):firstAmount.clone().text()));
+    assert.equal((await firstAmount.json()).due,2000);
+    const due=()=>db.$queryRaw`SELECT "outstandingAmount" FROM "LoyaltyPersonalAccountDebt" WHERE "tenantId"=${tenant.id} AND "sourceId"=${partialId}`;
+    assert.equal(Number((await due())[0].outstandingAmount),2000);
+    assert.deepEqual(await (await fetch(partialUrl,{headers})).json(),{available:true,due:2000});
+    const rest=await postPart({requestId:randomUUID(),serviceAmount:2000,expectedDue:2000,
+      allocations:[{walletId:'card',amount:2000}]});
+    assert.equal(rest.status,200,await (rest.ok?Promise.resolve(''):rest.clone().text()));
+    assert.equal((await rest.json()).due,0);
+    assert.equal(Number((await due())[0].outstandingAmount),0);
+    assert.equal(await db.financeOperation.count({where:{tenantId:tenant.id,sourceId:partialId,kind:'payment'}}),2);
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
     await api.close();

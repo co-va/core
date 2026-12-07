@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma.service';
+import {syncPersonalAccountDebt} from '../loyalty/personal-account-state';
 
 type Db=PrismaService|Prisma.TransactionClient;
 type Obj=Record<string,unknown>;
@@ -27,7 +28,7 @@ export async function readProfessionalJournalCashFacts(db:Db,tenantId:string,rec
   if(!personKey)return null;
   const source=snapshotWhere(tenantId,recordId);
   const workplaceKey=text(raw.workplaceId);
-  const [settlement,payments,auxiliary,programs,workplace,person,recordEvents]=await Promise.all([
+  const [settlement,payments,auxiliary,programs,workplace,person,recordEvents,debts]=await Promise.all([
     db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:source}}),
     db.financeOperation.findMany({where:{...source,kind:{in:['payment','refund']}},orderBy:{operationId:'asc'},
       select:{operationId:true,kind:true,status:true,updatedAt:true,data:true}}),
@@ -37,14 +38,16 @@ export async function readProfessionalJournalCashFacts(db:Db,tenantId:string,rec
     workplaceKey?db.workplace.findUnique({where:{tenantId_key:{tenantId,key:workplaceKey}}}):null,
     db.person.findUnique({where:{tenantId_key:{tenantId,key:personKey}}}),
     db.recordEvent.findMany({where:{tenantId,recordId},orderBy:{id:'asc'},select:{id:true,data:true}}),
+    db.$queryRaw<Array<{id:string;updatedAt:Date}>>`SELECT id, "updatedAt" FROM "LoyaltyPersonalAccountDebt"
+      WHERE "tenantId"=${tenantId} AND "sourceType"='record' AND "sourceId"=${recordId}`,
   ]);
   const aux=obj(auxiliary?.data);
   return {
     version:hash({record:record.updatedAt,settlement:settlement?.updatedAt,payments:payments.map(p=>[p.operationId,p.updatedAt]),
-      walletState:auxiliary?.updatedAt,programs:programs.map(p=>[p.depositId,p.updatedAt]),workplace,person:person?.updatedAt,recordEvents}),
+      walletState:auxiliary?.updatedAt,programs:programs.map(p=>[p.depositId,p.updatedAt]),workplace,person:person?.updatedAt,recordEvents,debt:debts[0]}),
     record:{...raw,id:recordId,person:{...recordPerson,key:personKey}},
     settlement:settlement?.data??null,payments,programs,workplace,timeZone:workplace?.timeZone??null,
-    wallets:arr(aux.wallets),deletedWalletIds:arr(aux.walletDeletedIds),personData:person?.data??null,recordEvents,
+    wallets:arr(aux.wallets),deletedWalletIds:arr(aux.walletDeletedIds),personData:person?.data??null,recordEvents,debt:debts[0]??null,
   };
 }
 
@@ -77,7 +80,9 @@ export async function persistProfessionalJournalCashFacts(db:PrismaService,tenan
     !/^[a-zA-Z0-9][a-zA-Z0-9_-]{9,127}$/.test(requestId)||!/^professional-cash:[a-f0-9]{64}$/.test(operationId)||
     !/^[a-f0-9]{64}$/.test(version)||!/^[a-f0-9]{64}$/.test(intent)||!Number.isFinite(occurredAt.getTime()))throw new Error('INVALID_PAYMENT_FACTS');
   const {entries,data,settlement}=checkWrites(plan);
-  const entryDigest=hash({recordId,operationId,requestId,occurredAt,entries,settlement,data});
+  const due=cents(plan.dueAfter??0)/100;
+  const debt=obj(obj(plan.effects).debt);
+  const entryDigest=hash({recordId,operationId,requestId,occurredAt,entries,settlement,data,due,debt});
   return db.$transaction(async tx=>{
     await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${recordId} FOR UPDATE`;
     const receipt=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}});
@@ -85,7 +90,7 @@ export async function persistProfessionalJournalCashFacts(db:PrismaService,tenan
       const recorded=obj(obj(receipt.data).professionalWrite);
       if(receipt.sourceType!=='record'||receipt.sourceId!==recordId||recorded.requestId!==requestId||recorded.intent!==intent)
         throw new Error('PAYMENT_REQUEST_CONFLICT');
-      return {operationId,replayed:true};
+      return {operationId,replayed:true,due:cents(recorded.due??0)/100};
     }
     const current=await readProfessionalJournalCashFacts(tx,tenantId,recordId);
     if(!current||current.version!==version)throw new Error('PAYMENT_FACTS_CHANGED');
@@ -94,13 +99,19 @@ export async function persistProfessionalJournalCashFacts(db:PrismaService,tenan
       create:{...source,data:json(settlement)},update:{data:json(settlement)}});
     const written=await tx.financeOperation.create({
       data:{...source,operationId,kind:'payment',occurredAt,
-        data:json({...data,professionalWrite:{requestId,entitlement:'journal-cash',entryDigest,intent}})},
+        data:json({...data,professionalWrite:{requestId,entitlement:'journal-cash',entryDigest,intent,due}})},
     });
     await tx.financeLedgerEntry.createMany({data:entries.map(entry=>({
       ...source,financeOperationId:written.id,entryId:text(entry.entryId),walletId:text(entry.walletId),
       amount:cents(entry.amount)/100,direction:text(entry.direction),economicType:text(entry.economicType),occurredAt,
       data:json({component:entry.component,walletName:entry.walletName}),
     }))});
-    return {operationId,replayed:false};
+    if(Object.keys(debt).length){
+      if(text(debt.personKey)!==text(obj(current.record.person).key)||cents(debt.outstandingAmount)!==cents(due))
+        throw new Error('INVALID_PAYMENT_FACTS');
+      await syncPersonalAccountDebt(tx,{tenantId,personKey:text(debt.personKey),sourceType:'record',sourceId:recordId,
+        occurredAt,outstandingAmount:due,data:{settlement,workplace:data.workplace,paymentOperationId:operationId}});
+    }
+    return {operationId,replayed:false,due};
   },{isolationLevel:'Serializable'});
 }

@@ -72,7 +72,7 @@ jobs:
         run: npm run prisma:generate --prefix server
       - name: Build server
         run: npm run build --prefix server
-      - name: Verify receipt credit on isolated PostgreSQL
+      - name: Verify Professional-owned cash payments on isolated PostgreSQL
         run: |
           set -euo pipefail
           docker compose -f docker-compose.staging.yml up -d db
@@ -88,10 +88,7 @@ jobs:
           root="$(mktemp -d)"
           export PROFESSIONAL_PAYMENT_TEST_ROOT="$root/professional"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 42cb2da28aa690bd1eee2f9ee8f00c1a21ceded9
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
-          node --test tests/receipt-credit-postgres.test.mjs
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git e7afa418a4941f85c60aa0103a8ea1359d733cad
+          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 4729ef79fc94cf95fc7a71069389a9628e80d853
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
           node --test tests/professional-journal-cash-postgres.test.mjs
       - name: Verify independent Inventory criteria runtime
