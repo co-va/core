@@ -1075,148 +1075,66 @@ export class InventoryService {
   }
 
   async receivePurchaseOrder(tenantId: string, orderId: string, body: unknown) {
-    const raw = objectValue(body);
-    if (!raw.receivedAt) throw new BadRequestException('Укажите дату получения заказа');
-    const receivedAt = new Date(String(raw.receivedAt));
-    if (!Number.isFinite(receivedAt.getTime())) throw new BadRequestException('Некорректная дата поступления');
-    await this.prisma.$transaction(async (tx: Tx) => {
-      // An atomic status transition owns the one and only inventory receipt.
-      const claimed = await tx.inventoryPurchaseOrder.updateMany({
-        where: { tenantId, orderId, status: 'paid', financeOperationId: { not: '' } },
-        data: { status: 'received', receivedAt },
+    const raw=objectValue(body);
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+      const order=await tx.inventoryPurchaseOrder.findUnique({
+        where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
       });
-      if (claimed.count !== 1) {
-        const existing = await tx.inventoryPurchaseOrder.findUnique({
-          where: { tenantId_orderId: { tenantId, orderId } },
-        });
-        if (existing?.status === 'received') return;
-        throw new BadRequestException('Получить можно только оплаченный заказ');
+      const ids=[...new Set<string>((order?.lines||[]).map((line:AnyRecord)=>line.itemId))];
+      const items=ids.length?await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null},
+        select:{itemId:true,unit:true,packageQuantity:true,grossWeight:true,tareWeight:true}}):[];
+      const facts=order?{status:order.status,financeOperationId:order.financeOperationId,supplier:order.supplier,
+        lines:order.lines.map((line:AnyRecord)=>({id:line.id,itemId:line.itemId,name:line.name,unit:line.unit,
+          packages:line.packages,packPrice:line.packPrice,packageSize:line.packageSize,sku:line.sku,barcode:line.barcode}))}:null;
+      const decision=await planProfessionalPurchaseOrder('receipt',{order:facts,items,command:{
+        receivedAt:raw.receivedAt,allocations:raw.allocations,rejections:raw.rejections,
+      }});
+      if(decision.noop===true&&order?.status==='received')return;
+      if(!order||decision.noop!==false||!Array.isArray(decision.lines)||!Array.isArray(decision.claims))
+        throw new BadRequestException('Некорректный план приёмки.');
+      const receivedAt=new Date(String(decision.receivedAt));
+      if(!Number.isFinite(receivedAt.getTime()))throw new BadRequestException('Некорректная дата поступления.');
+      const orderLineById=new Map<string,AnyRecord>(order.lines.map((line:AnyRecord)=>[line.id,line]));
+      for(const row of decision.lines){
+        if(!row||!ids.includes(row.itemId)||!text(row.storageLocationId)||!Number.isFinite(row.quantity)||row.quantity<0||
+          (row.unitCost!==null&&(!Number.isFinite(row.unitCost)||row.unitCost<0))||
+          (row.containerDelta!==null&&(!Number.isSafeInteger(row.containerDelta)||row.containerDelta<=0)))
+          throw new BadRequestException('Некорректная строка прихода.');
       }
-      const order = await tx.inventoryPurchaseOrder.findUnique({
-        where: { tenantId_orderId: { tenantId, orderId } },
-        include: { lines: { orderBy: { position: 'asc' } } },
-      });
-      if (!order || !order.lines.length) throw new BadRequestException('Пустой заказ нельзя принять');
-      const itemIds = [...new Set(order.lines.map((line: AnyRecord) => line.itemId))];
-      const actualItems = await tx.inventoryItem.findMany({
-        where: { tenantId, itemId: { in: itemIds }, archivedAt: null },
-      });
-      const byId = new Map((actualItems as AnyRecord[]).map(item => [item.itemId, item]));
-      if (byId.size !== itemIds.length || order.lines.some((line: AnyRecord) =>
-        text(byId.get(line.itemId)?.unit) !== line.unit)) {
-        throw new BadRequestException('Карточка материала изменилась или удалена. Проверьте заказ перед приходом');
+      for(const row of decision.claims){
+        if(!row||orderLineById.get(row.lineId)?.itemId!==row.itemId||!Number.isSafeInteger(row.packages)||row.packages<=0||
+          !Number.isFinite(row.packPrice)||row.packPrice<0||!Number.isFinite(row.amount)||row.amount<0||!text(row.reason))
+          throw new BadRequestException('Некорректная строка возврата.');
       }
-      // Physical allocations are decided at RECEIPT, not in the supplier order.
-      // Legacy clients without allocations retain their original primary receipt.
-      const allocations = Array.isArray(raw.allocations) ? raw.allocations.map(objectValue) : null;
-      const rejections = Array.isArray(raw.rejections) ? raw.rejections.map(objectValue) : [];
-      const orderByItem = new Map((order.lines as AnyRecord[]).map(line=>[text(line.id)||line.itemId,line]));
-      const findLine = (row: AnyRecord) => {
-        if (row.lineId) {
-          const line=orderByItem.get(text(row.lineId));
-          return line && (!row.itemId || line.itemId===text(row.itemId)) ? line : null;
-        }
-        const matching=(order.lines as AnyRecord[]).filter(line=>line.itemId===text(row.itemId));
-        return matching.length===1 ? matching[0] : null;
-      };
-      const receivedByItem = new Map<string, number>();
-      const rejectedByItem = new Map<string, number>();
-      const receiptParts: AnyRecord[] = [];
-      const rejectionParts: AnyRecord[] = [];
-      if (allocations) {
-        if (allocations.length > 500 || rejections.length > 500) throw new BadRequestException('Слишком много строк приёмки.');
-        for (const row of allocations) {
-          const line=findLine(row), locationId=text(row.storageLocationId);
-          if (!line || !locationId) throw new BadRequestException('Уточните предложение или склад приёмки.');
-          const itemId=line.itemId, lineId=text(line.id)||itemId;
-          const packages = Number(row.packages);
-          if (!Number.isSafeInteger(packages) || packages <= 0) throw new BadRequestException('Приёмка ведётся целыми упаковками.');
-          receivedByItem.set(lineId,(receivedByItem.get(lineId)||0)+packages);
-          receiptParts.push({itemId,lineId,locationId,packages});
-        }
-        for (const row of rejections) {
-          const line=findLine(row);
-          if (!line) throw new BadRequestException('Уточните предложение возврата.');
-          const itemId=line.itemId,lineId=text(line.id)||itemId;
-          const packages = Number(row.packages), reason = text(row.reason);
-          if (!Number.isSafeInteger(packages) || packages <= 0 || !reason) throw new BadRequestException('Укажите число возвращённых упаковок и причину.');
-          rejectedByItem.set(lineId,(rejectedByItem.get(lineId)||0)+packages);
-          rejectionParts.push({itemId,lineId,packages,reason});
-        }
-        for (const line of order.lines as AnyRecord[]) {
-          const lineId=text(line.id)||line.itemId;
-          if ((receivedByItem.get(lineId)||0)+(rejectedByItem.get(lineId)||0)!==line.packages)
-            throw new BadRequestException('Приёмка и возвраты должны точно совпадать с количеством в заказе: ' + line.name);
-        }
-        await this.assertStorageLocations(tx, tenantId, receiptParts.map(part => part.locationId));
-      } else {
-        if (rejections.length) throw new BadRequestException('Для возврата при получении укажите распределение по складам.');
-        for (const line of order.lines as AnyRecord[]) receiptParts.push({
-          itemId:line.itemId,lineId:text(line.id)||line.itemId,locationId:PRIMARY_STORAGE,packages:line.packages,
-        });
-      }
-      const movementId = 'inventory-order-receipt-' + orderId;
-      const previous = await tx.inventoryMovement.findFirst({
-        where: { tenantId, sourceType: 'inventory-purchase-order', sourceId: orderId },
+      await this.assertStorageLocations(tx,tenantId,decision.lines.map((row:AnyRecord)=>row.storageLocationId));
+      // Compare and set is the storage invariant, not a second receipt planner.
+      const claimed=await tx.inventoryPurchaseOrder.updateMany({
+        where:{tenantId,orderId,status:'paid',financeOperationId:{not:''}},data:{status:'received',receivedAt},
       });
-      if (previous) throw new BadRequestException('По этому заказу приход уже был создан');
-      const plannedReceipts = receiptParts.map(part => {
-          const line = orderByItem.get(part.lineId) as AnyRecord;
-          const item = byId.get(part.itemId) as AnyRecord;
-          const weighted = ['г', 'гр', 'гр.', 'грамм', 'граммы'].includes(
-            String(line.unit).toLocaleLowerCase('ru-RU'));
-          const savedSize = decimalNumber(line.packageSize);
-          const currentSize = decimalNumber(item.packageQuantity);
-          const gross = item.grossWeight == null ? 0 : decimalNumber(item.grossWeight);
-          const tare = item.tareWeight == null ? null : decimalNumber(item.tareWeight);
-          // Gross is the weight of a full tube. If tare is not measured yet,
-          // count ALL gross grams as product; zero tare is a valid reading.
-          // If tare is known, it is excluded from usable product and cost per
-          // gram. A recorded net/packageQuantity is used when gross is absent.
-          if (gross > 0 && tare !== null && tare > gross) {
-            throw new BadRequestException('Масса тары превышает вес полной упаковки: ' + text(line.name));
-          }
-          const measuredSize = gross > 0 ? gross - (tare === null ? 0 : tare) : 0;
-          const size = weighted && gross > 0 ? measuredSize
-            : currentSize > 0 ? currentSize
-            : savedSize > 0 ? savedSize : 0;
-          // A physical receipt by pieces is valid without any known mass.
-          // Unmeasured grams are not invented; receipts record tube count.
-          if (!weighted && size <= 0) throw new BadRequestException('Проверьте количество в упаковке: ' + text(line.name));
-          return {
-            itemId: line.itemId,
-            quantity: part.packages * size,
-            unitCost: size > 0 ? decimalNumber(line.packPrice) / size : null,
-            containerDelta: weighted ? part.packages : null,
-            storageLocationId: part.locationId,
-            supplier: order.supplier, offerId: '',
-            note:[line.sku ? 'Артикул: '+line.sku : '',line.barcode ? 'Штрихкод: '+line.barcode : '',
-              weighted && size===0 ? 'Тюбики получены; вес содержимого пока не определён' : ''].filter(Boolean).join(' · '),
-          };
-      });
-      if (plannedReceipts.length) {
-        await this.createMovementInTx(tx, tenantId, {
-          movementId, kind: 'RECEIPT', sourceType: 'inventory-purchase-order',
-          sourceId: orderId, occurredAt: receivedAt,
-          supplier: order.supplier, note: 'Приход по заказу', lines: plannedReceipts,
-        }, { allowPurchaseOrderReceipt: true });
+      if(claimed.count!==1)throw new BadRequestException('Заказ изменился. Обновите список.');
+      const movementId='inventory-order-receipt-'+orderId;
+      if(await tx.inventoryMovement.findFirst({where:{tenantId,sourceType:'inventory-purchase-order',sourceId:orderId}}))
+        throw new BadRequestException('По этому заказу приход уже был создан');
+      if(decision.lines.length){
+        await this.createMovementInTx(tx,tenantId,{
+          movementId,kind:'RECEIPT',sourceType:'inventory-purchase-order',sourceId:orderId,occurredAt:receivedAt,
+          supplier:order.supplier,note:'Приход по заказу',lines:decision.lines.map((row:AnyRecord)=>({
+            itemId:row.itemId,quantity:row.quantity,unitCost:row.unitCost,containerDelta:row.containerDelta,
+            storageLocationId:row.storageLocationId,supplier:order.supplier,offerId:'',note:text(row.note),
+          })),
+        },{allowPurchaseOrderReceipt:true});
       }
-      for (const part of rejectionParts) {
-        const ordered = orderByItem.get(part.lineId) as AnyRecord;
-        await tx.inventorySupplierClaim.create({ data: {
-          tenantId, claimId: randomUUID(), orderId, itemId:part.itemId,orderLineId:ordered.id||null,
-          sourceKind: 'receipt-rejection', packages: part.packages,
-          packPrice: ordered.packPrice, amount: Math.round(part.packages * decimalNumber(ordered.packPrice) * 100) / 100,
-          reason: part.reason,
-        } });
+      for(const claim of decision.claims){
+        await tx.inventorySupplierClaim.create({data:{
+          tenantId,claimId:randomUUID(),orderId,itemId:claim.itemId,orderLineId:claim.lineId,
+          sourceKind:'receipt-rejection',packages:claim.packages,packPrice:claim.packPrice,amount:claim.amount,reason:claim.reason,
+        }});
       }
-      await tx.inventoryPurchaseOrder.update({
-        where: { id: order.id }, data: { receiptMovementId: plannedReceipts.length ? movementId : '' },
-      });
-    }, { timeout: 60000, maxWait: 10000 });
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{receiptMovementId:decision.lines.length?movementId:''}});
+    },{timeout:60000,maxWait:10000});
     return this.snapshot(tenantId);
   }
-
 
   // An accepted purchase can be returned to its supplier. This is a separate
   // OUT movement, never an ordinary RETURN (which means goods coming IN).
