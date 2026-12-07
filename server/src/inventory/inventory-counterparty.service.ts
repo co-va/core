@@ -40,13 +40,6 @@ function catalogEffectiveDate(value: unknown): Date {
     throw new BadRequestException('Некорректная дата начала действия каталога.');
   return result;
 }
-// Compare the actual pricing facts, not file hashes or availability.
-function catalogPriceChanged(previous: {listPrice?:unknown;actualPrice?:unknown;discountPercent?:unknown}, next: Row) {
-  const numeric=(value:unknown)=>value==null?null:Number(value);
-  return numeric(previous.listPrice)!==numeric(next.listPrice)
-    || numeric(previous.discountPercent)!==numeric(next.discountPercent)
-    || (next.actualPrice!=null&&numeric(previous.actualPrice)!==numeric(next.actualPrice));
-}
 function catalogArticleIndex<T extends {supplierSku?:unknown;barcode?:unknown}>(rows:T[]) {
   const norm=(value:unknown)=>plain(value).toLocaleUpperCase('ru-RU');
   const bySku=new Map<string,T[]>(),byBarcode=new Map<string,T[]>();
@@ -234,37 +227,6 @@ export class InventoryCounterpartyService {
     return { format: parsed.format, status: parsed.status, count: parsed.rows.length,
       sample: parsed.rows.slice(0, 30), errors: parsed.errors.slice(0, 30) };
   }
-  // Only unambiguous identifiers allow excluded choices to survive a new file revision.
-  // Ambiguous rows remain excluded in their original revision, never auto-excluded elsewhere.
-  private excludedFromPrevious(previous: Array<{supplierSku: string; barcode: string; excludedAt: Date | null}>, current: Row[]) {
-    const key = (value: unknown) => plain(value).toLocaleUpperCase('ru-RU');
-    const counts = (values: string[]) => {
-      const seen = new Map<string, number>();
-      values.filter(Boolean).forEach(value => seen.set(value, (seen.get(value) || 0) + 1));
-      return seen;
-    };
-    const oldSku = counts(previous.map(row => key(row.supplierSku)));
-    const oldBarcode = counts(previous.map(row => key(row.barcode)));
-    const newSku = counts(current.map(row => key(row.supplierSku)));
-    const newBarcode = counts(current.map(row => key(row.barcode)));
-    const bySku = new Map(previous.map(row => [key(row.supplierSku), row]));
-    const byBarcode = new Map(previous.map(row => [key(row.barcode), row]));
-    return current.map(row => {
-      const sku = key(row.supplierSku), barcode = key(row.barcode);
-      const candidates = new Set<typeof previous[number]>();
-      if (sku && oldSku.get(sku) === 1 && newSku.get(sku) === 1)
-        candidates.add(bySku.get(sku)!);
-      if (barcode && oldBarcode.get(barcode) === 1 && newBarcode.get(barcode) === 1)
-        candidates.add(byBarcode.get(barcode)!);
-      if (candidates.size !== 1) return null;
-      const old = [...candidates][0];
-      // A changed barcode with unchanged SKU can mean an entirely different product.
-      if (sku && key(old.supplierSku) === sku && barcode && old.barcode
-        && key(old.barcode) !== barcode) return null;
-      return old.excludedAt || null;
-    });
-  }
-
   async setExcluded(tenantId: string, id: string, body: { rowIds?: string[]; excluded?: boolean }) {
     await this.requireAccess(tenantId);
     await this.company(tenantId, id);
@@ -368,42 +330,50 @@ export class InventoryCounterpartyService {
     const identityLock=`inventory-order:${tenantId}`;
     await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${identityLock}))`;
     await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${id}))) AS guard`;
-    const current=await tx.inventoryCounterpartyPriceList.findFirst({
-      where:{tenantId,counterpartyId:id,parserStatus:'READY'},orderBy:catalogDateOrder,
-    });
-    const historicalOnly=Boolean(current&&effectiveFrom<current.effectiveFrom);
     const duplicate=await tx.inventoryCounterpartyPriceList.findFirst({
       where:{tenantId,counterpartyId:id,sha256:hash,effectiveFrom},
       select:{id:true,revision:true,parserStatus:true,effectiveFrom:true,historicalOnly:true},
     });
     if(duplicate)return {...duplicate,duplicate:true};
-    const previousReady=parsed.status==='READY'?(historicalOnly
-      ? await tx.inventoryCounterpartyPriceList.findFirst({
-          where:{tenantId,counterpartyId:id,parserStatus:'READY',effectiveFrom:{lte:effectiveFrom}},orderBy:catalogDateOrder,
-        }) : current) : null;
+    const lists=await tx.inventoryCounterpartyPriceList.findMany({
+      where:{tenantId,counterpartyId:id},select:{id:true,revision:true,effectiveFrom:true,parserStatus:true},
+    });
+    const dates=await planProfessionalPurchaseOrder('catalog-period',{lists,effectiveFrom,status:parsed.status});
+    const byId=new Map<string,Record<string,any>>(lists.map((row:Record<string,any>)=>[row.id,row]));
+    const current=dates.currentId?byId.get(dates.currentId):null;
+    const previousReady=dates.previousId?byId.get(dates.previousId):null;
+    if((dates.currentId&&!current)||(dates.previousId&&!previousReady)||typeof dates.historicalOnly!=='boolean')
+      throw new BadRequestException('Некорректный период каталога.');
+    const historicalOnly=dates.historicalOnly;
     const prior=previousReady?await tx.inventoryCounterpartyCatalogItem.findMany({
       where:{tenantId,priceListId:previousReady.id},
+      select:{id:true,supplierSku:true,barcode:true,listPrice:true,actualPrice:true,discountPercent:true,excludedAt:true,position:true},
     }):[];
-    const index=catalogArticleIndex<any>(prior);
-    const incoming=catalogArticleIndex<Row>(parsed.rows);
-    const matched=parsed.rows.map(row=>{
-      const candidates=index.matches(row);
-      if(candidates.length>1 || (candidates.length===1&&incoming.matches(candidates[0]).length!==1))
-        throw new BadRequestException('Невозможно однозначно сопоставить товар «'+row.name+'» с предыдущим каталогом.');
-      return {row,previous:candidates[0]};
+    const revision=await planProfessionalPurchaseOrder('catalog-revision',{prior,incoming:parsed.rows.map(row=>({
+      name:row.name,supplierSku:row.supplierSku,barcode:row.barcode,listPrice:row.listPrice,
+      actualPrice:row.actualPrice,discountPercent:row.discountPercent,
+    }))});
+    if(!Array.isArray(revision.matches)||revision.matches.length!==parsed.rows.length||typeof revision.changed!=='boolean')
+      throw new BadRequestException('Некорректный план каталога.');
+    const priorById=new Map<string,AnyRecord>(prior.map((row:Record<string,any>)=>[row.id,row]));
+    const matched=parsed.rows.map((row,i)=>{
+      const plan=revision.matches[i];
+      if(!plan||(plan.previousId&&!priorById.has(plan.previousId))||
+        (!plan.previousId&&(!Number.isSafeInteger(plan.position)||plan.position<=0)))
+        throw new BadRequestException('Некорректная строка плана каталога.');
+      return {row,previous:plan.previousId?priorById.get(plan.previousId):undefined,position:plan.position,excludedAt:plan.excludedAt};
     });
-    const changed=matched.some(({row,previous})=>previous&&catalogPriceChanged(previous,row));
+    const changed=revision.changed;
     let list:any;
     if(previousReady&&!changed){
       // Same price period: only availability/metadata and new positions.
       // Keep the confirmed price and effective date of each existing row.
-      let position=prior.reduce((max:number,row:any)=>Math.max(max,Number(row.position)||0),0);
       const additions=[];
-      for(const {row,previous} of matched){
+      for(const {row,previous,position} of matched){
         if(previous){
           const {position:_position,listPrice:_listPrice,actualPrice:_actualPrice,discountPercent:_discountPercent,...metadata}=row;
           await tx.inventoryCounterpartyCatalogItem.update({where:{id:previous.id},data:metadata});
-        }else additions.push({...row,position:++position,tenantId,priceListId:previousReady.id});
+        }else additions.push({...row,position,tenantId,priceListId:previousReady.id});
       }
       for(let i=0;i<additions.length;i+=500)
         await tx.inventoryCounterpartyCatalogItem.createMany({data:additions.slice(i,i+500)});
@@ -415,7 +385,7 @@ export class InventoryCounterpartyService {
       const last=await tx.inventoryCounterpartyPriceList.findFirst({
         where:{tenantId,counterpartyId:id},orderBy:{revision:'desc'},select:{revision:true},
       });
-      const inheritedExcluded=this.excludedFromPrevious(prior, parsed.rows);
+      const inheritedExcluded=matched.map(entry=>entry.excludedAt??null);
       list=await tx.inventoryCounterpartyPriceList.create({data:{
         tenantId,counterpartyId:id,revision:(last?.revision||0)+1,
         filename:file.originalname.slice(0,250),format:parsed.format,sha256:hash,
