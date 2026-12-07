@@ -1870,26 +1870,46 @@ export class InventoryService {
   async resolveTransferredItem(tenantId: string, input: AnyRecord, tx: Tx) {
     const rows = await tx.inventoryItem.findMany({ where: { tenantId, archivedAt: null,
       ...(text(input.itemId) ? { itemId: text(input.itemId) } : { name: text(input.material || input.name) }) } });
-    const matches = rows.filter((row: AnyRecord) => (!input.manufacturer || row.manufacturer === text(input.manufacturer)) && (!input.unit || row.unit === text(input.unit)));
-    if (matches.length !== 1) throw new BadRequestException('Не удалось однозначно определить позицию склада');
-    return matches[0];
+    const plan = await planProfessionalPurchaseOrder('warehouse-import', {
+      operation:'match', item:{manufacturer:input.manufacturer,unit:input.unit},
+      rows:rows.map((row:AnyRecord)=>({id:row.id,manufacturer:row.manufacturer,unit:row.unit})),
+    });
+    const selected = rows.find((row: AnyRecord) => row.id===plan.id);
+    if(!selected) throw new BadRequestException('Некорректный выбор импортируемой позиции.');
+    return selected;
   }
 
   async importOffer(tenantId:string,input:AnyRecord,targetId:string,tx:Tx) {
-    const item=await this.resolveTransferredItem(tenantId,input,tx);if(!text(input.supplier))throw new BadRequestException('Не указан поставщик');
-    const existing=await tx.inventorySupplierOffer.findMany({where:{tenantId,inventoryItemId:item.id,supplier:text(input.supplier)}});
-    if(!targetId&&existing.length>1)throw new BadRequestException('Не удалось однозначно определить предложение поставщика');
-    const offerId=targetId || existing[0]?.offerId || randomUUID();
-    const data={inventoryItemId:item.id,supplier:text(input.supplier),...(input.listPrice!==undefined?{listPrice:input.listPrice}:{}),...(input.actualPrice!==undefined?{actualPrice:input.actualPrice}:{}),...(input.supplierDiscount!==undefined?{discountPercent:input.supplierDiscount}:{}),...(input.supplierSku!==undefined?{supplierSku:text(input.supplierSku)}:{}),note:text(input.note)};
-    await tx.inventorySupplierOffer.upsert({where:{tenantId_offerId:{tenantId,offerId}},create:{tenantId,offerId,...data},update:data});return offerId;
+    const item=await this.resolveTransferredItem(tenantId,input,tx);
+    const existing=await tx.inventorySupplierOffer.findMany({
+      where:{tenantId,inventoryItemId:item.id,supplier:text(input.supplier)}, select:{offerId:true},
+    });
+    const draftId=randomUUID();
+    const plan=await planProfessionalPurchaseOrder('warehouse-import',{
+      operation:'offer', input:Object.fromEntries(['supplier','listPrice','actualPrice','supplierDiscount','supplierSku','note']
+        .filter(key=>key in input).map(key=>[key,input[key]])), candidates:existing,targetId,draftId,
+    });
+    if(![draftId,targetId,...existing.map((row:AnyRecord)=>row.offerId)].includes(plan.id)||
+        !plan.patch||Object.keys(plan.patch).some(key=>!['supplier','listPrice','actualPrice','discountPercent','supplierSku','note'].includes(key)))
+      throw new BadRequestException('Некорректный план импорта предложения.');
+    const data={...plan.patch,inventoryItemId:item.id};
+    await tx.inventorySupplierOffer.upsert({where:{tenantId_offerId:{tenantId,offerId:plan.id}},
+      create:{tenantId,offerId:plan.id,...data},update:data});
+    return plan.id;
   }
 
   async importItem(tenantId: string, input: AnyRecord, targetId: string, tx: Tx) {
-    if (!text(input.name) || !text(input.unit)) throw new BadRequestException('Не указано наименование или единица склада');
-    const matches = !targetId && !input.itemId ? await tx.inventoryItem.findMany({ where: { tenantId, archivedAt: null,
-      name: text(input.name), unit: text(input.unit), ...(input.manufacturer ? { manufacturer: text(input.manufacturer) } : {}) } }) : [];
-    if (matches.length > 1) throw new BadRequestException('Не удалось однозначно определить позицию склада');
-    const itemId = targetId || text(input.itemId) || matches[0]?.itemId || randomUUID();
+    const matches = !targetId && !input.itemId ? await tx.inventoryItem.findMany({
+      where:{tenantId,archivedAt:null,name:text(input.name),unit:text(input.unit),
+        ...(input.manufacturer?{manufacturer:text(input.manufacturer)}:{})}, select:{itemId:true},
+    }) : [];
+    const draftId=randomUUID();
+    const plan=await planProfessionalPurchaseOrder('warehouse-import',{
+      operation:'item',item:{name:input.name,unit:input.unit,itemId:input.itemId},targetId,candidates:matches,draftId,
+    });
+    const itemId=plan.id;
+    if(typeof itemId!=='string'||!itemId||![draftId,targetId,text(input.itemId),...matches.map((row:AnyRecord)=>row.itemId)].includes(itemId))
+      throw new BadRequestException('Некорректный план импорта карточки.');
     const existing = await tx.inventoryItem.findFirst({ where: { tenantId, itemId } });
     if (targetId && !existing) throw new NotFoundException('Перенесённая позиция склада не найдена');
     if (existing) await this.updateItem(tenantId, itemId, input, tx);
@@ -1900,41 +1920,59 @@ export class InventoryService {
   async importMovement(tenantId: string, input: AnyRecord, targetId: string, tx: Tx, initialStock = false) {
     const movementId = targetId || randomUUID();
     const item = await this.resolveTransferredItem(tenantId, input, tx);
-    const quantity = Number(input.quantity);
-    if (!Number.isFinite(quantity) || quantity <= 0) throw new BadRequestException('Количество имеет неверный формат');
-    if (!input.occurredAt) throw new BadRequestException('Не указана дата складского движения');
-    const existing = await tx.inventoryMovement.findFirst({ where: { tenantId, movementId }, include: { lines: true } });
-    const importedDate = new Date(input.occurredAt);
-    if (!Number.isFinite(importedDate.getTime())) throw new BadRequestException('Некорректная дата складского движения');
-    const oldLine = existing?.lines?.length === 1 ? existing.lines[0] : null;
-    const sameDay = existing && new Date(existing.occurredAt).toISOString().slice(0,10) === importedDate.toISOString().slice(0,10);
-    // Explicit imported rates and frozen rates from a previous import win.
-    const importedRate = input.unitCost != null ? input.unitCost
-      : input.kind === 'CONSUMPTION' && text(input.direction).toUpperCase() !== 'IN'
-        ? oldLine && sameDay
-          ? oldLine.costKnown === false ? null : Number(oldLine.unitCost)
-          : await this.consumptionUnitCostInTx(tx, tenantId, item, importedDate)
-        : null;
-    const raw = { ...input, movementId, historicalTransfer: true, lines: [{ itemId: item.itemId, quantity,
-      unitCost: importedRate, listPrice: input.listPrice, discountPercent: input.discountPercent, supplier: input.supplier, direction:input.direction, expectedQuantity:input.expectedQuantity,actualQuantity:input.actualQuantity, containerDelta:input.containerDelta, expectedContainerCount:input.expectedContainerCount, actualContainerCount:input.actualContainerCount }] };
+    await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId} AND id=${item.id} FOR UPDATE`;
+    const existing = await tx.inventoryMovement.findFirst({ where: { tenantId,movementId }, include: { lines:true } });
+    if (!existing && targetId && !initialStock) throw new NotFoundException('Перенесённое складское движение не найдено');
+    // Keep source credentials and all person/record fields out of the planner.
+    const current = existing && {
+      kind:existing.kind, occurredAt:existing.occurredAt, lines:existing.lines.map((line:AnyRecord)=>({
+        id:line.id,inventoryItemId:line.inventoryItemId,direction:line.direction,quantity:line.quantity,
+        unitCost:line.unitCost,costKnown:line.costKnown,
+      })),
+    };
+    const priorLine = current?.lines.length===1 ? current.lines[0] : null;
+    const inbound = priorLine?.direction==='IN' ? await tx.inventoryMovementAllocation.findMany({
+      where:{tenantId,inventoryMovementLineId:priorLine.id,lot:{tenantId,inventoryItemId:item.id}},
+      select:{id:true,inventoryLotId:true,lot:{select:{quantityRemaining:true}}},
+    }) : [];
+    await flushProfessionalWarehouseCosts(tx as Prisma.TransactionClient,tenantId,[item.id],1);
+    const periods=await tx.inventoryUnitCostPeriod.findMany({
+      where:{tenantId,inventoryItemId:item.id}, select:{effectiveFrom:true,unitCost:true},
+    });
+    const plan=await planProfessionalPurchaseOrder('warehouse-import',{
+      operation:'movement',item:{id:item.id},
+      input:{kind:input.kind,direction:input.direction,occurredAt:input.occurredAt,quantity:input.quantity,unitCost:input.unitCost},
+      current,periods,inbound,
+    });
+    const occurredAt=new Date(plan.occurredAt);
+    const {quantity,unitCost,amount,costKnown}=plan;
+    if(!Number.isFinite(occurredAt.getTime())||!Number.isFinite(quantity)||quantity<=0||
+        !Number.isFinite(unitCost)||unitCost<0||!Number.isFinite(amount)||amount<0||typeof costKnown!=='boolean'||
+        !Array.isArray(plan.lots))
+      throw new BadRequestException('Некорректный план складского импорта.');
     if (!existing) {
-      if (targetId && !initialStock) throw new NotFoundException('Перенесённое складское движение не найдено');
-      await this.createMovementInTx(tx, tenantId, raw);
+      await this.createMovementInTx(tx,tenantId,{...input,movementId,occurredAt,historicalTransfer:true,lines:[{
+        itemId:item.itemId,quantity,unitCost:costKnown?unitCost:null,listPrice:input.listPrice,
+        discountPercent:input.discountPercent,supplier:input.supplier,direction:input.direction,
+        expectedQuantity:input.expectedQuantity,actualQuantity:input.actualQuantity,containerDelta:input.containerDelta,
+        expectedContainerCount:input.expectedContainerCount,actualContainerCount:input.actualContainerCount,
+      }]},{explicitMovementPrices:true});
     } else {
-      if (existing.lines.length !== 1 || existing.lines[0].inventoryItemId !== item.id || existing.kind !== input.kind) throw new BadRequestException('Позиция или тип движения не совпадает с ID переноса');
-      const line = existing.lines[0];
-      const known = importedRate != null;
-      const allocations = await tx.inventoryMovementAllocation.findMany({ where: { inventoryMovementLineId: line.id } });
-      await tx.inventoryMovement.update({ where: { id: existing.id }, data: { occurredAt: new Date(input.occurredAt),
-        personKey: text(input.personKey), personUei: text(input.personUei), recordId: text(input.recordId),
-        procedureKey: text(input.procedureKey), workplaceKey: text(input.workplaceKey), note: text(input.note) } });
-      await tx.inventoryMovementLine.update({ where: { id: line.id }, data: { quantity, costKnown: known, unitCost: importedRate ?? 0, amount: quantity * (importedRate ?? 0) } });
-      if (line.direction === 'IN') for (const allocation of allocations) {
-        const lot = await tx.inventoryLot.findUnique({ where: { id: allocation.inventoryLotId } });
-        await tx.inventoryMovementAllocation.update({ where: { id: allocation.id }, data: { quantity, unitCost: importedRate ?? 0, amount: quantity * (importedRate ?? 0) } });
-        if (lot) await tx.inventoryLot.update({ where: { id: lot.id }, data: { quantityReceived: quantity,
-          quantityRemaining: Math.max(0, Number(lot.quantityRemaining) + quantity - Number(line.quantity)),
-          costKnown: known, unitCost: importedRate ?? 0, receivedAt: new Date(input.occurredAt) } });
+      if(!priorLine||priorLine.inventoryItemId!==item.id)
+        throw new BadRequestException('Позиция или тип движения не совпадает с ID переноса');
+      const allowed=new Map<string,string>(inbound.map((row:AnyRecord)=>[row.id,row.inventoryLotId]));
+      if(plan.lots.length!==allowed.size||plan.lots.some((row:AnyRecord)=>!row||allowed.get(row.allocationId)!==row.lotId||
+        !allowed.delete(row.allocationId)||!Number.isFinite(row.quantityRemaining)||row.quantityRemaining<0))
+        throw new BadRequestException('Некорректные партии складского импорта.');
+      await tx.inventoryMovement.update({where:{id:existing.id},data:{occurredAt,
+        personKey:text(input.personKey),personUei:text(input.personUei),recordId:text(input.recordId),
+        procedureKey:text(input.procedureKey),workplaceKey:text(input.workplaceKey),note:text(input.note)}});
+      await tx.inventoryMovementLine.update({where:{id:priorLine.id},data:{quantity,costKnown,unitCost,amount}});
+      for(const row of plan.lots){
+        await tx.inventoryMovementAllocation.update({where:{id:row.allocationId},data:{quantity,unitCost,amount}});
+        await tx.inventoryLot.updateMany({where:{tenantId,inventoryItemId:item.id,id:row.lotId},data:{
+          quantityReceived:quantity,quantityRemaining:row.quantityRemaining,costKnown,unitCost,receivedAt:occurredAt,
+        }});
       }
     }
     await this.rebuildItemCostingInTx(tx,tenantId,item.id,true);
