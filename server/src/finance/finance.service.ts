@@ -27,7 +27,7 @@ import {
 } from '../loyalty/deposit-state';
 import { resolvePersonPricePercent } from '../loyalty/price-condition';
 import { financeArticleCatalog, classifyFinanceLedger, financeArticleRoute, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
-import { projectPositionMovements, detailDepositPositionComponents } from './position-movements';
+import { planProfessionalPositionMovements,planProfessionalDepositPositionDetails } from './professional-position-plan';
 import { registeredFinanceArticle, resolveManualArticle } from './article-catalog';
 
 type JsonObject = Record<string, any>;
@@ -706,7 +706,7 @@ export class FinanceService {
   async savePositionMovementsInTx(db: Db,tenantId:string,operation:{id:string;operationId:string;kind:string;sourceType:string;sourceId:string}) {
     if(!['payment','refund'].includes(operation.kind))return;
     const rows=await db.financeOperation.findMany({where:{tenantId,sourceType:operation.sourceType,sourceId:operation.sourceId,kind:{in:['payment','refund']}},include:{ledgerEntries:true}});
-    const movements=projectPositionMovements(rows,rows.flatMap(row=>row.ledgerEntries),operation.id).get(operation.operationId);
+    const movements=(await planProfessionalPositionMovements(rows,rows.flatMap(row=>row.ledgerEntries),operation.id)).get(operation.operationId);
     const current=rows.find(row=>row.id===operation.id);
     if(!current)return;
     const data=clone(objectValue(current.data));
@@ -1626,9 +1626,9 @@ export class FinanceService {
     }
     const originalById=new Map(operations.map(row=>[row.operationId,row]));
     const refundedBefore=new Map<string,number>();
-    const positionProjection=projectPositionMovements(operations,ledger);
+    const positionProjection=await planProfessionalPositionMovements(operations,ledger);
     const articleCatalog=financeArticleCatalog(articles);
-    const operationRows = operations.map((row) => {
+    const operationDrafts = operations.map((row) => {
       const data=clone(objectValue(row.data));
       if (row.kind==='payment' && !data.depositDiscount) data.depositDiscount=savedDepositDiscount(data);
       if (row.kind==='refund' && row.originalOperationId) {
@@ -1637,9 +1637,13 @@ export class FinanceService {
         if (!data.depositDiscount && original) data.depositDiscount=depositDiscountForRefund(original.data,data.serviceAmount,before);
         if (row.status==='completed') refundedBefore.set(row.originalOperationId,money(before+money(data.serviceAmount)));
       }
+      return {row,data};
+    });
+    const operationRows=await mapProfessionalDepositPlans(operationDrafts,async ({row,data})=>{
       if(positionProjection.has(row.operationId)){
         const parts=positionProjection.get(row.operationId);
-        data.positionMovements=parts?detailDepositPositionComponents(parts,data,row.kind,accountingByOperation.get(row.operationId)||[]).map(part=>({...part,articleClass:financeArticleRoute(articleCatalog,part.route)})):null;
+        const detailed=parts?await planProfessionalDepositPositionDetails(parts,data,row.kind,accountingByOperation.get(row.operationId)||[]):null;
+        data.positionMovements=detailed?.map(part=>({...part,articleClass:financeArticleRoute(articleCatalog,part.route)}))??null;
       }
       const accounting=accountingByOperation.get(row.operationId);
       if (accounting?.length) data.depositAccounting=accounting;
