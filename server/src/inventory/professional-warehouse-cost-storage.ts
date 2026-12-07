@@ -75,8 +75,12 @@ export async function refreshProfessionalWarehouseCost(tx:Prisma.TransactionClie
     const known=Number.isFinite(line?.unitCost)&&line.unitCost>=0&&Number.isFinite(line?.amount)&&line.amount>=0;
     if(!line||!allowed.delete(line.id)||!unknown&&!known)throw new BadRequestException('Некорректная запись стоимости расхода.');
   }
-  await tx.inventoryUnitCostPeriod.deleteMany({where:{tenantId,inventoryItemId:itemId}});
-  if(next.length)await tx.inventoryUnitCostPeriod.createMany({data:next});
+  await tx.inventoryUnitCostPeriod.deleteMany({where:{tenantId,inventoryItemId:itemId,
+    effectiveFrom:{notIn:next.map((row:{effectiveFrom:Date})=>row.effectiveFrom)}}});
+  for(const row of next)await tx.inventoryUnitCostPeriod.upsert({
+    where:{tenantId_inventoryItemId_effectiveFrom:{tenantId,inventoryItemId:itemId,effectiveFrom:row.effectiveFrom}},
+    create:row,update:{unitCost:row.unitCost,catalogId:row.catalogId},
+  });
   await tx.inventoryItem.updateMany({where:{tenantId,id:itemId},data:{baseUnitPrice:plan.current}});
   for(const line of plan.lines)await tx.inventoryMovementLine.updateMany({
     where:{tenantId,inventoryItemId:itemId,id:line.id},

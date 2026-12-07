@@ -1,3 +1,4 @@
+import {flushProfessionalWarehouseCosts} from './professional-warehouse-cost-storage';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 
@@ -18,6 +19,15 @@ export async function readProfessionalRecordStockFacts(
   if(!row)return null;
   const record=obj(row.data),workplaceKey=text(record.workplaceId);
   const source={tenantId,sourceType:'record',sourceId:recordId};
+  const recipeIds=arr(record.consumableTemplates).flatMap(template=>arr(obj(template).groups)
+    .flatMap(group=>arr(obj(group).items).map(item=>text(obj(item).itemId))));
+  const [present,posted]=await Promise.all([
+    tx.inventoryItem.findMany({where:{tenantId,itemId:{in:[...requestedIds,...recipeIds]}},select:{id:true}}),
+    tx.inventoryMovementLine.findMany({where:{tenantId,movement:{tenantId,sourceType:'record-consumption',sourceId:recordId}},
+      select:{inventoryItemId:true},distinct:['inventoryItemId']}),
+  ]);
+  const pendingIds=[...new Set([...present.map(row=>row.id),...posted.map(row=>row.inventoryItemId)])];
+  if(pendingIds.length)await flushProfessionalWarehouseCosts(tx,tenantId,pendingIds,Math.min(pendingIds.length,1200));
   const [events,movements,workplace,settlement,payments,salesMovements]=await Promise.all([
     tx.recordEvent.findMany({
       where:{tenantId,recordId},orderBy:[{position:'asc'},{createdAt:'asc'},{id:'asc'}],select:{data:true},
