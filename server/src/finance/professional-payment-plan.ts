@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -261,7 +261,7 @@ function safeTimestamp(value: unknown) {
   return Number.isFinite(date.getTime()) ? date.toISOString() : '';
 }
 
-export async function planProfessionalDepositHistory(row: Row, ledger: Row[], withdrawal?: { amount: number; at: Date }) {
+function depositHistoryPayload(row: Row, ledger: Row[], discountOnly: boolean) {
   const depositId = text(row.depositId), terms = obj(row.terms);
   const links = new Map<string,string>(), originalIds = new Map<string,string>();
   const alias = (idValue: unknown) => {
@@ -277,7 +277,7 @@ export async function planProfessionalDepositHistory(row: Row, ledger: Row[], wi
   };
   const same = (value: unknown) => Boolean(depositId) && text(value) === depositId;
   const redactDeposit = (value: unknown) => same(value) ? 'd0' : '';
-  const allocationId = (row: Row) => row.depositId ?? row.sourceId ?? row.id;
+  const allocationId = (row: Row) => discountOnly ? (row.depositId ?? row.sourceId ?? row.id) : (row.depositId || row.sourceId || row.id);
   const facts = (op: Row) => obj(op.data);
   const earlier = new Set(ledger.filter(op => {
     if (op.kind !== 'payment') return false;
@@ -287,12 +287,12 @@ export async function planProfessionalDepositHistory(row: Row, ledger: Row[], wi
   }).map(op => text(op.operationId)).filter(Boolean));
   const participates = (op: Row) => {
     if (op.kind === 'deposit-funding' || op.kind === 'deposit-withdrawal') return op.sourceType === 'deposit' && same(op.sourceId);
-    if (op.kind === 'payment') return earlier.has(text(op.operationId));
+    if (op.kind === 'payment' && earlier.has(text(op.operationId))) return true;
     if (op.kind === 'refund' && earlier.has(text(op.originalOperationId))) return true;
     return ['payment','refund','deposit-import-spend'].includes(op.kind) &&
       rows(facts(op).depositAllocations).some(a => same(allocationId(a)));
   };
-  const operations = safeKind(terms.benefitType) !== 'discount' ? [] : ledger.filter(participates).map(op => {
+  const operations = discountOnly && safeKind(terms.benefitType) !== 'discount' ? [] : ledger.filter(participates).map(op => {
     const data = facts(op), discount = obj(data.depositDiscount), condition = obj(data.priceCondition), settlement = obj(data.settlement);
     // Keep presence of a different deposit (d1) distinct from no assigned
     // deposit, without sending its identity or linking it to this history.
@@ -304,18 +304,26 @@ export async function planProfessionalDepositHistory(row: Row, ledger: Row[], wi
       occurredAt: safeTimestamp(op.occurredAt), createdAt: safeTimestamp(op.createdAt),
       data: {
         amount: optionalNumber(data.amount), total: optionalNumber(data.total), serviceAmount: optionalNumber(data.serviceAmount),
-        depositAllocations: rows(data.depositAllocations).filter(a => same(allocationId(a))).map(a => ({ depositId:'d0', amount:num(a.amount) })),
+        depositAllocations: rows(data.depositAllocations).filter(a => same(allocationId(a))).map(a => ({ depositId:'d0', amount:num(a.amount),
+          principalAmount:optionalNumber(a.principalAmount), benefitAmount:optionalNumber(a.benefitAmount) })),
         depositDiscount: { depositId: distinct(discount.depositId), netAmount: optionalNumber(discount.netAmount), benefitAmount: optionalNumber(discount.benefitAmount) },
         priceCondition: { depositId: distinct(condition.depositId), programType: safeKind(condition.programType), type: text(condition.type) ? 'present' : '' },
         settlement: { planTotal: optionalNumber(settlement.planTotal), pricePercentTotal: optionalNumber(settlement.pricePercentTotal) },
       },
     };
   });
+  const wireRow = { depositId:'d0', status: safeKind(row.status), fundedDay:safeDay(row.fundedAt),
+    terms:{ benefitType:safeKind(terms.benefitType), benefitValue:num(terms.benefitValue), termMode:safeKind(terms.termMode),
+      termStartDate:safeDay(terms.termStartDate), termEndDate:safeDay(terms.termEndDate) },
+    principalBalance:num(row.principalBalance), benefitBalance:num(row.benefitBalance), balance:num(row.balance) };
+  return { wireRow, operations, originalIds };
+}
+
+export async function planProfessionalDepositHistory(row: Row, ledger: Row[], withdrawal?: { amount: number; at: Date }) {
+  const depositId=text(row.depositId);
+  const { wireRow, operations, originalIds }=depositHistoryPayload(row,ledger,true);
   const result = await calculate('deposit-history', {
-    row: { depositId:'d0', status: safeKind(row.status), terms: { benefitType:safeKind(terms.benefitType),
-      termMode:safeKind(terms.termMode), termStartDate:safeDay(terms.termStartDate), termEndDate:safeDay(terms.termEndDate) },
-      principalBalance:num(row.principalBalance), benefitBalance:num(row.benefitBalance), balance:num(row.balance) },
-    operations, withdrawal:withdrawal ? { amount:withdrawal.amount, day:safeDay(withdrawal.at) } : null,
+    row:wireRow, operations, withdrawal:withdrawal ? { amount:withdrawal.amount, day:safeDay(withdrawal.at) } : null,
   });
   if (!result) throw unavailable();
   const q = obj(result.quote);
@@ -512,4 +520,47 @@ export async function planProfessionalSpecialFinance(input: Row) {
   } else if (!['loan','investment'].includes(plan.entityType) || !['IN','OUT'].includes(plan.direction) ||
     plan.economicType!==plan.systemKey) throw unavailable();
   return plan;
+}
+
+export async function planProfessionalDepositNet(row: Row, ledger: Row[], at: Date, charge = 0) {
+  const {wireRow,operations}=depositHistoryPayload(row,ledger,false);
+  const result=await calculate('deposit-net-replay',{row:wireRow,operations,at:safeTimestamp(at),charge});
+  if (!result || ![result.available,result.remaining,result.remainingPrincipal,result.remainingBenefit].every(validMoney)) throw unavailable();
+  const a=result.allocation;
+  if (a !== null && (!a || ![a.amount,a.principalAmount,a.benefitAmount].every(validMoney))) throw unavailable();
+  return { available:result.available, remaining:result.remaining, remainingPrincipal:result.remainingPrincipal,
+    remainingBenefit:result.remainingBenefit, allocation:a };
+}
+
+export async function planProfessionalDepositActivity(mode: 'consume'|'restore'|'reconsume', row: Row, request: Row, input: {
+  occurredAt: Date; eligibilityAt?: Date; historical?: boolean; withdrawalPresent?: boolean; operations?: Row[];
+}) {
+  const {wireRow,operations}=depositHistoryPayload(row,input.operations||[],false);
+  let result;
+  try {
+    result=await calculate('deposit-activity',{
+      mode,row:wireRow,operations,eligibilityDay:safeDay(input.eligibilityAt??input.occurredAt),
+      paymentDay:safeDay(input.occurredAt),today:safeDay(new Date()),historical:input.historical===true,
+      withdrawalPresent:input.withdrawalPresent===true,
+      allocation:{amount:num(request.amount),principalAmount:num(request.principalAmount),benefitAmount:num(request.benefitAmount)},
+    });
+  } catch (error) {
+    if (error instanceof BadRequestException) {
+      const label=text(row.programName)||'Депозит';
+      if(error.message==='Депозит недоступен для оплаты')throw new BadRequestException(`Депозит «${label}» недоступен для оплаты`);
+      if(error.message==='На депозите недостаточно средств')throw new BadRequestException(`На депозите «${label}» недостаточно средств`);
+    }
+    throw error;
+  }
+  if (!result) throw unavailable();
+  let patch: { principalBalance:number; benefitBalance:number; balance:number; status:string } | null=null;
+  if (result.patch !== null) {
+    const { principalBalance,benefitBalance,balance,status }=obj(result.patch);
+    if (![principalBalance,benefitBalance,balance].every(validMoney)||!['active','closed'].includes(status)) throw unavailable();
+    patch={principalBalance,benefitBalance,balance,status};
+  }
+  const allocation=obj(result.allocation);
+  if(mode==='consume'&&(![allocation.amount,allocation.principalAmount,allocation.benefitAmount].every(validMoney)||
+    typeof result.historicalOnly !== 'boolean'|| !result.historicalOnly && !validMoney(result.available))) throw unavailable();
+  return { patch, allocation, historicalOnly:result.historicalOnly===true, available:result.available };
 }
