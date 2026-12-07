@@ -1,8 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
-import { depositHistoricalLedger } from './deposit-history';
-import { planProfessionalDepositExpiry, planProfessionalDepositHistory, planProfessionalDepositOpening } from '../finance/professional-payment-plan';
+import { planProfessionalDepositActivity, planProfessionalDepositExpiry, planProfessionalDepositHistory, planProfessionalDepositOpening } from '../finance/professional-payment-plan';
 
 type JsonObject = Record<string, any>;
 type Db = PrismaService | Prisma.TransactionClient;
@@ -260,176 +259,54 @@ export async function consumeDepositAllocations(
   db: Db, tenantId: string, values: unknown, expectedPersonKey: string,
   occurredAt: Date, historical = false, visitAt: Date | null = null,
 ) {
-  // The visit controls entitlement; the operation date controls when the
-  // payment was actually recorded. These dates must not be conflated.
   const eligibilityAt = visitAt || occurredAt;
-  const visitDay = eligibilityAt.toISOString().slice(0, 10);
-  const historicalVisit = visitDay < new Date().toISOString().slice(0, 10);
-  const historicalCutoff = new Date(visitDay + 'T23:59:59.999Z');
-  const requested = normalizedDepositAllocations(values);
-  const seen = new Set<string>();
+  // Read dated ledger facts only when the visit precedes today's UTC date.
+  const requiresHistory = eligibilityAt.toISOString().slice(0,10) < new Date().toISOString().slice(0,10);
+  const requested = normalizedDepositAllocations(values), seen = new Set<string>();
   const result: DepositAllocation[] = [];
-
   for (const request of requested) {
     if (seen.has(request.depositId)) throw new BadRequestException('Один депозит нельзя указать дважды');
     seen.add(request.depositId);
-    if(!historical) await expireDepositInstances(db, tenantId, request.depositId);
-    const row = await db.loyaltyDepositInstance.findUnique({
-      where: { tenantId_depositId: { tenantId, depositId: request.depositId } },
-    });
-    if (!row) throw new BadRequestException('Депозит не найден');
-    if (expectedPersonKey && row.personKey !== expectedPersonKey) throw new BadRequestException('Депозит принадлежит другому человеку');
-    // A past visit can be settled after the deposit has expired today.
-    // Never reopen its expired status; reconstruct dated spendable funds
-    // from FinanceOperation and ensure later payments
-    // cannot become overdrawn as a result of backfilled spending.
-    if (historical && row.status === 'expired'
-      && depositPriceEligibleAt(row, eligibilityAt)) {
-      if (!depositWasFundedAt(row, eligibilityAt) || !depositWasFundedAt(row, occurredAt)) {
-        throw new BadRequestException('Оплата раньше первого внесения депозита невозможна');
-      }
-      const operations = await db.financeOperation.findMany({
-        where: { tenantId, kind: { in: ['deposit-funding', 'deposit-withdrawal', 'payment', 'refund'] } },
-        orderBy: [{ occurredAt: 'asc' }, { createdAt: 'asc' }],
-      });
-      let historical;
-      try {
-        historical = depositHistoricalLedger(operations, row.depositId, row.terms, historicalCutoff, request.amount);
-      } catch (error) {
-        throw new BadRequestException(error instanceof Error ? error.message : 'Недостаточно средств на дату визита');
-      }
-      const split = historical.allocation;
-      if (!split) throw new BadRequestException('Не удалось определить списание по депозиту');
-      result.push({
-        depositId: row.depositId,
-        name: request.name || (row.programName || 'Депозит') + ' · историческая оплата',
-        amount: split.amount,
-        principalAmount: split.principalAmount,
-        benefitAmount: split.benefitAmount,
-      });
-      continue;
-    }
-    if (row.status !== 'active' || !depositPriceEligibleAt(row, eligibilityAt)
-      || !depositWasFundedAt(row, occurredAt)) {
-      throw new BadRequestException(`Депозит «${row.programName || 'Депозит'}» недоступен для оплаты`);
-    }
-    const principal = depositMoney(row.principalBalance);
-    const benefit = depositMoney(row.benefitBalance);
-    const available = depositMoney(row.balance);
-    // An old visit cannot consume top-ups received after that date. Check
-    // the entire ledger, including subsequent payments, for negative balances.
-    let historicalSplit: { amount: number; principalAmount: number; benefitAmount: number } | null = null;
-    if (historicalVisit) {
-      const operations = await db.financeOperation.findMany({
-        where: { tenantId, kind: { in: ['deposit-funding', 'deposit-withdrawal', 'payment', 'refund'] } },
-        orderBy: [{ occurredAt: 'asc' }, { createdAt: 'asc' }],
-      });
-      try {
-        historicalSplit = depositHistoricalLedger(
-          operations, row.depositId, row.terms, historicalCutoff, request.amount,
-        ).allocation;
-      } catch (error) {
-        throw new BadRequestException(error instanceof Error ? error.message : 'Недостаточно средств на дату визита');
-      }
-      if (!historicalSplit) throw new BadRequestException('Не удалось определить историческое списание');
-    }
-    if (request.amount > available + 0.009) throw new BadRequestException(`На депозите «${row.programName || 'Депозит'}» недостаточно средств`);
-
-    if (historicalSplit
-      && (historicalSplit.principalAmount > principal + 0.009
-        || historicalSplit.benefitAmount > benefit + 0.009)) {
-      throw new BadRequestException('Историческое списание превышает текущий остаток депозита');
-    }
-    const principalAmount = historicalSplit
-      ? historicalSplit.principalAmount : Math.min(principal, request.amount);
-    const benefitAmount = historicalSplit
-      ? historicalSplit.benefitAmount : Math.min(benefit, depositMoney(request.amount - principalAmount));
-    const nextPrincipal = depositMoney(principal - principalAmount);
-    const nextBenefit = depositMoney(benefit - benefitAmount);
-    const nextBalance = depositMoney(nextPrincipal + nextBenefit);
-    const mode = depositBenefitMode(row.terms);
-    const nextStatus = nextBalance <= 0.009 && mode !== 'discount' ? 'closed' : 'active';
-
-    await db.loyaltyDepositInstance.update({
-      where: { id: row.id },
-      data: {
-        principalBalance: nextPrincipal,
-        benefitBalance: nextBenefit,
-        balance: nextBalance,
-        status: nextStatus,
-      },
-    });
+    if (!historical) await expireDepositInstances(db,tenantId,request.depositId);
+    const row=await db.loyaltyDepositInstance.findUnique({where:{tenantId_depositId:{tenantId,depositId:request.depositId}}});
+    if(!row)throw new BadRequestException('Депозит не найден');
+    if(expectedPersonKey&&row.personKey!==expectedPersonKey)throw new BadRequestException('Депозит принадлежит другому человеку');
+    const operations=requiresHistory?await db.financeOperation.findMany({
+      where:{tenantId,kind:{in:['deposit-funding','deposit-withdrawal','payment','refund']}},
+      orderBy:[{occurredAt:'asc'},{createdAt:'asc'}],
+    }):[];
+    const plan=await planProfessionalDepositActivity('consume',row,request,{occurredAt,eligibilityAt,historical,operations});
+    if(plan.patch)await db.loyaltyDepositInstance.update({where:{id:row.id},data:plan.patch});
     result.push({
-      depositId: row.depositId,
-      name: request.name || `${row.programName || 'Депозит'} · остаток ${available}`,
-      amount: request.amount,
-      principalAmount: depositMoney(principalAmount),
-      benefitAmount: depositMoney(benefitAmount),
+      depositId:row.depositId,
+      name:request.name || (plan.historicalOnly ? (row.programName||'Депозит')+' · историческая оплата'
+        : `${row.programName||'Депозит'} · остаток ${plan.available}`),
+      amount:plan.allocation.amount,principalAmount:plan.allocation.principalAmount,benefitAmount:plan.allocation.benefitAmount,
     });
   }
   return result;
 }
 
-export async function restoreDepositAllocations(db: Db, tenantId: string, values: unknown, at: Date) {
-  const allocations = normalizedDepositAllocations(values);
-  for (const allocation of allocations) {
-    const row = await db.loyaltyDepositInstance.findUnique({
-      where: { tenantId_depositId: { tenantId, depositId: allocation.depositId } },
-    });
-    if (!row) throw new BadRequestException('Депозит для возврата не найден');
-    if (row.status === 'closed') {
-      const withdrawal = await db.financeOperation.findFirst({ where: { tenantId, kind: 'deposit-withdrawal',
-        sourceType: 'deposit', sourceId: row.depositId, status: 'completed' }, select: { id: true } });
-      if (withdrawal) throw new BadRequestException('Депозит расторгнут. Возврат на закрытый депозит недоступен.');
-    }
-    if (!depositTermActiveAt(row.terms, at) || row.status === 'expired') continue;
-    const principal = depositMoney(row.principalBalance);
-    const benefit = depositMoney(row.benefitBalance);
-    const principalRestore = Math.min(allocation.amount, allocation.principalAmount);
-    const benefitRestore = Math.min(depositMoney(allocation.amount - principalRestore), allocation.benefitAmount);
-    const nextPrincipal = depositMoney(principal + principalRestore);
-    const nextBenefit = depositMoney(benefit + benefitRestore);
-    const nextBalance = depositMoney(nextPrincipal + nextBenefit);
-    await db.loyaltyDepositInstance.update({
-      where: { id: row.id },
-      data: {
-        principalBalance: nextPrincipal,
-        benefitBalance: nextBenefit,
-        balance: nextBalance,
-        status: 'active',
-      },
-    });
+export async function restoreDepositAllocations(db: Db, tenantId:string, values:unknown, at:Date) {
+  for(const allocation of normalizedDepositAllocations(values)){
+    const row=await db.loyaltyDepositInstance.findUnique({where:{tenantId_depositId:{tenantId,depositId:allocation.depositId}}});
+    if(!row)throw new BadRequestException('Депозит для возврата не найден');
+    const withdrawalPresent=row.status==='closed'&&Boolean(await db.financeOperation.findFirst({
+      where:{tenantId,kind:'deposit-withdrawal',sourceType:'deposit',sourceId:row.depositId,status:'completed'},select:{id:true},
+    }));
+    const plan=await planProfessionalDepositActivity('restore',row,allocation,{occurredAt:at,withdrawalPresent});
+    if(plan.patch)await db.loyaltyDepositInstance.update({where:{id:row.id},data:plan.patch});
   }
 }
 
-export async function reconsumeDepositAllocations(db: Db, tenantId: string, values: unknown, expectedPersonKey: string, at: Date) {
-  const allocations = normalizedDepositAllocations(values);
-  for (const allocation of allocations) {
-    await expireDepositInstances(db, tenantId, allocation.depositId);
-    const row = await db.loyaltyDepositInstance.findUnique({
-      where: { tenantId_depositId: { tenantId, depositId: allocation.depositId } },
-    });
-    if (!row) throw new BadRequestException('Депозит для отмены возврата не найден');
-    if (expectedPersonKey && row.personKey !== expectedPersonKey) throw new BadRequestException('Депозит принадлежит другому человеку');
-    if (row.status !== 'active' || !depositTermActiveAt(row.terms, at)) throw new BadRequestException('Депозит больше недоступен');
-    const principal = depositMoney(row.principalBalance);
-    const benefit = depositMoney(row.benefitBalance);
-    const principalUse = allocation.principalAmount;
-    const benefitUse = allocation.benefitAmount;
-    if (principalUse > principal + 0.009 || benefitUse > benefit + 0.009) throw new BadRequestException('Состояние депозита изменилось и не позволяет отменить возврат');
-    const nextPrincipal = depositMoney(principal - principalUse);
-    const nextBenefit = depositMoney(benefit - benefitUse);
-    const nextBalance = depositMoney(nextPrincipal + nextBenefit);
-    const mode = depositBenefitMode(row.terms);
-    await db.loyaltyDepositInstance.update({
-      where: { id: row.id },
-      data: {
-        principalBalance: nextPrincipal,
-        benefitBalance: nextBenefit,
-        balance: nextBalance,
-        status: nextBalance <= 0.009 && mode !== 'discount' ? 'closed' : 'active',
-      },
-    });
+export async function reconsumeDepositAllocations(db: Db,tenantId:string,values:unknown,expectedPersonKey:string,at:Date) {
+  for(const allocation of normalizedDepositAllocations(values)){
+    await expireDepositInstances(db,tenantId,allocation.depositId);
+    const row=await db.loyaltyDepositInstance.findUnique({where:{tenantId_depositId:{tenantId,depositId:allocation.depositId}}});
+    if(!row)throw new BadRequestException('Депозит для отмены возврата не найден');
+    if(expectedPersonKey&&row.personKey!==expectedPersonKey)throw new BadRequestException('Депозит принадлежит другому человеку');
+    const plan=await planProfessionalDepositActivity('reconsume',row,allocation,{occurredAt:at});
+    if(plan.patch)await db.loyaltyDepositInstance.update({where:{id:row.id},data:plan.patch});
   }
 }
 
