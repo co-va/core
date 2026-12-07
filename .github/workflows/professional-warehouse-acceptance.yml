@@ -25,7 +25,8 @@ jobs:
           echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$PROFESSIONAL_PAYMENT_TEST_ROOT" >> "$GITHUB_ENV"
           echo "PROFESSIONAL_BROWSER_TOOLS=$RUNNER_TEMP/warehouse-browser" >> "$GITHUB_ENV"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 https://github.com/co-va/professional.git "$PROFESSIONAL_CANDIDATE_SHA"
+          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" remote add origin https://github.com/co-va/professional.git
+          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 origin "$PROFESSIONAL_CANDIDATE_SHA"
           git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
           test "$(git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" rev-parse HEAD)" = "$PROFESSIONAL_CANDIDATE_SHA"
       - name: Build both complete warehouse candidates
