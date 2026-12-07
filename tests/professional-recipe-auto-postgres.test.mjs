@@ -138,6 +138,36 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     await expireDepositInstances(db,programTenant.id,opened.depositId);
     const expired=await db.loyaltyDepositInstance.findUnique({where:{id:opened.id}});
     assert.deepEqual([expired.status,Number(expired.balance)],['expired',562.69]);
+    const {DepositService}=require('./dist/loyalty/deposit.service.js');
+    const cards=new DepositService(db,new FinanceService(db,null));
+    await cards.fundExisting(programTenant.id,opened.depositId,{
+      amount:10,walletId:'private-wallet',walletName:'Private name',occurredAt:validAt.toISOString(),
+    });
+    const stillExpired=await db.loyaltyDepositInstance.findUnique({where:{id:opened.id}});
+    assert.deepEqual([stillExpired.status,Number(stillExpired.initialAmount),Number(stillExpired.balance)],['expired',510.17,562.69]);
+    const historicTopUp=await db.financeOperation.findFirst({where:{tenantId:programTenant.id,kind:'deposit-funding',sourceId:opened.depositId}});
+    assert.equal(Number(historicTopUp.data.amount),10);
+    await assert.rejects(cards.deleteFunding(programTenant.id,opened.depositId,historicTopUp.operationId),/Последнее внесение/);
+    const liveDeposit=await createDepositInstance(db,programTenant.id,{
+      depositId:'private-price-live',programId:'private-price-program',programName:'Private price program',
+      person:{key:'private-client'},terms:{termMode:'indefinite',benefitType:'accrual',benefitValue:20},
+      amount:0,occurredAt:validAt,fundingOperationId:'private-funding-fact-3',
+    });
+    const fund=amount=>cards.fundExisting(programTenant.id,liveDeposit.depositId,{
+      amount,walletId:'private-wallet',walletName:'Private name',occurredAt:new Date().toISOString(),
+    });
+    await fund(100);
+    await fund(20);
+    const change=await db.financeOperation.findFirst({where:{tenantId:programTenant.id,kind:'deposit-funding',sourceId:liveDeposit.depositId},
+      orderBy:[{occurredAt:'desc'},{createdAt:'desc'}]});
+    await cards.correctFunding(programTenant.id,liveDeposit.depositId,change.operationId,{
+      amount:30,walletId:'private-wallet',walletName:'Private name',occurredAt:new Date().toISOString(),
+    });
+    const corrected=await db.loyaltyDepositInstance.findUnique({where:{id:liveDeposit.id}});
+    assert.deepEqual([Number(corrected.initialAmount),Number(corrected.balance)],[130,156]);
+    await cards.deleteFunding(programTenant.id,liveDeposit.depositId,change.operationId);
+    const reverted=await db.loyaltyDepositInstance.findUnique({where:{id:liveDeposit.id}});
+    assert.deepEqual([Number(reverted.initialAmount),Number(reverted.balance)],[100,120]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
