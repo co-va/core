@@ -239,6 +239,16 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     assert.deepEqual((await stockLines()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost),Number(l.amount)]),
       [['OUT',4,16,64],['OUT',10,16,160]]);
     assert.ok((await stockLines()).every(l=>l.movement.occurredAt.toISOString().slice(0,10)===visitDate));
+    const removeUrl=httpExpense.replace(/\/consumables$/,'');
+    assert.equal((await fetch(removeUrl,{method:'DELETE'})).status,401);
+    const removed=await fetch(removeUrl,{method:'DELETE',headers});
+    assert.equal(removed.status,200,await removed.clone().text());
+    assert.equal((await removed.json()).deleted,1);
+    assert.equal(await db.record.findUnique({where:{tenantId_recordId:{tenantId:tenant.id,recordId:expenseId}}}),null);
+    assert.deepEqual((await stockLines()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost),Number(l.amount)]),
+      [['OUT',4,16,64],['OUT',10,16,160],['IN',14,16,224]]);
+    assert.equal((await fetch(removeUrl,{method:'DELETE',headers})).status,404);
+    assert.equal((await stockLines()).length,3);
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
     await api.close();

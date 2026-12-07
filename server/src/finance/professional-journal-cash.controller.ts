@@ -5,6 +5,7 @@ import {timingSafeEqual} from 'node:crypto';
 import {JwtAuthGuard} from '../auth/jwt-auth.guard';
 import {PrismaService} from '../prisma.service';
 import {InventoryService} from '../inventory/inventory.service';
+import {deleteRecordRowsInTx,setRecordHistoryActorInTx} from '../business-state/record-deletion-storage';
 import {readProfessionalRecordStockFacts} from '../inventory/professional-record-stock-facts';
 import {persistProfessionalJournalCashFacts,readProfessionalJournalCashFacts} from './professional-journal-cash-storage';
 
@@ -72,6 +73,28 @@ export class ProfessionalJournalCashController {
       if((e as {code?:string})?.code==='P2034')
         throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
       throw e;
+    }
+  }
+
+  @Post(':recordId/stock-delete')
+  async deleteStock(@Req() req:AuthRequest,@Headers('x-professional-journal-key') key:string,
+    @Param('recordId') recordId:string,@Body() input:{plan?:unknown}){
+    const {tenantId,platformAccountId}=await this.scope(req,key,recordId);
+    const plan=input?.plan as {recipe?:unknown}|undefined;
+    if(plan?.recipe!==null)throw new BadRequestException('Некорректная отмена расхода.');
+    try{
+      return await this.prisma.$transaction(async tx=>{
+        await setRecordHistoryActorInTx(tx,{platformAccountId,role:'OWNER'});
+        await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,recordId,[],plan);
+        // Until this domain sends a sale reversal plan, never erase a
+        // source that still has sale documents from the old API.
+        if(await tx.inventoryMovement.findFirst({where:{tenantId,sourceType:'record-sale',sourceId:recordId},select:{id:true}}))
+          throw new ConflictException('У записи есть складская продажа.');
+        return deleteRecordRowsInTx(tx,tenantId,recordId);
+      },{isolationLevel:'Serializable',timeout:12000});
+    }catch(error){
+      if((error as {code?:string})?.code==='P2034')throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
+      throw error;
     }
   }
 

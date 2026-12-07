@@ -18,7 +18,7 @@ export async function readProfessionalRecordStockFacts(
   if(!row)return null;
   const record=obj(row.data),workplaceKey=text(record.workplaceId);
   const source={tenantId,sourceType:'record',sourceId:recordId};
-  const [events,movements,workplace,settlement,payments]=await Promise.all([
+  const [events,movements,workplace,settlement,payments,salesMovements]=await Promise.all([
     tx.recordEvent.findMany({
       where:{tenantId,recordId},orderBy:[{position:'asc'},{createdAt:'asc'},{id:'asc'}],select:{data:true},
     }),
@@ -41,6 +41,8 @@ export async function readProfessionalRecordStockFacts(
       where:{...source,status:'completed',kind:{in:['payment','refund']}},
       orderBy:{operationId:'asc'},select:{kind:true,data:true},
     }),
+    tx.inventoryMovement.findMany({where:{tenantId,sourceType:'record-sale',sourceId:recordId},
+      orderBy:{movementId:'asc'},select:{movementId:true}}),
   ]);
   const savedIds=arr(record.consumableTemplates).flatMap(template=>arr(obj(template).groups)
     .flatMap(group=>arr(obj(group).items).map(item=>text(obj(item).itemId))));
@@ -62,7 +64,7 @@ export async function readProfessionalRecordStockFacts(
       personKey:text(obj(record.person).key)||text(obj(record.person).id),
       consumableTemplates:arr(record.consumableTemplates),consumablesPosted:record.consumablesPosted===true,
       consumablesNote:typeof record.consumablesNote==='string'?record.consumablesNote:''},
-    events:events.map(event=>event.data),timeZone:workplace?.timeZone??null,items,movements,
+    events:events.map(event=>event.data),timeZone:workplace?.timeZone??null,items,movements,salesMovements,
     settlement:settlement?{planTotal:obj(settlement.data).planTotal}:null,
     payments:payments.map(p=>({kind:p.kind,serviceAmount:obj(p.data).serviceAmount})),
   };
