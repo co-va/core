@@ -1,0 +1,54 @@
+name: Professional expense automatic release proof
+on:
+  push:
+    branches: [staging]
+    paths:
+      - '.github/workflows/professional-recipe-auto-deploy.yml'
+      - 'tests/professional-recipe-auto-postgres.test.mjs'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired-auto-expenses:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Fetch exact main-based candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d)"
+          git fetch --no-tags --depth=1 origin a4666d80df946f6bbfc4c089c6205fc42181e58d
+          git worktree add --detach "$root/core" a4666d80df946f6bbfc4c089c6205fc42181e58d
+          git init -q "$root/professional"
+          git -C "$root/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git f7ccff7f4f05c5b8ff0b95903c1efb6c306eca3f
+          git -C "$root/professional" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$root/professional" rev-parse HEAD)" = "f7ccff7f4f05c5b8ff0b95903c1efb6c306eca3f"
+          echo "CORE_RECIPE_TEST_ROOT=$root/core" >> "$GITHUB_ENV"
+          echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$root/professional" >> "$GITHUB_ENV"
+          echo "PROFESSIONAL_BROWSER_TOOLS=$root/browser" >> "$GITHUB_ENV"
+      - name: Build Core and verify existing Journal URLs with Chromium and PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --prefix "$CORE_RECIPE_TEST_ROOT/server"
+          (cd "$CORE_RECIPE_TEST_ROOT/server" && npm run prisma:generate && npm run build)
+          compose=(docker compose -p recipe_auto -f "$CORE_RECIPE_TEST_ROOT/docker-compose.staging.yml")
+          "${compose[@]}" up -d db
+          trap '"${compose[@]}" down -v' EXIT
+          for attempt in $(seq 1 30); do
+            if "${compose[@]}" exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
+          (cd "$CORE_RECIPE_TEST_ROOT/server" && npx prisma migrate deploy)
+          mkdir -p "$PROFESSIONAL_BROWSER_TOOLS"
+          npm --prefix "$PROFESSIONAL_BROWSER_TOOLS" install --no-save --no-package-lock playwright@1.56.1
+          "$PROFESSIONAL_BROWSER_TOOLS/node_modules/.bin/playwright" install chromium
+          node --test tests/professional-recipe-auto-postgres.test.mjs

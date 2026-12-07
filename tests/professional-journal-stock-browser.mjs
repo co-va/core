@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createRequire} from 'node:module';
 
-export async function verifyJournalStockBrowser({candidateRoot,browserTools,professionalUrl,token,record,item}){
+export async function verifyJournalStockBrowser({candidateRoot,browserTools,professionalUrl,directCoreUrl,token,record,item}){
   const {chromium}=createRequire(join(browserTools,'package.json'))('playwright');
   const styles=(await readFile(join(candidateRoot,'index.html'),'utf8')).match(/<link rel="stylesheet"[^>]+>/g)??[];
   const writes=[],errors=[];
@@ -29,11 +29,11 @@ export async function verifyJournalStockBrowser({candidateRoot,browserTools,prof
       if(path==='/verified-stock'){acknowledged++;return json({acknowledged});}
       if(path==='/api/inventory')return json({items:[item]});
       if(path==='/api/inventory/counterparties')return json([]);
-      if(path.startsWith('/api/professional/inventory/records/')){
+      if(path.startsWith(directCoreUrl?'/api/business-state/records/':'/api/professional/inventory/records/')){
         writes.push([req.method,path]);
         const chunks=[];
         for await(const chunk of req)chunks.push(chunk);
-        const response=await fetch(professionalUrl+path.replace('/api/professional',''),{
+        const response=await fetch(directCoreUrl?directCoreUrl+path.slice(4):professionalUrl+path.replace('/api/professional',''),{
           method:req.method,headers:{authorization:req.headers.authorization??'','content-type':'application/json'},
           body:Buffer.concat(chunks),
         });
@@ -63,7 +63,7 @@ export async function verifyJournalStockBrowser({candidateRoot,browserTools,prof
     await quantity.fill('11');
     await Promise.all([page.waitForResponse(response=>response.url().endsWith('/verified-stock')&&response.ok()), action.click()]);
     assert.equal(acknowledged,1);
-    assert.deepEqual(writes,[['PUT','/api/professional/inventory/records/'+record.id+'/consumables']]);
+    assert.deepEqual(writes,[['PUT',(directCoreUrl?'/api/business-state/records/':'/api/professional/inventory/records/')+record.id+'/consumables']]);
     assert.deepEqual(errors,[]);
   }catch(error){throw new Error('Journal stock editor failed: '+[String(error),...errors].join(' | '),{cause:error});}
   finally{await browser?.close();await new Promise(resolve=>harness.close(resolve));}
