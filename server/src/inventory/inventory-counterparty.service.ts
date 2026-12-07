@@ -5,7 +5,7 @@ import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
 import { effectiveSupplierOfferPrice } from './inventory-pricing';
-import { assertStockBarcodeAvailable, stockIdentifierPairs, linkStockIdentifiers, sameSupplierArticle } from './inventory-identity';
+import { assertStockBarcodeAvailable, stockIdentifierPairs, sameSupplierArticle } from './inventory-identity';
 
 export type SupplierFile = { originalname: string; buffer: Buffer; size: number };
 type Row = {
@@ -288,11 +288,20 @@ export class InventoryCounterpartyService {
         throw new BadRequestException('Некорректная связь каталога.');
       await tx.inventorySupplierOffer.update({where:{id:link.id},data:link.fields});
     }
-    for(const link of plan.created){
-      const row=catalogById.get(link?.catalogId),item=itemById.get(link?.itemId);
-      if(!row||!item)throw new BadRequestException('Некорректная новая связь каталога.');
-      await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,undefined,true,true);
+    const groups = new Map<string, {item: any; rows: any[]}>();
+    for (const link of plan.created) {
+      const row = catalogById.get(link?.catalogId), item = itemById.get(link?.itemId);
+      if (!row || !item) throw new BadRequestException('Некорректная новая связь каталога.');
+      const group = groups.get(item.id) ?? { item, rows: [] };
+      group.rows.push(row);
+      groups.set(item.id, group);
     }
+    const jobs = [...groups.values()];
+    for (let offset = 0; offset < jobs.length; offset += 8)
+      await Promise.all(jobs.slice(offset, offset + 8).map(async job => {
+        for (const row of job.rows)
+          await this.linkCatalogRowInTx(tx, tenantId, id, company, row, job.item, undefined, true, true);
+      }));
   }
 
   private async saveParsedInTx(tx: any, tenantId: string, id: string,
@@ -807,7 +816,7 @@ export class InventoryCounterpartyService {
       if (!item) throw new NotFoundException('Карточка склада не найдена');
       if (itemId && item.itemId !== itemId) throw new BadRequestException('Код не соответствует карточке склада.');
       return this.linkCatalogRowInTx(tx,tenantId,id,company,row,item,requestedUnits);
-    });
+    }, { timeout: 20000 });
   }
 
   async linkCatalogCodes(tenantId: string,id: string,body: Record<string, unknown>) {
@@ -844,32 +853,40 @@ export class InventoryCounterpartyService {
         if(previous && previous.inventoryItemId!==item.id){
           const old=await tx.inventoryItem.findFirst({where:{tenantId,id:previous.inventoryItemId,archivedAt:null}});
           if(!old)throw new BadRequestException('Предыдущая складская позиция недоступна.');
-          // Never steal a barcode used by another catalog association or an
-          // unrelated identifier pair. Only transfer this exact article pair.
-          const same=(a:unknown,b:unknown)=>plain(a).toLocaleUpperCase('ru-RU')===plain(b).toLocaleUpperCase('ru-RU');
-          const barcode=plain(row.barcode);
-          const pairs=stockIdentifierPairs(old);
-          if(barcode && pairs.some(pair=>same(pair.barcode,barcode))){
-            const otherOffers=await tx.inventorySupplierOffer.findMany({where:{tenantId,inventoryItemId:old.id,isActive:true,id:{not:previous.id},catalogItemId:{not:null}}});
-            const otherRows=otherOffers.length?await tx.inventoryCounterpartyCatalogItem.findMany({where:{tenantId,id:{in:otherOffers.flatMap(offer=>offer.catalogItemId?[offer.catalogItemId]:[])}}}):[];
-            if(otherRows.some(other=>same(other.barcode,barcode))||pairs.some(pair=>same(pair.barcode,barcode)&&!same(pair.sku,row.supplierSku)))
-              throw new BadRequestException('Штрихкод используется другой связью предыдущей позиции.');
-            const remaining=pairs.filter(pair=>!(same(pair.barcode,barcode)&&same(pair.sku,row.supplierSku)));
-            const primaryRemoved=same(old.barcode,barcode)&&same(old.sku,row.supplierSku);
-            await tx.inventoryItem.update({where:{id:old.id},data:{
-              identifierPairs:remaining,
-              ...(primaryRemoved?{sku:remaining[0]?.sku??'',barcode:remaining[0]?.barcode??''}:{}),
-              ...(old.primaryOfferId===previous.offerId?{primaryOfferId:null}:{}),
-            }});
-          }else if(old.primaryOfferId===previous.offerId){
-            await tx.inventoryItem.update({where:{id:old.id},data:{primaryOfferId:null}});
-          }
+          const otherOffers = await tx.inventorySupplierOffer.findMany({
+            where: { tenantId, inventoryItemId: old.id, isActive: true, id: { not: previous.id }, catalogItemId: { not: null } },
+            select: { catalogItemId: true },
+          });
+          const otherRows = otherOffers.length ? await tx.inventoryCounterpartyCatalogItem.findMany({
+            where: { tenantId, id: { in: otherOffers.flatMap(offer => offer.catalogItemId ? [offer.catalogItemId] : []) } },
+            select: { barcode: true },
+          }) : [];
+          const detached = await planProfessionalPurchaseOrder('catalog-detach', {
+            item: { sku: old.sku, barcode: old.barcode, identifierPairs: old.identifierPairs, primaryOfferId: old.primaryOfferId },
+            row: { barcode: row.barcode, supplierSku: row.supplierSku }, offer: { offerId: previous.offerId }, otherRows,
+          });
+          if (!this.validCatalogItemPatch(detached.item, null))
+            throw new BadRequestException('Некорректный план смены складской связи.');
+          if (Object.keys(detached.item).length)
+            await tx.inventoryItem.update({ where: { id: old.id }, data: detached.item });
           await tx.inventorySupplierOffer.update({where:{id:previous.id},data:{isActive:false}});
         }
         result.push({rowId:row.id,...await this.linkCatalogRowInTx(tx,tenantId,id,company,row,item)});
       }
       return {links:result};
     },{timeout:120000});
+  }
+
+  private validCatalogItemPatch(value: any, offerId: string | null) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    return Object.entries(value).every(([key, field]) => {
+      if (['sku','barcode','supplier','catalogName'].includes(key)) return typeof field === 'string';
+      if (key === 'primaryOfferId') return field === offerId;
+      if (key === 'referencePrice') return typeof field === 'number' && Number.isFinite(field) && field >= 0;
+      if (key === 'identifierPairs') return Array.isArray(field) && field.every(pair =>
+        pair && typeof pair.sku === 'string' && typeof pair.barcode === 'string' && Object.keys(pair).length === 2);
+      return false;
+    });
   }
 
   private async linkCatalogRowInTx(tx: any,tenantId: string,id: string,company: any,row: any,item: any,
@@ -883,72 +900,52 @@ export class InventoryCounterpartyService {
       const linkedRow = await tx.inventorySupplierOffer.findFirst({
         where: { tenantId, counterpartyId: id, catalogItemId: row.id, isActive: true },
       });
-      if (linkedRow && linkedRow.inventoryItemId !== item.id)
-        throw new BadRequestException('Эта позиция уже связана с другой карточкой склада.');
-      if(!barcodeChecked) await assertStockBarcodeAvailable(tx,tenantId,row.barcode,item.id);
-
-      // Reuse an exact catalog row or one unambiguous compatible manual
-      // placeholder; never overwrite a different linked article.
-      const manualCandidates = linkedRow ? [] : await tx.inventorySupplierOffer.findMany({
-        where: { tenantId, inventoryItemId: item.id, counterpartyId: id,
-          isActive: true, catalogItemId: null,
-          OR: [{ supplierSku: row.supplierSku }, { supplierSku: '' }] },
-        take: 2,
+      if (!barcodeChecked) await assertStockBarcodeAvailable(tx,tenantId,row.barcode,item.id);
+      const scope = { tenantId, inventoryItemId: item.id, counterpartyId: id, isActive: true };
+      const projection = { id: true, offerId: true, unitsPerOffer: true, inventoryItemId: true };
+      const [manual, primary] = await Promise.all([
+        linkedRow ? [] : tx.inventorySupplierOffer.findMany({
+          where: { ...scope, catalogItemId: null, OR: [{ supplierSku: row.supplierSku }, { supplierSku: '' }] },
+          select: projection, take: 2,
+        }),
+        item.primaryOfferId ? tx.inventorySupplierOffer.findFirst({
+          where: { ...scope, offerId: item.primaryOfferId }, select: { offerId: true },
+        }) : null,
+      ]);
+      const newOfferId = randomUUID();
+      const offerFacts = (offer: any) => offer ? {
+        id: offer.id, offerId: offer.offerId, unitsPerOffer: offer.unitsPerOffer, inventoryItemId: offer.inventoryItemId,
+      } : null;
+      const plan = await planProfessionalPurchaseOrder('catalog-link', {
+        item: { id: item.id, sku: item.sku, barcode: item.barcode, identifierPairs: item.identifierPairs,
+          unit: item.unit, primaryOfferId: item.primaryOfferId },
+        row: { name: row.name, supplierSku: row.supplierSku, barcode: row.barcode, unit: row.unit,
+          packageQuantity: row.packageQuantity, listPrice: row.listPrice, actualPrice: row.actualPrice,
+          discountPercent: row.discountPercent },
+        company: { name: company.name, discountPercent: company.discountPercent },
+        linked: offerFacts(linkedRow), manual, primary, requestedUnits, preservePrimary, newOfferId,
       });
-      const existing = linkedRow || (manualCandidates.length === 1 ? manualCandidates[0] : null);
-      const unit = (value: unknown) => plain(value).toLocaleLowerCase('ru-RU').replace(/\.$/, '');
-      const supplierUnit = unit(row.unit), itemUnit = unit(item.unit);
-      const explicit = requestedUnits == null ? null : Number(requestedUnits);
-      if (explicit != null && (!Number.isFinite(explicit) || explicit <= 0 || explicit > 100000000))
-        throw new BadRequestException('Количество учётных единиц в предложении должно быть положительным.');
-      // Catalog identity is established by the selected exact SKU row and stock item,
-      // regardless of packaging. A conversion exists only if explicitly given or
-      // supported by a matching supplier unit and documented supplier quantity.
-      // Missing data is NULL, not an invented 1 or a reason to refuse a link.
-      const supplierSize = row.packageQuantity == null ? null : Number(row.packageQuantity);
-      const size = explicit ?? (supplierUnit && supplierUnit === itemUnit
-        && supplierSize != null && Number.isFinite(supplierSize) && supplierSize > 0
-        ? supplierSize : null);
-      const fields = { supplier: company.name, counterpartyId: id, catalogItemId: row.id,
-        listPrice: row.listPrice, supplierSku: row.supplierSku,
-        discountPercent: row.discountPercent != null || company.discountPercent != null
-          ? this.appliedDiscount(row, company.discountPercent) : null,
-        agreementPriced: row.listPrice != null,
-        actualPrice: row.actualPrice,
-        unitsPerOffer: size };
-      const offerId = existing?.offerId || randomUUID();
-      if (existing) {
-        await tx.inventorySupplierOffer.update({
-          where: { id: existing.id },
-          data: { ...fields, unitsPerOffer: size ?? existing.unitsPerOffer },
-        });
-      } else {
-        await tx.inventorySupplierOffer.create({
-          data: { tenantId, inventoryItemId: item.id, offerId, ...fields },
-        });
-      }
-      // Linking a catalog article is ONE operation: supplier identity, supplier's
-      // full product name and its current discounted price become authoritative.
-      // The owner's short item name, stock quantities and historical receipts stay intact.
-      const currentPrice = effectiveSupplierOfferPrice({
-        agreementPriced: row.listPrice != null,
-        listPrice: row.listPrice == null ? null : Number(row.listPrice),
-        actualPrice: row.actualPrice == null ? null : Number(row.actualPrice),
-        discountPercent: fields.discountPercent,
+      const currentOffer = plan.existingId === null ? null : [linkedRow, ...manual]
+        .find(offer => offer?.id === plan.existingId && offer.inventoryItemId === item.id);
+      const allowedOffer = currentOffer?.offerId ?? newOfferId;
+      if ((!currentOffer && plan.existingId !== null) || plan.offerId !== allowedOffer ||
+        !this.validCatalogItemPatch(plan.item, allowedOffer) || !plan.fields ||
+        typeof plan.fields.supplier !== 'string' || typeof plan.fields.supplierSku !== 'string' ||
+        typeof plan.fields.agreementPriced !== 'boolean' || ['actualPrice','listPrice','discountPercent','unitsPerOffer']
+          .some(key => plan.fields[key] !== null && (!Number.isFinite(plan.fields[key]) || plan.fields[key] < 0)))
+        throw new BadRequestException('Некорректный план связи каталога.');
+      const offerId = allowedOffer, data = plan.item;
+      const fields = { supplier: plan.fields.supplier, supplierSku: plan.fields.supplierSku,
+        agreementPriced: plan.fields.agreementPriced, listPrice: plan.fields.listPrice, actualPrice: plan.fields.actualPrice,
+        unitsPerOffer: plan.fields.unitsPerOffer, discountPercent: plan.fields.discountPercent,
+        counterpartyId: id, catalogItemId: row.id };
+      if (currentOffer) await tx.inventorySupplierOffer.update({
+        where: { id: currentOffer.id }, data: fields,
       });
-      const primary = item.primaryOfferId ? await tx.inventorySupplierOffer.findFirst({
-        where: { tenantId, inventoryItemId: item.id, counterpartyId: id,
-          offerId: item.primaryOfferId, isActive: true },
-      }) : null;
-      // Keep the explicitly selected primary when linking another article
-      // from its supplier; the alternate retains its own price.
-      const data={
-        ...linkStockIdentifiers(item,row.supplierSku,row.barcode),
-        ...((!primary && !(preservePrimary && item.primaryOfferId)) || primary?.offerId===offerId
-          ? {primaryOfferId:offerId,supplier:company.name,catalogName:row.name,
-            ...(currentPrice==null ? {} : {referencePrice:currentPrice})} : {}),
-      };
-      await tx.inventoryItem.update({where:{id:item.id},data});
+      else await tx.inventorySupplierOffer.create({
+        data: { tenantId, inventoryItemId: item.id, offerId, ...fields },
+      });
+      await tx.inventoryItem.update({ where: { id: item.id }, data });
       Object.assign(item,data);
       await tx.$queryRaw`SELECT 1 AS saved FROM (SELECT inventory_capture_item_catalog_periods(${tenantId}, ${item.id})) AS periods`;
       return {offerId,itemId:item.itemId,code:item.code};

@@ -12,15 +12,6 @@ export function stockIdentifierPairs(item: Card): Pair[] {
     if ((raw.sku || raw.barcode) && !result.some(v=>same(v,raw))) result.push(raw);
   return result;
 }
-export function linkStockIdentifiers(item: Card,sku: unknown,barcode: unknown) {
-  const current = pair(item.sku,item.barcode), added = pair(sku,barcode);
-  const identifierPairs = stockIdentifierPairs(item);
-  if ((added.sku || added.barcode) && !identifierPairs.some(v=>same(v,added))) identifierPairs.push(added);
-  const fill = (!current.sku && !current.barcode)
-    || (!current.barcode && !!current.sku && equal(current.sku,added.sku) && !!added.barcode)
-    || (!current.sku && !!current.barcode && equal(current.barcode,added.barcode) && !!added.sku);
-  return {...(fill ? added : current),identifierPairs};
-}
 export function selectStockIdentifiers(item: Card,input: Card) {
   const current = pair(item.sku,item.barcode);
   const hasSku = Object.prototype.hasOwnProperty.call(input,'sku');
