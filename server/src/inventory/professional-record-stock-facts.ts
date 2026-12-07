@@ -10,7 +10,7 @@ const text=(value:unknown)=>typeof value==='string'?value.trim():'';
  * whether a recipe should be posted. Decimal values remain decimal strings
  * when serialized. Both consumed and returned lines are sent unchanged. */
 export async function readProfessionalRecordStockFacts(
-  tx:Prisma.TransactionClient,tenantId:string,recordId:string,requestedIds:string[],
+  tx:Prisma.TransactionClient,tenantId:string,recordId:string,requestedIds:string[],{saleEdit=false}={},
 ){
   const row=await tx.record.findUnique({
     where:{tenantId_recordId:{tenantId,recordId}},select:{data:true,updatedAt:true},
@@ -51,21 +51,30 @@ export async function readProfessionalRecordStockFacts(
     .filter(Boolean).sort();
   const items=itemIds.length?await tx.inventoryItem.findMany({
     where:{tenantId,itemId:{in:itemIds}},orderBy:{itemId:'asc'},
-    select:{itemId:true,name:true,unit:true,receiptUnit:true,consumeUnit:true,nominalQuantity:true,nominalUnit:true,
+    select:{id:true,itemId:true,name:true,unit:true,receiptUnit:true,consumeUnit:true,saleUnit:true,canSell:true,nominalQuantity:true,nominalUnit:true,
       grossWeight:true,tareWeight:true,packageQuantity:true,conversionRules:true,containerMode:true,
       archivedAt:true,canConsume:true,lastPurchasePrice:true,updatedAt:true,
       unitCostPeriods:{where:{tenantId},orderBy:{effectiveFrom:'asc'},
         select:{effectiveFrom:true,unitCost:true,catalogId:true}},
     },
   }):[];
+  const byInternal=new Map(items.map(item=>[item.id,item.itemId]));
+  const saleTotals=saleEdit&&items.length?await tx.inventoryMovementLine.groupBy({
+    by:['inventoryItemId','direction'],where:{tenantId,inventoryItemId:{in:items.map(item=>item.id)}},
+    orderBy:[{inventoryItemId:'asc'},{direction:'asc'}],_sum:{quantity:true},
+  }):[];
   const payload={
     record:{id:recordId,date:record.date,from:record.from,workplaceId:workplaceKey,
       historicalVisit:record.historicalVisit,historicalAction:record.historicalAction,
-      procedures:arr(record.procedures).map(p=>({id:obj(p).id})),
+      procedures:arr(record.procedures).map(p=>saleEdit?{id:obj(p).id,name:obj(p).name,cost:obj(p).cost,price:obj(p).price}:{id:obj(p).id}),
+      ...(saleEdit?{loyaltyProgram:record.loyaltyProgram}:{}),
       personKey:text(obj(record.person).key)||text(obj(record.person).id),
       consumableTemplates:arr(record.consumableTemplates),consumablesPosted:record.consumablesPosted===true,
       consumablesNote:typeof record.consumablesNote==='string'?record.consumablesNote:''},
-    events:events.map(event=>event.data),timeZone:workplace?.timeZone??null,items,movements,salesMovements,
+    events:events.map(event=>event.data),timeZone:workplace?.timeZone??null,items:items.map(({id,...item})=>item),movements,salesMovements,
+    ...(saleEdit?{saleSettlement:settlement?.data??null,saleStockBalances:saleTotals.map(row=>({
+      itemId:byInternal.get(row.inventoryItemId),direction:row.direction,quantity:row._sum.quantity,
+    }))}:{}),
     settlement:settlement?{planTotal:obj(settlement.data).planTotal}:null,
     payments:payments.map(p=>({kind:p.kind,serviceAmount:obj(p.data).serviceAmount})),
   };

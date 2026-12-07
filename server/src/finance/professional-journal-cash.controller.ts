@@ -51,11 +51,11 @@ export class ProfessionalJournalCashController {
   // selection without putting the user's recipe positions in access logs.
   @Post(':recordId/stock-facts')
   async stockFacts(@Req() req:AuthRequest,@Headers('x-professional-journal-key') key:string,
-    @Param('recordId') recordId:string,@Body() input:{itemIds?:unknown}){
+    @Param('recordId') recordId:string,@Body() input:{itemIds?:unknown;saleEdit?:boolean}){
     const {tenantId}=await this.scope(req,key,recordId);
     const ids=this.stockItemIds(input?.itemIds);
     return this.prisma.$transaction(async tx=>{
-      const facts=await readProfessionalRecordStockFacts(tx,tenantId,recordId,ids);
+      const facts=await readProfessionalRecordStockFacts(tx,tenantId,recordId,ids,{saleEdit:input?.saleEdit===true});
       if(!facts)throw new NotFoundException();
       return facts;
     },{isolationLevel:'RepeatableRead'});
@@ -63,12 +63,12 @@ export class ProfessionalJournalCashController {
 
   @Post(':recordId/stock-commit')
   async commitStock(@Req() req:AuthRequest,@Headers('x-professional-journal-key') key:string,
-    @Param('recordId') recordId:string,@Body() input:{itemIds?:unknown;plan?:unknown}){
+    @Param('recordId') recordId:string,@Body() input:{itemIds?:unknown;plan?:unknown;saleEdit?:boolean}){
     const {tenantId}=await this.scope(req,key,recordId);
     const ids=this.stockItemIds(input?.itemIds);
     try {
       return await this.prisma.$transaction(tx=>this.inventory.persistProfessionalRecordStockPlanInTx(tx,
-        tenantId,recordId,ids,input?.plan),{isolationLevel:'Serializable',timeout:12000});
+        tenantId,recordId,ids,input?.plan,{allowSaleEdit:input?.saleEdit===true}),{isolationLevel:'Serializable',timeout:12000});
     } catch (e) {
       if((e as {code?:string})?.code==='P2034')
         throw new ConflictException('Склад или запись изменились. Обновите Журнал.');

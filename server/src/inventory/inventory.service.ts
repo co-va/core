@@ -2177,7 +2177,7 @@ export class InventoryService {
    * (including Journal/financial facts). This method does not choose rates,
    * convert units, decide posting state or infer compensating movements. */
   async persistProfessionalRecordStockPlanInTx(tx: Prisma.TransactionClient, tenantId: string,
-    recordId: string, requestedIds: string[], input: unknown, { allowSaleReturn = false } = {}) {
+    recordId: string, requestedIds: string[], input: unknown, { allowSaleReturn = false, allowSaleEdit = false } = {}) {
     const plan = objectValue(input), documents = plan.movements;
     if (plan.recordId !== recordId || !/^[a-f0-9]{64}$/.test(text(plan.stockVersion)) ||
       !Array.isArray(documents) || documents.length > 200 ||
@@ -2185,7 +2185,7 @@ export class InventoryService {
       throw new BadRequestException('Некорректный документ расхода.');
     await tx.$queryRaw`SELECT id FROM "BusinessRecord"
       WHERE "tenantId"=${tenantId} AND "recordId"=${recordId} FOR UPDATE`;
-    const initial = await readProfessionalRecordStockFacts(tx, tenantId, recordId, requestedIds);
+    const initial = await readProfessionalRecordStockFacts(tx, tenantId, recordId, requestedIds, {saleEdit:allowSaleEdit});
     if (!initial || initial.stockVersion !== plan.stockVersion)
       throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
     // Lock every input, including a product the user just removed. Use the
@@ -2193,7 +2193,7 @@ export class InventoryService {
     for (const item of initial.items)
       await tx.$queryRaw`SELECT id FROM "InventoryItem"
         WHERE "tenantId"=${tenantId} AND "itemId"=${item.itemId} FOR UPDATE`;
-    const current = await readProfessionalRecordStockFacts(tx, tenantId, recordId, requestedIds);
+    const current = await readProfessionalRecordStockFacts(tx, tenantId, recordId, requestedIds, {saleEdit:allowSaleEdit});
     if (!current || current.stockVersion !== plan.stockVersion)
       throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
     const ids = new Set(current.items.map(item => item.itemId));
@@ -2229,8 +2229,12 @@ export class InventoryService {
         throw new BadRequestException('Некорректный шаблон расхода.');
       recipe = { templates: value.templates, posted: value.posted, note: value.note };
     }
+    if ((plan.saleEdit != null || plan.saleOut != null) && !allowSaleEdit)
+      throw new BadRequestException('Некорректная запись продажи.');
+    if (allowSaleEdit && (plan.saleEdit == null || recipe != null || prepared.length))
+      throw new BadRequestException('Некорректная запись продажи.');
     if (plan.saleReturn != null) {
-      if (!allowSaleReturn || recipe !== null) throw new BadRequestException('Некорректный возврат продажи.');
+      if (!(allowSaleReturn || allowSaleEdit) || recipe !== null) throw new BadRequestException('Некорректный возврат продажи.');
       const returned=objectValue(plan.saleReturn), time=typeof returned.occurredAt==='string'?Date.parse(returned.occurredAt):NaN;
       const saleIds=new Set(current.salesMovements.flatMap(movement=>movement.lines.map(line=>line.item.itemId)));
       if(!Number.isFinite(time)||!Array.isArray(returned.lines)||!returned.lines.length||returned.lines.length>saleIds.size)
@@ -2251,6 +2255,35 @@ export class InventoryService {
         note:'Корректировка продажи по записи',
       },{allowRecordSale:true,explicitMovementPrices:true});
     }
+    if(plan.saleOut!=null){
+      const outbound=objectValue(plan.saleOut),time=typeof outbound.occurredAt==='string'?Date.parse(outbound.occurredAt):NaN;
+      if(!Number.isFinite(time)||!Array.isArray(outbound.lines)||!outbound.lines.length||outbound.lines.length>ids.size)
+        throw new BadRequestException('Некорректная продажа.');
+      const seen=new Set<string>();
+      const lines=outbound.lines.map((value:unknown)=>{
+        const line=objectValue(value),itemId=text(line.itemId),quantity=line.quantity,containers=line.containerDelta;
+        if(!ids.has(itemId)||seen.has(itemId)||typeof quantity!=='number'||!Number.isFinite(quantity)||quantity<0||
+          quantity>=100000000000||Math.abs(quantity*1000-Math.round(quantity*1000))>1e-4||
+          !Number.isSafeInteger(containers)||containers>0||containers< -2147483647||(!quantity&&!containers))
+          throw new BadRequestException('Некорректная строка продажи.');
+        seen.add(itemId);
+        return {itemId,quantity,containerDelta:containers};
+      });
+      // Storage invariant, checked after writing any preceding return in
+      // the same transaction so sequential documents don't race.
+      for(const line of lines){
+        const rows=await tx.$queryRaw<Array<{available:unknown}>>`
+          SELECT coalesce(sum(CASE WHEN line.direction='OUT' THEN -line.quantity ELSE line.quantity END),0) AS available
+          FROM "InventoryMovementLine" line JOIN "InventoryItem" item ON item.id=line."inventoryItemId"
+          WHERE line."tenantId"=${tenantId} AND item."tenantId"=${tenantId} AND item."itemId"=${line.itemId}`;
+        if(Number(rows[0]?.available)<line.quantity)throw new ConflictException('Недостаточный остаток.');
+      }
+      await this.createMovementInTx(tx,tenantId,{
+        kind:'SALE',sourceType:'record-sale',sourceId:recordId,recordId,lines,
+        personKey:current.record.personKey,workplaceKey:current.record.workplaceId,
+        occurredAt:new Date(time).toISOString(),note:'Продажа по записи',
+      },{allowRecordSale:true});
+    }
     for (const doc of prepared) {
       await this.createMovementInTx(tx, tenantId, {
         ...doc, sourceType: 'record-consumption', sourceId: recordId, recordId,
@@ -2266,6 +2299,18 @@ export class InventoryService {
         data: { data: { ...objectValue(row.data), consumableTemplates: recipe.templates,
           consumablesPosted: recipe.posted, consumablesNote: recipe.note } as Prisma.InputJsonValue },
       });
+    }
+    if(allowSaleEdit){
+      const edit=objectValue(plan.saleEdit),settlement=objectValue(edit.settlement);
+      if(!Array.isArray(edit.products)||edit.products.length>100||!Array.isArray(settlement.items)||
+        !Number.isFinite(settlement.planTotal)||settlement.planTotal<0)
+        throw new BadRequestException('Некорректные данные расчёта продажи.');
+      const where={tenantId_recordId:{tenantId,recordId}},source={tenantId,sourceType:'record',sourceId:recordId};
+      const present=await tx.record.findUniqueOrThrow({where});
+      await tx.record.update({where,data:{data:{...objectValue(present.data),products:edit.products} as Prisma.InputJsonValue}});
+      await tx.financeSettlement.upsert({where:{tenantId_sourceType_sourceId:source},
+        create:{...source,data:settlement as Prisma.InputJsonValue},update:{data:settlement as Prisma.InputJsonValue}});
+      return {recordId,recipe,saleEdit:{products:edit.products,settlement}};
     }
     return { recordId, recipe };
   }

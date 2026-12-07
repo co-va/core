@@ -264,6 +264,39 @@ test('Professional decides a first ordinary Journal payment; Core persists the s
     const returns=await readReturns();
     assert.deepEqual(returns.map(l=>[l.direction,Number(l.quantity),l.containerDelta,Number(l.unitCost)]),[['IN',85,1,12.1]]);
     assert.equal((await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId:tenant.id,itemId:retailId}}})).containerCount,2);
+
+    // Validated Professional product edit of a separate unpaid record.
+    const saleRecord='visit-sale-edit';
+    await db.record.create({data:{tenantId:tenant.id,recordId:saleRecord,data:{id:saleRecord,
+      person:{key:personKey},date:visitDate,from:'12:00',to:'13:00',
+      procedures:[{id:'cut',name:'Стрижка',cost:1200}]}}});
+    const saleUrl=url.split('/finance/')[0]+'/records/'+saleRecord+'/products';
+    const sell=quantity=>fetch(saleUrl,{method:'PUT',headers,body:JSON.stringify({products:quantity?[{
+      id:retailId,inventoryItemId:retailId,name:'Товар',unit:'шт.',quantity,cost:300*quantity,
+    }]:[]})});
+    const editDocs=()=>db.inventoryMovementLine.findMany({where:{tenantId:tenant.id,
+      movement:{tenantId:tenant.id,sourceType:'record-sale',sourceId:saleRecord}},include:{movement:true}});
+    const one=await sell(1);
+    assert.equal(one.status,200,await one.clone().text());
+    assert.equal((await one.json()).settlement.planTotal,1500);
+    assert.equal((await sell(1)).status,200);
+    assert.equal((await editDocs()).length,1);
+    const two=await sell(2);
+    assert.equal(two.status,200,await two.clone().text());
+    assert.equal((await two.json()).settlement.planTotal,1800);
+    assert.deepEqual((await editDocs()).map(l=>[l.direction,Number(l.quantity),l.containerDelta]),
+      [['OUT',85,-1],['OUT',85,-1]]);
+    const oversell=await sell(3);
+    assert.equal(oversell.status,409,await oversell.clone().text());
+    const rowAfterReject=await db.record.findUniqueOrThrow({where:{tenantId_recordId:{tenantId:tenant.id,recordId:saleRecord}}});
+    assert.equal(rowAfterReject.data.products[0].quantity,2);
+    const persistedSettlement=await db.financeSettlement.findUniqueOrThrow({where:{tenantId_sourceType_sourceId:{
+      tenantId:tenant.id,sourceType:'record',sourceId:saleRecord}}});
+    assert.equal(persistedSettlement.data.planTotal,1800);
+    const drop=await sell(0);
+    assert.equal(drop.status,200,await drop.clone().text());
+    assert.equal((await drop.json()).settlement.planTotal,1200);
+    assert.deepEqual((await editDocs()).filter(l=>l.direction==='IN').map(l=>[Number(l.quantity),l.containerDelta]),[[170,2]]);
   }finally{
     if(professional)await new Promise(resolve=>professional.close(resolve));
     await api.close();
