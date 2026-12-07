@@ -1,4 +1,4 @@
-import {
+import { planProfessionalCashComponents,
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
   planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
   planProfessionalSpecialFinance,
@@ -27,7 +27,7 @@ import {
 } from '../loyalty/deposit-state';
 import { resolvePersonPricePercent } from '../loyalty/price-condition';
 import { financeArticleCatalog, classifyFinanceLedger, financeArticleRoute, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
-import { projectPositionMovements, splitCashByComponent, detailDepositPositionComponents } from './position-movements';
+import { projectPositionMovements, detailDepositPositionComponents } from './position-movements';
 import { registeredFinanceArticle, resolveManualArticle } from './article-catalog';
 
 type JsonObject = Record<string, any>;
@@ -218,11 +218,6 @@ const ARTICLE_ECONOMIC_TYPES = new Set([
   'DEPOSIT_RECEIVED', 'DEPOSIT_RETURN', 'PERSONAL_ACCOUNT_LIABILITY_IN', 'PERSONAL_ACCOUNT_LIABILITY_OUT',
 ]);
 
-function splitAllocationComponents(allocations: JsonObject[], serviceAmount: number, tips: number) {
-  const entries=splitCashByComponent(allocations,serviceAmount,tips);
-  if(!entries)throw new BadRequestException('Сумма по кошелькам не совпадает с оплатой');
-  return entries;
-}
 
 @Injectable()
 export class FinanceService {
@@ -1173,7 +1168,7 @@ export class FinanceService {
       if (serviceAmount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
       const depositAllocations = await consumeDepositAllocations(tx, tenantId, requestedDepositAllocations, personKey(input.person), occurredAt);
       await this.saveSettlementWith(tx, tenantId, source.type, source.id, settlement);
-      const components = splitAllocationComponents(allocations, cashServiceAmount, tips);
+      const components = await planProfessionalCashComponents(allocations, cashServiceAmount, tips);
       await this.createOperationWithEntries(tx, tenantId, {
         operationId,
         kind: 'payment',
@@ -1443,7 +1438,7 @@ export class FinanceService {
       recheckFunds = async (tx) => await this.serviceNet(tx, tenantId, current.sourceType, current.sourceId, current.operationId) === otherPaid;
       const { prepayment } = await planProfessionalOperationChange({ mode:'payment-correction', planTotal:settlement.planTotal,
         otherPaid, serviceAmount, tips, occurredAt, prepayment:currentData.paymentTiming==='prepayment' });
-      const components = splitAllocationComponents(allocations, cashServiceAmount, tips);
+      const components = await planProfessionalCashComponents(allocations, cashServiceAmount, tips);
       nextData = {
         workplace: text(currentData.workplace), person: clone(objectValue(currentData.person)), allocations, depositAllocations: [],
         cashTotal: cashAllocated, cashServiceAmount, total: money(serviceAmount + tips), serviceAmount, tips, settlement,
