@@ -1,7 +1,7 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
-import { PrismaService } from '../prisma.service';
+import type { PrismaService } from '../prisma.service';
 
 type Db = PrismaService | Prisma.TransactionClient;
 type JsonObject = Record<string, any>;

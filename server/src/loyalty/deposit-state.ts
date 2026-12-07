@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
-import { PrismaService } from '../prisma.service';
+import type { Prisma } from '@prisma/client';
+import type { PrismaService } from '../prisma.service';
 import { depositHistoricalLedger } from './deposit-history';
 
 type JsonObject = Record<string, any>;

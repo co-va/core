@@ -19,11 +19,15 @@ type StorageReceipt = {
   operationId: string;
   recordId: string;
   personKey: string;
+  person: Obj;
   amount: number;
   occurredAt: Date;
+  assignedAt: Date;
   wallets: { walletId: string; walletName: string; amount: number }[];
 };
-type AppliedCredit = { sourceId: string; personKey: string; targetKey: string };
+type AppliedCredit = { sourceId: string; personKey: string; targetKey: string;
+  deposit?: { programName: string; terms: Obj };
+};
 type AtomicDatabase = {
   $transaction: <T>(work: (tx: Prisma.TransactionClient) => Promise<T>,
     options: { isolationLevel: 'Serializable' }) => Promise<T>;
@@ -54,6 +58,7 @@ export async function persistExistingCashReceiptCredit(
       !['deposit','personal-account'].includes(destination)) throw new Error('INVALID_RECEIPT_CREDIT');
   const expectedAmount = cents(command.expectedAmount);
   if (!expectedAmount) throw new Error('INVALID_RECEIPT_CREDIT');
+  const assignedAt = new Date();
   const kind = destination === 'deposit' ? 'deposit-funding' : 'personal-account-funding';
   const economicType = destination === 'deposit' ? 'DEPOSIT_RECEIVED' : 'PERSONAL_ACCOUNT_LIABILITY_IN';
   return db.$transaction(async tx => {
@@ -96,20 +101,22 @@ export async function persistExistingCashReceiptCredit(
     if (!wallets.length || wallets.reduce((n, w) => n + cents(w.amount), 0) !== expectedAmount)
       throw new Error('INVALID_RECEIPT_LEDGER');
 
-    const target = await applyDestination(tx, { operationId, recordId, personKey, amount:expectedAmount/100,
-      occurredAt:receipt.occurredAt, wallets });
+    if (assignedAt < receipt.occurredAt) throw new Error('CREDIT_BEFORE_RECEIPT');
+    const target = await applyDestination(tx, { operationId, recordId, personKey, person, amount:expectedAmount/100,
+      occurredAt:receipt.occurredAt, assignedAt, wallets });
     if (!text(target?.sourceId) || target.personKey !== personKey || target.targetKey !== expectedTarget)
       throw new Error('CREDIT_DESTINATION_CHANGED');
     const sourceId = target.sourceId;
     const updated = await tx.financeOperation.updateMany({
       where: { id:receipt.id, tenantId, updatedAt:receipt.updatedAt },
       data: { kind, sourceType:destination, sourceId, data:json({
-        person, personKey, wallets, amount:expectedAmount/100, total:expectedAmount/100,
+        person, personKey:destination === 'personal-account' ? sourceId : personKey,
+        wallets, amount:expectedAmount/100, total:expectedAmount/100,
         ...(wallets.length === 1 ? { walletId:wallets[0].walletId, walletName:wallets[0].walletName } : {}),
-        ...(destination === 'deposit' ? { depositId:sourceId, programId:expectedTarget } : {}),
+        ...(destination === 'deposit' ? { depositId:sourceId, programId:expectedTarget, ...target.deposit } : {}),
         receiptCredit: { requestId, destination, sourceId, targetKey:expectedTarget, recordId, personKey,
           amount:expectedAmount/100, originalPaymentTiming:text(before.paymentTiming), actorId,
-          changedAt:new Date().toISOString(), originalPayment:before },
+          changedAt:assignedAt.toISOString(), originalPayment:before },
       }) },
     });
     if (updated.count !== 1) throw new Error('RECEIPT_CHANGED');
@@ -117,7 +124,11 @@ export async function persistExistingCashReceiptCredit(
       const ledger = await tx.financeLedgerEntry.updateMany({
         where: { id:entry.id, tenantId, financeOperationId:receipt.id, direction:'IN' },
         data: { sourceType:destination, sourceId, economicType,
-          data:json({ ...obj(entry.data), component:kind, originalRecordId:recordId }) },
+          data:json({ ...obj(entry.data), component:kind, originalRecordId:recordId,
+            articleId:destination === 'deposit' ? 'system-deposit-received' : 'system-personal-account-funding',
+            articleName:destination === 'deposit' ? 'Пополнение депозита' : 'Пополнение личного счёта',
+            lineName:destination === 'deposit' ? target.deposit?.programName || '' : 'Личный счёт',
+          }) },
       });
       if (ledger.count !== 1) throw new Error('RECEIPT_LEDGER_CHANGED');
     }
