@@ -45,6 +45,7 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     ]})(Fixture);
   const api=await NestFactory.create(Fixture,{logger:false,abortOnError:false});
   const realFetch=globalThis.fetch;
+  const financePlans=[];
   let professional;
   try{
     await api.listen(0,'127.0.0.1');
@@ -73,6 +74,13 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     let offline=false;
     globalThis.fetch=(input,init)=>{
       const url=String(input),prefix='https://prof.va-tools.ru/api/professional/inventory/';
+      if(url==='https://prof.va-tools.ru/api/professional/finance/payment-plan'){
+        const data=JSON.parse(init.body);
+        assert.equal(new Headers(init.headers).has('authorization'),false);
+        assert.doesNotMatch(init.body,/Касса|fixture|release-recipe|walletName|personKey|private-deposit|private-wallet|Private name/);
+        financePlans.push(data.intent);
+        return realFetch(professionalUrl+'/finance/payment-plan',init);
+      }
       if(!url.startsWith(prefix))return realFetch(input,init);
       if(url===prefix+'purchase-order-plan')return realFetch(professionalUrl+'/inventory/purchase-order-plan',init);
       assert.equal(url,prefix+'record-stock-plan');
@@ -84,6 +92,14 @@ test('existing Journal URLs with physically removed Core planner and no new sett
       if(offline)return Promise.resolve(new Response('{}',{status:503}));
       return realFetch(professionalUrl+'/inventory/record-stock-plan',init);
     };
+    const {planProfessionalPaymentRefund}=require('./dist/finance/professional-payment-plan.js');
+    const refund=await planProfessionalPaymentRefund({
+      amount:60,walletId:'private-wallet',walletName:'Касса',
+    },{serviceAmount:100,tips:0,personalAccountAmount:35,
+      depositAllocations:[{depositId:'private-deposit',name:'Private name',amount:40,principalAmount:30,benefitAmount:10}],
+    },[{serviceAmount:25,depositAllocations:[{depositId:'private-deposit',amount:25,principalAmount:25,benefitAmount:0}]}]);
+    assert.deepEqual(refund.restoredDeposits,[{depositId:'private-deposit',name:'Private name',amount:15,principalAmount:5,benefitAmount:10}]);
+    assert.deepEqual([refund.personalAccountRestored,refund.cashRefund],[35,10]);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
@@ -115,5 +131,7 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     await fetch(base,{method:'DELETE',headers});
     assert.equal((await lineRows()).length,3);
     assert.deepEqual(planned,['save','post','post','save','delete']);
+    assert.equal(financePlans[0],'refund');
+    assert.ok(financePlans.filter(intent=>intent==='funding').length>=3);
   }finally{globalThis.fetch=realFetch;if(professional)await new Promise(resolve=>professional.close(resolve));await api.close();}
 });
