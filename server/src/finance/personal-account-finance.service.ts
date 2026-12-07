@@ -1,9 +1,8 @@
-import { planProfessionalPersonalRefund, planProfessionalSettlementExecution } from './professional-payment-plan';
+import { planProfessionalPersonalRefund, planProfessionalRepricedSettlement, planProfessionalSettlementExecution } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
-import { calculateSettlement as calculateCanonicalSettlement } from '../../../core/finance/rules.js';
 import { PrismaService } from '../prisma.service';
 import { resolvePersonPricePercent } from '../loyalty/price-condition';
 import {
@@ -184,7 +183,7 @@ export class PersonalAccountFinanceService {
     const items = arrayValue(requested.items);
     if (!items.length) throw new BadRequestException('У оплаты отсутствует расчёт');
     const condition = await resolvePersonPricePercent(tx, tenantId, person, occurredAt);
-    const settlement = calculateCanonicalSettlement(items, { pricePercent: condition.percent });
+    const settlement = await planProfessionalRepricedSettlement('calculate',items,condition.percent);
     await tx.financeSettlement.upsert({
       where: { tenantId_sourceType_sourceId: { tenantId, sourceType: source.type, sourceId: source.id } },
       create: { tenantId, sourceType: source.type, sourceId: source.id, data: clone(settlement) as Prisma.InputJsonValue },
