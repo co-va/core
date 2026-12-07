@@ -2,6 +2,7 @@ import { planProfessionalCashComponents,
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
   planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
   planProfessionalSpecialFinance, planProfessionalRepricedSettlement, planProfessionalStoredSettlement,
+  planProfessionalDepositDiscountPayment, planProfessionalDepositDiscountRefund,
 } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -16,8 +17,7 @@ import {
   depositBenefitMode,
   expireDepositInstances,
   depositBenefitRate,
-  depositDiscountForRefund,
-  savedDepositDiscount,
+  paymentDepositDiscountId,
   depositTermActiveAt,
   restoreDepositAllocations,
   reconsumeDepositAllocations,
@@ -1164,7 +1164,7 @@ export class FinanceService {
     const input = objectValue(body);
     const currentData = objectValue(current.data);
     const depositLinked = current.kind === 'payment'
-      ? Boolean(savedDepositDiscount(currentData) || depositAllocationsValue(currentData.depositAllocations).length || depositAllocationsValue(input.depositAllocations).length)
+      ? Boolean(await paymentDepositDiscountId(currentData) || depositAllocationsValue(currentData.depositAllocations).length || depositAllocationsValue(input.depositAllocations).length)
       : current.kind === 'refund' && Boolean(objectValue(currentData.depositDiscount).depositId || depositAllocationsValue(currentData.depositAllocations).length);
     await planProfessionalOperationChange({ mode:'correct', source:current.sourceType, kind:current.kind,
       status:current.status, related:Boolean(related), depositLinked });
@@ -1442,16 +1442,17 @@ export class FinanceService {
     const articleCatalog=financeArticleCatalog(articles);
     const operationDrafts = operations.map((row) => {
       const data=clone(objectValue(row.data));
-      if (row.kind==='payment' && !data.depositDiscount) data.depositDiscount=savedDepositDiscount(data);
-      if (row.kind==='refund' && row.originalOperationId) {
-        const original=originalById.get(row.originalOperationId);
-        const before=refundedBefore.get(row.originalOperationId)||0;
-        if (!data.depositDiscount && original) data.depositDiscount=depositDiscountForRefund(original.data,data.serviceAmount,before);
-        if (row.status==='completed') refundedBefore.set(row.originalOperationId,money(before+money(data.serviceAmount)));
-      }
-      return {row,data};
+      const original=row.kind==='refund' && row.originalOperationId ? originalById.get(row.originalOperationId) : undefined;
+      const before=row.kind==='refund' && row.originalOperationId ? refundedBefore.get(row.originalOperationId)||0 : 0;
+      if(row.kind==='refund' && row.originalOperationId && row.status==='completed')
+        refundedBefore.set(row.originalOperationId,money(before+money(data.serviceAmount)));
+      return {row,data,original,before};
     });
-    const operationRows=await mapProfessionalDepositPlans(operationDrafts,async ({row,data})=>{
+    const operationRows=await mapProfessionalDepositPlans(operationDrafts,async ({row,data,original,before})=>{
+      if(!data.depositDiscount && row.kind==='payment')
+        data.depositDiscount=await planProfessionalDepositDiscountPayment(data.priceCondition,data.settlement,data.serviceAmount);
+      if(!data.depositDiscount && original)
+        data.depositDiscount=await planProfessionalDepositDiscountRefund(objectValue(original.data),data.serviceAmount,before);
       if(positionProjection.has(row.operationId)){
         const parts=positionProjection.get(row.operationId);
         const detailed=parts?await planProfessionalDepositPositionDetails(parts,data,row.kind,accountingByOperation.get(row.operationId)||[]):null;

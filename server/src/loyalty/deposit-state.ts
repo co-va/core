@@ -1,7 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
-import { planProfessionalDepositActivity, planProfessionalDepositExpiry, planProfessionalDepositHistory, planProfessionalDepositOpening } from '../finance/professional-payment-plan';
+import { planProfessionalDepositActivity, planProfessionalDepositDiscountPayment, planProfessionalDepositExpiry, planProfessionalDepositHistory, planProfessionalDepositOpening } from '../finance/professional-payment-plan';
 
 type JsonObject = Record<string, any>;
 type Db = PrismaService | Prisma.TransactionClient;
@@ -44,49 +44,12 @@ export function depositBenefitRate(value: unknown) {
   return Math.max(0, Math.min(100, numberValue(terms.benefitValue)));
 }
 
-// Price-condition benefit is a non-cash fact. Keep the existing net allocation
-// contract: gross charge minus conditional benefit equals the actual payment.
-export function depositDiscountForPayment(conditionValue: unknown, settlementValue: unknown, netValue: unknown, paidBeforeValue: unknown = 0) {
-  const condition = objectValue(conditionValue);
-  const settlement = objectValue(settlementValue);
-  const depositId = text(condition.depositId);
-  if (condition.programType !== 'deposit' || !depositId) return null;
-  const netAmount = depositMoney(netValue);
-  const total = depositMoney(settlement.planTotal);
-  const benefit = depositMoney(settlement.pricePercentTotal);
-  if (!total || !netAmount || !benefit) return null;
-  const before = Math.min(total, depositMoney(paidBeforeValue));
-  const after = Math.min(total, depositMoney(before + netAmount));
-  const benefitAmount = depositMoney(depositMoney(benefit * after / total) - depositMoney(benefit * before / total));
-  return { depositId, netAmount, benefitAmount, grossAmount: depositMoney(netAmount + benefitAmount),
-    articleId: 'system-deposit-benefit-granted', articleName: 'Предоставление выгоды по депозиту' };
-}
-
-export function savedDepositDiscount(dataValue: unknown) {
-  const data = objectValue(dataValue);
-  const saved = objectValue(data.depositDiscount);
-  if (text(saved.depositId)) {
-    const netAmount = depositMoney(saved.netAmount);
-    const benefitAmount = depositMoney(saved.benefitAmount);
-    return { depositId: text(saved.depositId), netAmount, benefitAmount, grossAmount: depositMoney(netAmount + benefitAmount),
-      articleId: 'system-deposit-benefit-granted', articleName: 'Предоставление выгоды по депозиту' };
-  }
-  // Old native payments already carry the server-selected source and settlement.
-  // Never infer an assignment from an imported discount without a source ID.
-  return depositDiscountForPayment(data.priceCondition, data.settlement, data.serviceAmount);
-}
-
-export function depositDiscountForRefund(paymentData: unknown, netValue: unknown, refundedBeforeValue: unknown = 0) {
-  const original = savedDepositDiscount(paymentData);
-  if (!original || !original.netAmount) return null;
-  const before = Math.min(original.netAmount, depositMoney(refundedBeforeValue));
-  const netAmount = Math.min(depositMoney(netValue), depositMoney(original.netAmount - before));
-  if (!netAmount) return null;
-  const after = depositMoney(before + netAmount);
-  const benefitAmount = depositMoney(depositMoney(original.benefitAmount * after / original.netAmount)
-    - depositMoney(original.benefitAmount * before / original.netAmount));
-  return { depositId: original.depositId, netAmount, benefitAmount, grossAmount: depositMoney(netAmount + benefitAmount),
-    articleId: 'system-deposit-benefit-reversed', articleName: 'Аннулирование выгоды по депозиту' };
+// Saved identity stays local. Only old payments lacking the stored link
+// need the Financial planner to decide whether there was a monetary benefit.
+export async function paymentDepositDiscountId(value: unknown) {
+  const data = objectValue(value);
+  return text(objectValue(data.depositDiscount).depositId) ||
+    (await planProfessionalDepositDiscountPayment(data.priceCondition,data.settlement,data.serviceAmount))?.depositId || '';
 }
 
 export function depositTermActiveAt(value: unknown, at: Date) {
@@ -222,10 +185,10 @@ export async function reconsumeDepositAllocations(db: Db,tenantId:string,values:
 }
 
 export async function assertDepositDiscountRefundAllowed(db: Db, tenantId: string, paymentData: unknown) {
-  const discount=savedDepositDiscount(paymentData);
-  if(!discount) return;
+  const depositId=await paymentDepositDiscountId(paymentData);
+  if(!depositId) return;
   const withdrawal=await db.financeOperation.findFirst({where:{tenantId,kind:'deposit-withdrawal',sourceType:'deposit',
-    sourceId:discount.depositId,status:'completed'},select:{data:true}});
+    sourceId:depositId,status:'completed'},select:{data:true}});
   if(withdrawal&&depositMoney(objectValue(withdrawal.data).conditionalBenefitWrittenOff)>0)
     throw new BadRequestException('Депозит расторгнут с аннулированием выгоды. Для возврата услуги требуется сверка документа расторжения.');
 }

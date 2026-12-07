@@ -34,7 +34,7 @@ const fixtureSource = [accountHelpers, publicCardHelpers, contactProjection, con
 const runnable = stripTypeScriptTypes(fixtureSource, { mode: 'strip' });
 const runtime = runInNewContext(
   runnable + '\n({ accountDiscounts, effectiveDiscountForPerson, personBelongsToAccount })',
-  { planProfessionalPriceCondition },
+  { Date, planProfessionalPriceCondition },
 );
 
 const me = { key: 'person-me', accounts: ['account-me'], phones: ['79990000000'], discountPercent: 12 };

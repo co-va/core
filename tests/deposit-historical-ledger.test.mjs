@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
-import { importProfessional } from './warehouse-planner-fixture.mjs';
+import { importProfessional, installProfessionalPlannerFixture } from './warehouse-planner-fixture.mjs';
+import { createRequire } from 'node:module';
 const { depositDiscountAccounting, depositRefundQuote } = await importProfessional('backend/finance/deposit-history-plan.mjs');
 const { planDepositExpiry } = await importProfessional('backend/finance/deposit-lifecycle-plan.mjs');
 const planProfessionalDepositExpiry = async (rows, now) => {
@@ -282,13 +283,14 @@ assert.deepEqual(plannedBonusRefund.restoredDeposits, used(50,0,50),
   'Used Professional refund planner keeps an explicit zero principal');
 assert.equal(plannedBonusRefund.cashRefund,0,'Bonus-only refund is never refunded as cash');
 
-const { depositDiscountForPayment, depositDiscountForRefund } = runInNewContext(
-  stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ depositDiscountForPayment, depositDiscountForRefund })',
-  { planProfessionalDepositActivity, depositHistoricalLedger, Error, BadRequestException: class extends Error {} },
-);
+const require = createRequire(import.meta.url);
+const { planProfessionalDepositDiscountPayment: depositDiscountForPayment, planProfessionalDepositDiscountRefund: depositDiscountForRefund } =
+  require('../server/dist/finance/professional-payment-plan.js');
+const resetPlanner = await installProfessionalPlannerFixture();
+try {
 const sourceCondition = {programType:'deposit',depositId:deposit,percent:20};
 const discountSettlement = {planTotal:8000,pricePercentTotal:2000};
-const discountPayment = depositDiscountForPayment(sourceCondition,discountSettlement,8000);
+const discountPayment = await depositDiscountForPayment(sourceCondition,discountSettlement,8000);
 assert.equal(discountPayment.grossAmount,10000);
 assert.equal(discountPayment.benefitAmount,2000);
 const pData={serviceAmount:8000,priceCondition:sourceCondition,settlement:discountSettlement,depositDiscount:discountPayment};
@@ -296,15 +298,15 @@ const pRow={operationId:'p1',kind:'payment',status:'completed',data:pData};
 const quoted={depositId:deposit,terms,principalBalance:42000,benefitBalance:0,balance:42000};
 assert.equal(depositRefundQuote(quoted,[pRow]).refundableAmount,40000);
 assert.equal(depositRefundQuote(quoted,[pRow]).conditionalWrittenOff,2000);
-const refundDiscount=depositDiscountForRefund(pData,8000);
+const refundDiscount=await depositDiscountForRefund(pData,8000);
 assert.equal(refundDiscount.grossAmount,10000);
 assert.equal(refundDiscount.benefitAmount,2000);
 assert.equal(refundDiscount.netAmount,8000);
 const refundRow={kind:'refund',status:'completed',originalOperationId:'p1',data:{serviceAmount:8000,depositDiscount:refundDiscount}};
 assert.equal(depositRefundQuote({...quoted,principalBalance:50000,balance:50000},[pRow,refundRow]).refundableAmount,50000);
-assert.equal(depositDiscountForRefund(pData,4000).benefitAmount,1000);
-assert.equal(depositDiscountForRefund(pData,4000,4000).benefitAmount,1000);
-assert.equal(depositDiscountForPayment(sourceCondition,discountSettlement,4000,4000).benefitAmount,1000);
+assert.equal((await depositDiscountForRefund(pData,4000)).benefitAmount,1000);
+assert.equal((await depositDiscountForRefund(pData,4000,4000)).benefitAmount,1000);
+assert.equal((await depositDiscountForPayment(sourceCondition,discountSettlement,4000,4000)).benefitAmount,1000);
 assert.equal(depositRefundQuote(quoted,[{...pRow,data:{...pData,depositDiscount:null}}]).refundableAmount,40000);
 assert.equal(depositRefundQuote(quoted,[{...pRow,status:'cancelled'}]).refundableAmount,42000);
 await assert.rejects(restoreDepositAllocations({
@@ -345,3 +347,5 @@ const topped={...funding,operationId:'top',occurredAt:'2026-11-03T10:00:00Z',dat
 const toppedProjection=depositDiscountAccounting([funding,paidOp,topped],deposit);
 assert.equal(toppedProjection.balances.get('top').realBalance,45000);
 assert.equal(toppedProjection.balances.get('top').benefitBalance,2000);
+
+} finally { resetPlanner(); }
