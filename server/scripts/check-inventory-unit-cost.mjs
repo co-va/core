@@ -76,7 +76,7 @@ try{
     const supplier=await tx.inventoryCounterparty.create({data:{tenantId,name:'Historical catalog fixture'}});
     const version=async(date,revision,price)=>{
       const list=await tx.inventoryCounterpartyPriceList.create({data:{tenantId,counterpartyId:supplier.id,
-        revision,filename:'catalog.xlsx',format:'xlsx',sha256:'catalog-'+revision,parserStatus:'READY',
+        revision,filename:'catalog.xlsx',format:'xlsx',sha256:'catalog-'+revision,parserStatus:'READY',sourceFile:Buffer.from('isolated catalog fixture'),
         effectiveFrom:new Date(date+'T00:00:00Z'),historicalOnly:revision!==1}});
       const row=await tx.inventoryCounterpartyCatalogItem.create({data:{tenantId,priceListId:list.id,
         position:1,name:'Timeline',supplierSku:'same-article',actualPrice:price,unit:'г',packageQuantity:100}});
