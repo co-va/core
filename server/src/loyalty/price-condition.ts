@@ -27,6 +27,18 @@ export function visitDatePriceMoment(value: unknown): Date {
   return at;
 }
 
+export async function resolveActiveDepositPriceCondition(
+  db: Db, tenantId: string, key: string, at: Date, extraSources: JsonObject[] = [],
+) {
+  if (key) await expireDepositInstances(db, tenantId);
+  const deposits = key ? await db.loyaltyDepositInstance.findMany({
+    where: { tenantId, personKey: key },
+    orderBy: [{ fundedAt: 'asc' }, { createdAt: 'asc' }],
+    select: { depositId: true, programId: true, programName: true, fundedAt: true, status: true, terms: true },
+  }) : [];
+  return planProfessionalPriceCondition('automatic', at, deposits, extraSources);
+}
+
 export async function resolvePersonPricePercent(
   db: Db,
   tenantId: string,
@@ -34,14 +46,7 @@ export async function resolvePersonPricePercent(
   at = new Date(),
   extraSources: JsonObject[] = [],
 ) {
-  const key = depositPersonKey(personValue);
-  if (key) await expireDepositInstances(db, tenantId);
-  const deposits = key ? await db.loyaltyDepositInstance.findMany({
-    where: { tenantId, personKey: key },
-    orderBy: [{ fundedAt: 'asc' }, { createdAt: 'asc' }],
-    select: { depositId: true, programId: true, programName: true, fundedAt: true, status: true, terms: true },
-  }) : [];
-  const condition = await planProfessionalPriceCondition('automatic', at, deposits, extraSources);
+  const condition = await resolveActiveDepositPriceCondition(db,tenantId,depositPersonKey(personValue),at,extraSources);
   if (condition.conflict) {
     throw new BadRequestException(`Программная процентная скидка задваивается: ${describePriceConditionConflict(condition)}. Оставьте один программный источник процентного условия.`);
   }

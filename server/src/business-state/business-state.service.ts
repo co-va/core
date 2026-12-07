@@ -4,7 +4,7 @@ import { normalizeUEI as normalizeUEIValue } from '../../../core/uei-format.js';
 import { normalizePhone } from '../../../core/phone/index.js';
 import { randomUUID } from 'node:crypto';
 import { resolveTransferredPerson } from './person-transfer';
-import { activeDepositPriceSources } from '../loyalty/deposit-state';
+import { resolveActiveDepositPriceCondition } from '../loyalty/price-condition';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
@@ -271,7 +271,7 @@ export class BusinessStateService {
       if(previous && existing!==percent && existing>0 && !owns)
         throw new ConflictException('У человека уже есть личная скидка. Измените её в карточке.');
       if(percent>0 && existing!==percent){
-        const sources=await activeDepositPriceSources(tx,tenantId,key,new Date());
+        const {sources}=await resolveActiveDepositPriceCondition(tx,tenantId,key,new Date());
         if(sources.length)
           throw new ConflictException('Личная скидка пересекается со скидкой программы. Проверьте условия в карточке.');
       }

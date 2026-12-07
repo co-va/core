@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -633,5 +633,24 @@ export async function planProfessionalRepricedSettlement(mode:'calculate'|'repri
     items:rows(old.items).map((row,i)=>encode(row,i,false)),
   }:null;
   const result=await calculate('reprice-settlement',{mode,items,pricePercent:optionalNumber(pricePercent),previous:oldFacts});
+  return decodeProfessionalSettlement(result,identities,items.length);
+}
+
+
+export async function planProfessionalStoredSettlement(value: unknown) {
+  const snapshot = obj(value);
+  const items = rows(snapshot.items);
+  if (!items.length) return { items:[], serviceTotal:0, correctionTotal:0, pricePercentTotal:0, planTotal:0, pricePercent:null };
+  const identities = new Map<string,{sourceType:string;sourceId:string;name:string}>();
+  const facts = items.map((item, index) => {
+    const ref = 'i' + index;
+    identities.set(ref, { sourceType:text(item.sourceType)||'procedure', sourceId:text(item.sourceId??item.id), name:text(item.name) });
+    return { ref, price:optionalNumber(item.price), cost:optionalNumber(item.cost),
+      correctionMode:['none','money','percent'].includes(text(item.correctionMode)) ? text(item.correctionMode) : '',
+      correctionPercent:optionalNumber(item.correctionPercent), correctionMoney:optionalNumber(item.correctionMoney),
+      correctedPrice:optionalNumber(item.correctedPrice), pricePercent:optionalNumber(item.pricePercent),
+      pricePercentMoney:optionalNumber(item.pricePercentMoney), planAmount:optionalNumber(item.planAmount) };
+  });
+  const result = await calculate('stored-settlement',{ pricePercent:optionalNumber(snapshot.pricePercent),items:facts });
   return decodeProfessionalSettlement(result,identities,items.length);
 }

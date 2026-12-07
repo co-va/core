@@ -1,7 +1,7 @@
 import { planProfessionalCashComponents,
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
   planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
-  planProfessionalSpecialFinance, planProfessionalRepricedSettlement,
+  planProfessionalSpecialFinance, planProfessionalRepricedSettlement, planProfessionalStoredSettlement,
 } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -59,10 +59,6 @@ function money(value: unknown) {
   return Math.round(Math.max(0, numberValue(value)) * 100) / 100;
 }
 
-function percent(value: unknown) {
-  return Math.max(0, Math.min(100, numberValue(value)));
-}
-
 function requiredOccurredAt(value: unknown) {
   const raw = text(value);
   if (!raw) throw new BadRequestException('Укажите фактическую дату и время операции');
@@ -76,52 +72,9 @@ function isRetryableTransactionError(error: unknown) {
   return code === 'P2034' || code === '40001';
 }
 
-function normalizeSettlement(value: unknown) {
-  const source = objectValue(value);
-  const items = arrayValue(source.items).map((item) => {
-    const row = objectValue(item);
-    const price = money(row.price ?? row.cost);
-    const correctionModeValue = text(row.correctionMode);
-    const correctionMode = ['percent', 'money', 'none'].includes(correctionModeValue) ? correctionModeValue : 'none';
-    const correctionPercent = percent(row.correctionPercent);
-    const correctionMoney = Math.min(price, money(row.correctionMoney));
-    const correctedPrice = Math.min(price, money(row.correctedPrice ?? (price - correctionMoney)));
-    const pricePercent = percent(row.pricePercent);
-    const inferredPricePercentMoney = Math.max(0, correctedPrice - money(row.planAmount ?? correctedPrice));
-    const pricePercentMoney = Math.min(correctedPrice, money(row.pricePercentMoney ?? inferredPricePercentMoney));
-    const planAmount = Math.max(0, money(row.planAmount ?? (correctedPrice - pricePercentMoney)));
-    return {
-      sourceType: text(row.sourceType) || 'procedure',
-      sourceId: text(row.sourceId ?? row.id),
-      name: text(row.name),
-      price,
-      correctionMode,
-      correctionPercent,
-      correctionMoney,
-      correctedPrice,
-      pricePercent,
-      pricePercentMoney,
-      planAmount,
-    };
-  });
-  const serviceTotal = money(items.reduce((sum, item) => sum + item.price, 0));
-  const correctionTotal = money(items.reduce((sum, item) => sum + item.correctionMoney, 0));
-  const pricePercentTotal = money(items.reduce((sum, item) => sum + item.pricePercentMoney, 0));
-  const planTotal = money(items.reduce((sum, item) => sum + item.planAmount, 0));
-  const percents = [...new Set(items.map((item) => Math.round(item.pricePercent * 10000) / 10000))];
-  return {
-    items,
-    serviceTotal,
-    pricePercent: source.pricePercent == null ? (percents.length === 1 ? percents[0] : null) : percent(source.pricePercent),
-    correctionTotal,
-    pricePercentTotal,
-    planTotal,
-  };
-}
-
-function validSettlement(value: unknown) {
-  const settlement = normalizeSettlement(value);
-  return settlement.items.length > 0 || settlement.planTotal > 0 ? settlement : null;
+async function validSettlement(value: unknown) {
+  const settlement = await planProfessionalStoredSettlement(value);
+  return settlement.items.length > 0 ? settlement : null;
 }
 
 function allocationsValue(value: unknown) {
@@ -369,8 +322,12 @@ export class FinanceService {
   }
 
   private async saveSettlementWith(db: Db, tenantId: string, sourceType: string, sourceId: string, value: unknown) {
-    const settlement = validSettlement(value);
+    const settlement = await validSettlement(value);
     if (!settlement) throw new BadRequestException('Расчёт не содержит суммы');
+    return this.persistVerifiedSettlement(db,tenantId,sourceType,sourceId,settlement);
+  }
+
+  private async persistVerifiedSettlement<T extends JsonObject>(db: Db, tenantId: string, sourceType: string, sourceId: string, settlement: T) {
     const type = text(sourceType);
     const id = text(sourceId);
     if (!type || !id) throw new BadRequestException('У расчёта отсутствует источник');
@@ -390,19 +347,19 @@ export class FinanceService {
     const type = text(sourceType);
     const id = text(sourceId);
     const row = await this.prisma.financeSettlement.findUnique({ where: { tenantId_sourceType_sourceId: { tenantId, sourceType: type, sourceId: id } } });
-    if (row) return normalizeSettlement(row.data);
+    if (row) return planProfessionalStoredSettlement(row.data);
     if (type === 'record') {
       const recordRow = await this.prisma.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: id } } });
       const record = objectValue(recordRow?.data);
       if (record.historicalTransfer && (!arrayValue(record.procedures).length || arrayValue(record.procedures).some(item => item.cost == null || item.cost === ''))) return null;
     }
-    const settlement = validSettlement(fallback);
+    const settlement = await validSettlement(fallback);
     if (!settlement) return null;
-    return this.saveSettlementWith(this.prisma, tenantId, type, id, settlement);
+    return this.persistVerifiedSettlement(this.prisma, tenantId, type, id, settlement);
   }
 
   async saveSettlement(tenantId: string, sourceType: string, sourceId: string, value: unknown) {
-    const settlement = validSettlement(value);
+    const settlement = await validSettlement(value);
     if (!settlement) throw new BadRequestException('Расчёт не содержит суммы');
     const type = text(sourceType);
     const id = text(sourceId);
@@ -410,7 +367,7 @@ export class FinanceService {
     await this.serializable(async (tx) => {
       const paid = Math.max(0, await this.serviceNet(tx, tenantId, type, id));
       if (money(settlement.planTotal) + 0.009 < paid) throw new BadRequestException('Расчёт нельзя уменьшить ниже уже оплаченной суммы. Сначала выполните возврат или отмените ошибочную оплату.');
-      await this.saveSettlementWith(tx, tenantId, type, id, settlement);
+      await this.persistVerifiedSettlement(tx, tenantId, type, id, settlement);
     });
     return this.snapshot(tenantId);
   }
@@ -1284,7 +1241,7 @@ export class FinanceService {
     } else if (!['payment','refund'].includes(current.kind)) {
       ({ data:nextData, entries:nextEntries }=await this.prepareSpecialFinance(tenantId,{...input,kind:current.kind},currentData,true));
     } else if (current.kind === 'payment') {
-      const settlement = validSettlement(currentData.settlement);
+      const settlement = await validSettlement(currentData.settlement);
       if (!settlement) throw new BadRequestException('У оплаты отсутствует расчёт');
       const { allocations, cashAllocated, cashServiceAmount, serviceAmount, tips } = await planProfessionalPaymentFunding({
         allocations:input.allocations ?? currentData.allocations, tips:input.tips ?? currentData.tips, serviceAmount:input.serviceAmount,
