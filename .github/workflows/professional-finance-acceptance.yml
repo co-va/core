@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: 4bbf908c2b9d816a81f97ae6c7acb5a1188393da
+      PROFESSIONAL_CANDIDATE_SHA: edd6ccd344306b632eb8f930e7bf157e04979802
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -76,4 +76,4 @@ jobs:
           export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
           (cd "$CORE_RECIPE_TEST_ROOT/server" && npx prisma migrate deploy)
           node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-deposit-excel.mjs
-          node --test tests/professional-recipe-auto-postgres.test.mjs tests/deposit-historical-ledger.test.mjs tests/loyalty-visit-date-pricing.test.mjs tests/manual-finance-wallets.test.mjs
+          node --test tests/professional-recipe-auto-postgres.test.mjs tests/deposit-historical-ledger.test.mjs tests/loyalty-visit-date-pricing.test.mjs tests/manual-finance-wallets.test.mjs tests/finance-position-movements.test.mjs
