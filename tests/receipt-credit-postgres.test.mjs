@@ -109,17 +109,28 @@ test('Core persistence and Professional payment client preserve every wallet arr
       const proUrl='http://127.0.0.1:'+professional.address().port;
       const actualGet=await nativeFetch(proUrl+'/finance/payment-credits/journal-receipt');
       assert.equal(actualGet.status,401);
-      const {verifyJournalPaymentEditor}=await import('./receipt-credit-journal-browser.mjs');
-      await verifyJournalPaymentEditor({
-        candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,professionalUrl:proUrl,token,
-        record:{id:recordId,person:{key:personKey,name:'Fixture'},date:'2027-01-03',from:'10:00',to:'11:00',
-          procedures:[{id:'service',name:'Услуга',cost:3000}]},
-        financeSnapshot:async()=>{
-          const operations=await db.financeOperation.findMany({where:{tenantId}});
-          return {operations:operations.map(item=>({...item,source:{type:item.sourceType,id:item.sourceId}})),settlements:[],ledger:[]};
-        },
-        deposits:async()=>db.loyaltyDepositInstance.findMany({where:{tenantId}}),
-      });
+      const slot=Object.getOwnPropertyDescriptor(globalThis,'localStorage');
+      try {
+        Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:()=>token}});
+        globalThis.fetch=(path,opts)=>{
+          if(typeof path==='string' && path.startsWith('/api/professional/finance/payment-credits/')) {
+            return nativeFetch(proUrl+path.replace('/api/professional',''),opts);
+          }
+          throw new Error('Tests may not open external URLs');
+        };
+        const {paymentCreditChoices,savePaymentCredit}=await importProfessional('core/payment/receipt-credit-client.js');
+        const choices=await paymentCreditChoices('journal-receipt');
+        assert.deepEqual(choices,[{value:'personal-account',label:'Личный счёт'},
+          {value:'program:deposit:actual',label:'Все услуги 20%'}]);
+        const choice={destination:choices[1].value,requestId:randomUUID()};
+        assert.deepEqual(await savePaymentCredit('journal-receipt',choice),
+          {operationId:'journal-receipt',replayed:false});
+        assert.deepEqual(await savePaymentCredit('journal-receipt',choice),
+          {operationId:'journal-receipt',replayed:true});
+      } finally {
+        globalThis.fetch=nativeFetch;
+        if(slot)Object.defineProperty(globalThis,'localStorage',slot);else delete globalThis.localStorage;
+      }
     } finally {
       if(professional)await new Promise(resolve=>professional.close(resolve));
       await app.close();
