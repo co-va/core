@@ -307,6 +307,18 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.deepEqual([report.totals.serviceRevenue,report.totals.productRevenue,report.totals.refunds],[100,44.99,44.99]);
     assert.deepEqual([report.totals.transferOut,report.totals.transferIn,report.totals.netCash],[34.56,34.56,69.99]);
     assert.deepEqual([getWalletBalance('cash'),getWalletBalance('cashless')],[55.44,14.55]);
+    const {consumeDepositAllocations,restoreDepositAllocations,reconsumeDepositAllocations}=require('./dist/loyalty/deposit-state.js');
+    const balanceAt=new Date();
+    const spend=await db.$transaction(tx=>consumeDepositAllocations(tx,programTenant.id,
+      [{depositId:liveDeposit.depositId,amount:110}],'private-client',balanceAt));
+    assert.deepEqual(spend.map(a=>[a.principalAmount,a.benefitAmount]),[[100,10]]);
+    const reduced=await db.loyaltyDepositInstance.findUnique({where:{id:liveDeposit.id}});
+    assert.deepEqual([Number(reduced.principalBalance),Number(reduced.benefitBalance),Number(reduced.balance)],[0,10,10]);
+    await db.$transaction(tx=>restoreDepositAllocations(tx,programTenant.id,spend,balanceAt));
+    const restored=await db.loyaltyDepositInstance.findUnique({where:{id:liveDeposit.id}});
+    assert.deepEqual([Number(restored.principalBalance),Number(restored.benefitBalance),Number(restored.balance)],[100,20,120]);
+    await db.$transaction(tx=>reconsumeDepositAllocations(tx,programTenant.id,spend,'private-client',balanceAt));
+    assert.equal(Number((await db.loyaltyDepositInstance.findUnique({where:{id:liveDeposit.id}})).balance),10);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
