@@ -1,6 +1,6 @@
 import {
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
-  planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries,
+  planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
 } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -27,7 +27,6 @@ import {
 import { resolvePersonPricePercent } from '../loyalty/price-condition';
 import { financeArticleCatalog, classifyFinanceLedger, financeArticleRoute, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
 import { projectPositionMovements, splitCashByComponent, detailDepositPositionComponents } from './position-movements';
-import { planManualWalletDocuments } from './manual-operation';
 import { registeredFinanceArticle, resolveManualArticle } from './article-catalog';
 
 type JsonObject = Record<string, any>;
@@ -1053,19 +1052,16 @@ export class FinanceService {
     const operationArticleId=selected?.rawId||text(input.articleId);
     const rawLines=arrayValue(input.lines);
     const lines=rawLines.length?rawLines.map((value,index)=>{
-      const row=objectValue(value),quantity=numberValue(row.quantity??1),unitPrice=money(row.unitPrice??row.price);
-      return {lineName:text(row.name??row.lineName)||`Позиция ${index+1}`,quantity,unitPrice,total:money(quantity*unitPrice),articleId:explicit?operationArticleId:text(row.articleId||operationArticleId)};
-    }):[{lineName:text(input.name),quantity:1,unitPrice:money(input.amount),total:money(input.amount),articleId:operationArticleId}];
-    if(lines.some(l=>l.quantity<=0||l.unitPrice<=0||l.total<=0))throw new BadRequestException('Введите положительную сумму каждой позиции');
+      const row=objectValue(value);
+      return {lineName:text(row.name??row.lineName)||`Позиция ${index+1}`,quantity:row.quantity??1,unitPrice:row.unitPrice??row.price,
+        articleId:explicit?operationArticleId:text(row.articleId||operationArticleId)};
+    }):[{lineName:text(input.name),quantity:1,unitPrice:input.amount,articleId:operationArticleId}];
+    const { documents:planned, total } = await planProfessionalManualFinance(lines,input);
     for(const line of lines){
       const a=byId.get(line.articleId);
       if(!a||a.archivedAt||a.economicType==='GROUP'||a.direction!==direction||RETIRED_SYSTEM_ARTICLE_KEYS.has(a.systemKey))throw new BadRequestException('Статья не найдена или не соответствует типу операции');
       if(['DEPOSIT_RECEIVED','DEPOSIT_RETURN','PERSONAL_ACCOUNT_LIABILITY_IN','PERSONAL_ACCOUNT_LIABILITY_OUT','SERVICE_PREPAYMENT'].includes(a.economicType)||a.systemKey==='SERVICE_PREPAYMENT')throw new BadRequestException('Используйте соответствующий механизм операции');
     }
-    const total=money(lines.reduce((sum,line)=>sum+line.total,0));
-    const allocations=input.allocations==null?[{walletId:text(input.walletId),walletName:text(input.walletName),amount:total}]:arrayValue(input.allocations);
-    let planned:ReturnType<typeof planManualWalletDocuments>;
-    try{planned=planManualWalletDocuments(lines,allocations);}catch(error){throw new BadRequestException(error instanceof Error?error.message:'Некорректное распределение оплаты');}
     // Prevent new split payments from referring to a permanently removed wallet.
     if(input.allocations!=null){
       const state=objectValue((await db.businessAuxiliaryState.findUnique({where:{tenantId}}))?.data);
