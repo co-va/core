@@ -228,6 +228,21 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     assert.deepEqual(advance.payment,{due:70,state:'partial'});
     const advanceLedger=await db.financeLedgerEntry.findFirst({where:{tenantId:programTenant.id,sourceId:ahead,economicType:'SERVICE_PREPAYMENT'}});
     assert.equal(Number(advanceLedger.amount),30);
+    const operations=new FinanceService(db,null);
+    const advanceOp=await db.financeOperation.findFirst({where:{tenantId:programTenant.id,kind:'payment',sourceId:ahead}});
+    await assert.rejects(operations.correctOperation(programTenant.id,advanceOp.operationId,{
+      allocations:[{walletId:'cash',walletName:'Private name',amount:101}],occurredAt:new Date().toISOString(),
+    }),/превышает остаток/);
+    await operations.correctOperation(programTenant.id,advanceOp.operationId,{
+      allocations:[{walletId:'cash',walletName:'Private name',amount:25}],occurredAt:new Date().toISOString(),
+    });
+    const editedAdvance=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:programTenant.id,operationId:advanceOp.operationId}},include:{ledgerEntries:true}});
+    assert.deepEqual(editedAdvance.ledgerEntries.map(entry=>[entry.economicType,entry.direction,Number(entry.amount)]),[['SERVICE_PREPAYMENT','IN',25]]);
+    await operations.cancelOperation(programTenant.id,advanceOp.operationId,{occurredAt:new Date().toISOString()});
+    const reversal=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:programTenant.id,operationId:'cancel-'+advanceOp.operationId}},include:{ledgerEntries:true}});
+    assert.deepEqual(reversal.ledgerEntries.map(entry=>[entry.economicType,entry.direction,Number(entry.amount)]),[['REVERSAL','OUT',25]]);
+    await operations.cancelOperation(programTenant.id,advanceOp.operationId,{occurredAt:new Date().toISOString()});
+    assert.equal(await db.financeOperation.count({where:{tenantId:programTenant.id,originalOperationId:advanceOp.operationId,kind:'cancel'}}),1);
     await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'RECEIPT',occurredAt:date(-5)+'T10:00:00Z',
       lines:[{itemId,quantity:170,unitCost:12}]}),{timeout:30000});
     await verifyJournalStockBrowser({candidateRoot,browserTools:process.env.PROFESSIONAL_BROWSER_TOOLS,
