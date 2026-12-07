@@ -1,3 +1,4 @@
+// Core checks imported contact identity; deposit discount conflicts use Professional policy.
 import { deleteRecordRowsInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { normalizeUEI as normalizeUEIValue } from '../../../core/uei-format.js';

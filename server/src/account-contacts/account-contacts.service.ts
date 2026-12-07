@@ -1,3 +1,4 @@
+// Core resolves the authenticated contact identity; financial precedence is provided by Professional.
 import { BadRequestException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { DepositService } from '../loyalty/deposit.service';
 import { expireDepositInstances } from '../loyalty/deposit-state';
