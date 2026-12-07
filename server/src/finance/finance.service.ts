@@ -1,4 +1,7 @@
-import { mapProfessionalDepositPlans, planProfessionalDepositHistory } from './professional-payment-plan';
+import {
+  mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
+  planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries,
+} from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -791,6 +794,7 @@ export class FinanceService {
     const original = await db.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: originalOperationId } }, include: { ledgerEntries: true } });
     if (!original) return null;
     const reversalId = `cancel-${originalOperationId}`;
+    const reversed = await planProfessionalReverseEntries(original.ledgerEntries);
     return this.createOperationWithEntries(db, tenantId, {
       operationId: reversalId,
       kind: 'cancel',
@@ -798,10 +802,9 @@ export class FinanceService {
       originalOperationId: original.operationId,
       occurredAt,
       data: { reason, cancelledOperationId: original.operationId },
-      entries: original.ledgerEntries.map((entry) => ({
+      entries: reversed.map(({ original: entry, direction, economicType }) => ({
         walletId: entry.walletId, walletName: text(objectValue(entry.data).walletName), amount: numberValue(entry.amount),
-        component: text(objectValue(entry.data).component), direction: entry.direction === 'IN' ? 'OUT' : 'IN',
-        economicType: 'REVERSAL', relatedOperationId: original.operationId,
+        component: text(objectValue(entry.data).component), direction, economicType, relatedOperationId: original.operationId,
       })),
     });
   }
@@ -1373,15 +1376,19 @@ export class FinanceService {
     const id = text(operationId);
     const current = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } }, include: { ledgerEntries: true } });
     if (!current) throw new NotFoundException('Операция не найдена');
-    if (current.sourceType === 'inventory-purchase-order') throw new BadRequestException('Оплата заказа изменяется только через заказ');
-    if (current.kind === 'cancel' || current.status === 'cancelled') throw new BadRequestException('Отменённую операцию корректировать нельзя');
     const related = await this.prisma.financeOperation.findFirst({ where: { tenantId, originalOperationId: current.operationId }, select: { operationId: true } });
-    if (related) throw new BadRequestException('Операцию со связанными возвратами или отменами сначала нужно привести в исходное состояние');
     const input = objectValue(body);
     const currentData = objectValue(current.data);
+    const depositLinked = current.kind === 'payment'
+      ? Boolean(savedDepositDiscount(currentData) || depositAllocationsValue(currentData.depositAllocations).length || depositAllocationsValue(input.depositAllocations).length)
+      : current.kind === 'refund' && Boolean(objectValue(currentData.depositDiscount).depositId || depositAllocationsValue(currentData.depositAllocations).length);
+    await planProfessionalOperationChange({ mode:'correct', source:current.sourceType, kind:current.kind,
+      status:current.status, related:Boolean(related), depositLinked });
     const occurredAt = requiredOccurredAt(input.occurredAt ?? current.occurredAt);
     let nextData: JsonObject = {};
     let nextEntries: JsonObject[] = [];
+    let originalPaymentId = '';
+    let recheckFunds: ((tx: Prisma.TransactionClient) => Promise<boolean>) | null = null;
 
     if((current.kind==='manual-income'||current.kind==='manual-expense')&&(currentData.manualGroupId||currentData.manualArticleClass||input.canonicalArticleId||input.allocations!=null)){
       const direction=current.kind==='manual-income'?'IN':'OUT';
@@ -1482,26 +1489,15 @@ export class FinanceService {
         nextEntries = [{ walletId, walletName, direction: definition.direction, economicType: definition.economicType, amount, component: current.kind, articleId: article.articleId, articleName: article.name, lineName: financeEntity.name, quantity: 1, unitPrice: amount, note }];
       }
     } else if (current.kind === 'payment') {
-      const requestedDeposits = input.depositAllocations == null ? depositAllocationsValue(currentData.depositAllocations) : depositAllocationsValue(input.depositAllocations);
-      if (savedDepositDiscount(currentData) || depositAllocationsValue(currentData.depositAllocations).length || requestedDeposits.length) {
-        throw new BadRequestException('Оплату с депозитом нельзя корректировать напрямую. Отмените оплату и проведите её заново.');
-      }
       const settlement = validSettlement(currentData.settlement);
       if (!settlement) throw new BadRequestException('У оплаты отсутствует расчёт');
-      const allocations = input.allocations == null ? allocationsValue(currentData.allocations) : allocationsValue(input.allocations);
-      if (!allocations.length) throw new BadRequestException('Не выбран источник оплаты');
-      const cashAllocated = money(allocations.reduce((sum, entry) => sum + entry.amount, 0));
-      const tips = Math.min(cashAllocated, money(input.tips == null ? currentData.tips : input.tips));
-      const cashServiceAmount = money(cashAllocated - tips);
-      const serviceAmount = money(input.serviceAmount == null ? cashServiceAmount : input.serviceAmount);
-      if (serviceAmount < 0 || (serviceAmount <= 0 && tips <= 0) || money(serviceAmount + tips) !== cashAllocated) {
-        throw new BadRequestException('Сумма оплаты не совпадает с распределением по источникам');
-      }
+      const { allocations, cashAllocated, cashServiceAmount, serviceAmount, tips } = await planProfessionalPaymentFunding({
+        allocations:input.allocations ?? currentData.allocations, tips:input.tips ?? currentData.tips, serviceAmount:input.serviceAmount,
+      }, false);
       const otherPaid = await this.serviceNet(this.prisma, tenantId, current.sourceType, current.sourceId, current.operationId);
-      const due = Math.max(0, money(settlement.planTotal - otherPaid));
-      if (serviceAmount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
-      const prepayment=currentData.paymentTiming==='prepayment';
-      if(prepayment&&(tips>0||occurredAt.getTime()>Date.now()+60000))throw new BadRequestException('Некорректная дата или сумма предоплаты');
+      recheckFunds = async (tx) => await this.serviceNet(tx, tenantId, current.sourceType, current.sourceId, current.operationId) === otherPaid;
+      const { prepayment } = await planProfessionalOperationChange({ mode:'payment-correction', planTotal:settlement.planTotal,
+        otherPaid, serviceAmount, tips, occurredAt, prepayment:currentData.paymentTiming==='prepayment' });
       const components = splitAllocationComponents(allocations, cashServiceAmount, tips);
       nextData = {
         workplace: text(currentData.workplace), person: clone(objectValue(currentData.person)), allocations, depositAllocations: [],
@@ -1509,26 +1505,29 @@ export class FinanceService {
         ...(currentData.paymentTiming?{paymentTiming:currentData.paymentTiming,visitDate:currentData.visitDate}:{}),
       };
       nextEntries = components.map((entry) => ({ ...entry, direction: 'IN', economicType: entry.component === 'tips' ? 'TIPS' : prepayment?'SERVICE_PREPAYMENT':'SERVICE_REVENUE' }));
-    } else if (current.kind === 'refund' && (objectValue(currentData.depositDiscount).depositId || depositAllocationsValue(currentData.depositAllocations).length)) {
-      throw new BadRequestException('Возврат со списанием депозита нельзя корректировать напрямую. Отмените возврат и проведите его заново.');
     } else if (current.kind === 'refund') {
       const paymentId = text(current.originalOperationId);
+      originalPaymentId = paymentId;
       const payment = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: paymentId } } });
       if (!payment || payment.kind !== 'payment') throw new NotFoundException('Исходная оплата не найдена');
       const paymentData = objectValue(payment.data);
       const siblings = await this.prisma.financeOperation.findMany({ where: { tenantId, kind: 'refund', originalOperationId: paymentId, status: 'completed', operationId: { not: current.operationId } } });
-      const refundedTips = money(siblings.reduce((sum, row) => sum + money(objectValue(row.data).tips), 0));
-      const refundedService = money(siblings.reduce((sum, row) => sum + money(objectValue(row.data).serviceAmount), 0));
-      const tipsRemaining = Math.max(0, money(paymentData.tips - refundedTips));
-      const serviceRemaining = Math.max(0, money(paymentData.serviceAmount - refundedService));
-      const remaining = money(tipsRemaining + serviceRemaining);
-      const requested = Math.min(remaining, money(input.amount == null ? currentData.total : input.amount));
-      if (requested <= 0) throw new BadRequestException('Некорректная сумма возврата');
-      const serviceAmount = Math.min(requested, serviceRemaining);
-      const tips = Math.min(money(requested - serviceAmount), tipsRemaining);
+      const revision = (rows: typeof siblings) => rows.map(row=>row.operationId+':'+row.updatedAt.toISOString()).sort().join('|');
+      const prior = revision(siblings);
+      recheckFunds = async (tx) => {
+        const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: paymentId } } });
+        if (!original || original.updatedAt.getTime() !== payment.updatedAt.getTime()) return false;
+        const rows = await tx.financeOperation.findMany({ where: { tenantId, kind:'refund', originalOperationId:paymentId,
+          status:'completed', operationId:{ not:current.operationId } } });
+        return revision(rows) === prior;
+      };
       const walletId = text(input.walletId ?? currentData.walletId);
       const walletName = text(input.walletName ?? currentData.walletName);
-      if (!walletId) throw new BadRequestException('Не выбран кошелёк возврата');
+      const { serviceAmount, tips } = await planProfessionalPaymentRefund(
+        { amount:input.amount ?? currentData.total, walletId },
+        { serviceAmount:paymentData.serviceAmount, tips:paymentData.tips },
+        siblings.map(row=>({ serviceAmount:objectValue(row.data).serviceAmount, tips:objectValue(row.data).tips })), true,
+      );
       const reason = input.reason == null ? text(currentData.reason) : text(input.reason);
       nextData = { workplace: text(paymentData.workplace), person: clone(objectValue(paymentData.person)), walletId, walletName, total: money(serviceAmount + tips), serviceAmount, tips, reason, settlement: clone(objectValue(paymentData.settlement)), ...(paymentData.paymentTiming==='prepayment'?{refundOfPrepayment:true}: {}) };
       nextEntries = [
@@ -1538,7 +1537,17 @@ export class FinanceService {
     } else {
       throw new BadRequestException('Для этой операции корректировка недоступна');
     }
-    await this.serializable(async (tx) => { await this.replaceOperationWithEntries(tx, tenantId, current, occurredAt, nextData, nextEntries); });
+    await this.serializable(async (tx) => {
+      if (originalPaymentId) await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${originalPaymentId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
+      const latest = await tx.financeOperation.findUnique({ where:{ tenantId_operationId:{ tenantId, operationId:id } } });
+      if (!latest || latest.updatedAt.getTime() !== current.updatedAt.getTime() ||
+          await tx.financeOperation.findFirst({ where:{ tenantId, originalOperationId:id }, select:{ operationId:true } }) ||
+          (recheckFunds && !await recheckFunds(tx))) {
+        throw new BadRequestException('Финансовая операция изменилась. Обновите список и повторите.');
+      }
+      await this.replaceOperationWithEntries(tx, tenantId, current, occurredAt, nextData, nextEntries);
+    });
     return this.snapshot(tenantId);
   }
 
@@ -1546,21 +1555,20 @@ export class FinanceService {
     const id = text(operationId);
     const input = objectValue(body);
     const occurredAt = requiredOccurredAt(input.occurredAt);
-    const original = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
-    if (!original) throw new NotFoundException('Операция не найдена');
-    if (original.sourceType === 'inventory-purchase-order') throw new BadRequestException('Оплату заказа нельзя отменять отдельно от заказа');
-    if (original.status === 'cancelled'&&input.wholeGroup!==true) return this.snapshot(tenantId);
-    if (original.kind === 'deposit-funding' || original.kind === 'deposit-withdrawal') {
-      throw new BadRequestException('Финансовый факт Депозита отменяется через сам Депозит, чтобы не разрушить его состояние.');
-    }
     await this.serializable(async (tx) => {
-      let targets = [original];
+      await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
+      const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
+      if (!original) throw new NotFoundException('Операция не найдена');
       const groupId=text(objectValue(original.data).manualGroupId);
-      if(input.wholeGroup===true&&groupId&&original.sourceType==='manual'){
+      const plan=await planProfessionalOperationChange({ mode:'cancel', source:original.sourceType, status:original.status,
+        kind:original.kind, wholeGroup:input.wholeGroup, groupPresent:Boolean(groupId) });
+      if (plan.noop) return;
+      let targets = original.status === 'cancelled' ? [] : [original];
+      if(plan.includeGroup){
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId+':'+groupId}))::text`;
         targets=await tx.financeOperation.findMany({where:{tenantId,sourceType:'manual',sourceId:groupId,kind:original.kind,status:'completed'}});
       }
-      if (original.kind === 'payment') {
+      if (plan.includeRefunds) {
         const refunds = await tx.financeOperation.findMany({ where: { tenantId, kind: 'refund', originalOperationId: original.operationId, status: 'completed' } });
         targets.push(...refunds);
       }
