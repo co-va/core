@@ -344,6 +344,11 @@ export async function applyPersonalAccountMovement(db: Db, input: {
   }), personKey: identity.primaryKey };
 }
 
+export async function personalAccountPaymentFacts(db: Db, tenantId: string, personKey: unknown) {
+  const { identity, account } = await canonicalAccount(db, tenantId, personKey, true);
+  return { personKey:identity.primaryKey, balance:account.balance, spendLimitPercent:account.spendLimitPercent };
+}
+
 export async function personalAccountSpendAvailability(db: Db, tenantId: string, personKey: unknown, chargeTotal: unknown) {
   const { identity, account } = await canonicalAccount(db, tenantId, personKey);
   const { balance, spendLimitPercent, maxSpend } = await planProfessionalAccountFields({
