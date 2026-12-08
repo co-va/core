@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
-import { resolvePersonPriceCondition } from '../core/loyalty/price-condition.js';
+import { createRequire } from 'node:module';
+import { installProfessionalPlannerFixture } from './warehouse-planner-fixture.mjs';
+
+const require = createRequire(import.meta.url);
+const { planProfessionalPriceCondition } = require('../server/dist/finance/professional-payment-plan.js');
+const resetPlanner = await installProfessionalPlannerFixture();
+try {
 
 // Exercise the actual production projection and AccountContactsService method,
 // without a database or copies of the discount calculation in this test.
 const read = (path) => readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const service = read('server/src/account-contacts/account-contacts.service.ts');
-const deposits = read('server/src/loyalty/deposit-state.ts');
 const controller = read('server/src/account-contacts/account-contacts.controller.ts');
 
 function between(source, from, to) {
@@ -20,18 +25,16 @@ function between(source, from, to) {
 
 const accountHelpers = between(service, 'function text(value: unknown)', 'function profilePhones(');
 const publicCardHelpers = between(service, 'function publicCardAppearance(', 'function publicDiscountText(');
-const depositHelpers = between(deposits, 'function objectValue(value: unknown)', 'export function depositPersonKey(');
-const depositProjection = between(deposits, 'export function depositPriceSourcesFromRows(', 'export async function activeDepositPriceSources(');
 const contactProjection = between(service, 'function personBelongsToAccount(', 'function completedRecord(');
 const contactsMethod = between(service, '  private async accountDiscounts(', '  private async projectedRecords(')
   .replace('  private async accountDiscounts(', 'async function accountDiscounts(');
 
-const fixtureSource = [accountHelpers, publicCardHelpers, depositHelpers, depositProjection, contactProjection, contactsMethod]
+const fixtureSource = [accountHelpers, publicCardHelpers, contactProjection, contactsMethod]
   .join('\n').replaceAll('export function ', 'function ');
 const runnable = stripTypeScriptTypes(fixtureSource, { mode: 'strip' });
 const runtime = runInNewContext(
-  runnable + '\n({ accountDiscounts, effectiveDiscountForPerson, personBelongsToAccount, depositPriceSourcesFromRows })',
-  { resolvePersonPriceCondition },
+  runnable + '\n({ accountDiscounts, effectiveDiscountForPerson, personBelongsToAccount })',
+  { Date, planProfessionalPriceCondition },
 );
 
 const me = { key: 'person-me', accounts: ['account-me'], phones: ['79990000000'], discountPercent: 12 };
@@ -44,32 +47,32 @@ const program = {
 const at = new Date('2026-11-09T12:00:00.000Z');
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
-assert.deepEqual(plain(runtime.effectiveDiscountForPerson(me, [], at)),
+assert.deepEqual(plain(await runtime.effectiveDiscountForPerson(me, [], at)),
   { percent: 12, source: 'personal', programName: '' },
   'Manual discount is passed from Person without duplicating its calculation');
 
-assert.deepEqual(plain(runtime.effectiveDiscountForPerson({ ...me, discountPercent: 0 }, [program], at)),
+assert.deepEqual(plain(await runtime.effectiveDiscountForPerson({ ...me, discountPercent: 0 }, [program], at)),
   { percent: 20, source: 'program', programName: 'Сезонная программа' },
   'Active assigned program discount is passed, without copying it to Person');
 
-assert.equal(runtime.effectiveDiscountForPerson({ ...me, discountPercent: 0 }, [
+assert.equal(await runtime.effectiveDiscountForPerson({ ...me, discountPercent: 0 }, [
   { ...program, terms: { ...program.terms, termEndDate: '2000-01-01' } },
 ], at), null, 'Expired program discount disappears even before status housekeeping');
 
-assert.equal(runtime.effectiveDiscountForPerson({ ...me, discountPercent: 0 }, [
+assert.equal(await runtime.effectiveDiscountForPerson({ ...me, discountPercent: 0 }, [
   { ...program, status: 'expired' },
 ], at), null, 'Ended instance does not leave a stale percent');
-assert.equal(runtime.effectiveDiscountForPerson({ ...me, discountPercent: 0 }, [], at), null,
+assert.equal(await runtime.effectiveDiscountForPerson({ ...me, discountPercent: 0 }, [], at), null,
   'Empty manual discount field stays empty, not 0%');
-assert.deepEqual(plain(runtime.effectiveDiscountForPerson(me, [program], at)),
+assert.deepEqual(plain(await runtime.effectiveDiscountForPerson(me, [program], at)),
   { percent: 20, source: 'program', programName: 'Сезонная программа' },
   'A deposit supersedes the earlier manual percentage, without double discount');
-assert.equal(runtime.effectiveDiscountForPerson(me, [
+assert.equal(await runtime.effectiveDiscountForPerson(me, [
   program, { ...program, depositId: 'deposit-2', programId: 'program-2', programName: 'Другая программа', terms: { ...program.terms, benefitValue: 25 } },
 ], at), null, 'Two competing program percentages must remain a conflict');
-assert.equal(runtime.effectiveDiscountForPerson(me, [{ ...program, status: 'expired' }], at), null,
+assert.equal(await runtime.effectiveDiscountForPerson(me, [{ ...program, status: 'expired' }], at), null,
   'The old manual percentage must not revive after a deposit expires');
-assert.deepEqual(plain(runtime.effectiveDiscountForPerson({
+assert.deepEqual(plain(await runtime.effectiveDiscountForPerson({
   ...me, discountPercent: 15, discountAssignedAt: '2026-11-10T12:00:00.000Z',
 }, [{ ...program, status: 'expired', fundedAt: '2026-11-09T12:00:00.000Z' }], new Date('2026-11-11T12:00:00.000Z'))),
   { percent: 15, source: 'personal', programName: '' }, 'New manual rate after a deposit is allowed');
@@ -133,7 +136,6 @@ const programRuntime = runInNewContext(
     + visibleMethod + '\n' + summariesMethod, { mode: 'strip' })
     + '\n({ visibleDepositSummaries, programSummaries })',
   {
-    depositPriceSourcesFromRows: runtime.depositPriceSourcesFromRows,
     expireDepositInstances: async () => {},
   },
 );
@@ -374,3 +376,6 @@ assert.match(service, /ueiState\.findUnique\(/);
 assert.doesNotMatch(contactProjection, /workplace|scope:/i, 'Discount does not depend on a workplace');
 
 console.log('Account contacts discount: personal, active program, expiry, no discount, identity and API contract PASS');
+} finally {
+  resetPlanner();
+}

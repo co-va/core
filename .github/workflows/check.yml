@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-warehouse-fixture"
-          sha="c15aafd6e7f116eb9c8159e43fc57332cf19f55f"
+          sha="aa276a5eef636af0b4ccacdbaf9c6e553fa2cd83"
           git init -q "$fixture"
           git -C "$fixture" remote add origin https://github.com/co-va/professional.git
           git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
@@ -71,8 +71,6 @@ jobs:
           echo "PROFESSIONAL_WAREHOUSE_ROOT=$fixture" >> "$GITHUB_ENV"
       - name: Syntax and architecture checks
         run: npm run check
-      - name: Domain regression tests
-        run: npm test
       - name: Package platform assets only
         run: node scripts/build-pages.mjs
       - name: Validate staging compose
@@ -83,6 +81,8 @@ jobs:
         run: npm run prisma:generate --prefix server
       - name: Build server
         run: npm run build --prefix server
+      - name: Domain regression tests
+        run: npm test
       - name: Verify independent purchase-order counterparty assignment
         run: node tests/inventory-order-counterparty-assignment.test.mjs
       - name: Verify independent Inventory criteria runtime
@@ -934,7 +934,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-db-smoke"
-          sha="c15aafd6e7f116eb9c8159e43fc57332cf19f55f"
+          sha="aa276a5eef636af0b4ccacdbaf9c6e553fa2cd83"
           git init -q "$fixture"
           git -C "$fixture" remote add origin https://github.com/co-va/professional.git
           git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
@@ -950,6 +950,7 @@ jobs:
           node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-inventory-positions.mjs
           node server/scripts/check-inventory-unit-cost.mjs
           node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-data-transfer.mjs
+          node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-deposit-excel.mjs
           docker compose -f docker-compose.staging.yml up -d backend
           for attempt in $(seq 1 60); do
             if curl -fsS http://localhost:3000/health >/dev/null 2>&1; then exit 0; fi
@@ -958,8 +959,6 @@ jobs:
           exit 1
       - name: Verify durable owner service Email with PostgreSQL and fake Postbox
         run: docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-service-email-outbox.mjs
-      - name: Verify canonical Deposit Excel import with real PostgreSQL
-        run: docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-deposit-excel.mjs
       - name: Verify owner-scoped History with PostgreSQL
         run: docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-history.mjs
       - name: Stop isolated Core environment

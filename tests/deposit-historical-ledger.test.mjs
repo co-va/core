@@ -2,12 +2,21 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
-const source = readFileSync(new URL('../server/src/loyalty/deposit-history.ts', import.meta.url), 'utf8')
-  .replaceAll('export ', '');
-const { depositHistoricalLedger } = runInNewContext(
-  stripTypeScriptTypes(source, { mode: 'strip' }) + '\n({ depositHistoricalLedger })',
-  { Error }, // Share the native Error constructor with the second VM context.
-);
+import { importProfessional, installProfessionalPlannerFixture } from './warehouse-planner-fixture.mjs';
+import { createRequire } from 'node:module';
+const { depositDiscountAccounting, depositRefundQuote } = await importProfessional('backend/finance/deposit-history-plan.mjs');
+const { planDepositExpiry } = await importProfessional('backend/finance/deposit-lifecycle-plan.mjs');
+const planProfessionalDepositExpiry = async (rows, now) => {
+  const deposits = rows.map((row, i) => ({ ref: 'd' + i, state: 'active', termMode: row.terms.termMode, endDay: row.terms.termEndDate }));
+  return planDepositExpiry({ today: now.toISOString().slice(0, 10), deposits }).expired.map(ref => rows[Number(ref.slice(1))]);
+};
+const { depositHistoricalLedger } = await importProfessional('backend/finance/deposit-net-ledger.mjs');
+const { planDepositBalanceMovement } = await importProfessional('backend/finance/deposit-balance-plan.mjs');
+const planProfessionalDepositActivity = async (mode,row,allocation,input) =>
+  planDepositBalanceMovement({ mode,row:{ ...row, fundedDay:row.fundedAt?.toISOString().slice(0,10) || '' },
+    allocation, eligibilityDay:(input.eligibilityAt??input.occurredAt).toISOString().slice(0,10),
+    paymentDay:input.occurredAt.toISOString().slice(0,10),today:new Date().toISOString().slice(0,10),
+    historical:input.historical,withdrawalPresent:input.withdrawalPresent,operations:input.operations });
 
 const deposit = 'deposit-2024';
 const terms = { benefitType: 'discount', benefitValue: 20 };
@@ -79,7 +88,7 @@ const body = state.slice(state.indexOf('function objectValue('),
   state.indexOf('export async function restoreDepositAllocations(')).replaceAll('export ', '');
 const { consumeDepositAllocations, expireDepositInstances } = runInNewContext(
   stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ consumeDepositAllocations, expireDepositInstances })',
-  { depositHistoricalLedger, Error, BadRequestException: class extends Error {} },
+  { planProfessionalDepositActivity, depositHistoricalLedger, planProfessionalDepositExpiry, Error, BadRequestException: class extends Error {} },
 );
 let updates = 0;
 const autoExpiryWrites = [];
@@ -91,7 +100,7 @@ const oldDeposit = {
 const expiryDb = {
   loyaltyDepositInstance: {
     findMany: async () => [oldDeposit],
-    update: async (value) => { autoExpiryWrites.push(value.data); },
+    updateMany: async (value) => { autoExpiryWrites.push(value.data); },
   },
 };
 await expireDepositInstances(expiryDb, 'tenant-1', deposit);
@@ -104,7 +113,7 @@ await expireDepositInstances({
       ...oldDeposit,
       terms: { ...oldDeposit.terms, termStartDate: '2099-01-01', termEndDate: '2099-12-31' },
     }],
-    update: async (value) => { autoExpiryWrites.push(value.data); },
+    updateMany: async (value) => { autoExpiryWrites.push(value.data); },
   },
 }, 'tenant-1', deposit);
 assert.equal(autoExpiryWrites.length, 0, 'A future start must not be confused with expiration');
@@ -139,7 +148,7 @@ await assert.rejects(
 );
 
 const currentViewSource = readFileSync(new URL('../server/src/loyalty/deposit.service.ts', import.meta.url), 'utf8');
-assert.match(currentViewSource, /row.status === 'expired'\s*\? depositHistoricalLedger/,
+assert.match(currentViewSource, /row.status === 'expired'\s*\? await planProfessionalDepositNet/,
   'Already-zeroed deposits must display their actual unused balance from FinanceOperation');
 const paySource = readFileSync(new URL('../server/src/finance/payment-settlement.service.ts', import.meta.url), 'utf8');
 assert.match(paySource, /occurredAt,\s*historicalRecordPayment,\s*recordVisitAt/,
@@ -256,7 +265,7 @@ console.log('Historical deposit ledger: PASS');
 
 // Zero principal is a valid explicit fact, not a missing value.
 const restoreBody = state.slice(state.indexOf('function objectValue('), state.indexOf('export async function reconsumeDepositAllocations(')).replaceAll('export ', '');
-const { restoreDepositAllocations } = runInNewContext(stripTypeScriptTypes(restoreBody,{mode:'strip'})+'\n({ restoreDepositAllocations })',{depositHistoricalLedger,Error,BadRequestException:class extends Error{}});
+const { restoreDepositAllocations } = runInNewContext(stripTypeScriptTypes(restoreBody,{mode:'strip'})+'\n({ restoreDepositAllocations })',{planProfessionalDepositActivity,depositHistoricalLedger,Error,BadRequestException:class extends Error{}});
 let restored;
 await restoreDepositAllocations({loyaltyDepositInstance:{
   findUnique:async()=>({id:deposit,status:'active',terms:{},principalBalance:0,benefitBalance:10}),
@@ -265,17 +274,23 @@ await restoreDepositAllocations({loyaltyDepositInstance:{
 assert.equal(restored.principalBalance,0,'Bonus-only refund must not mint cash principal');
 assert.equal(restored.benefitBalance,110);
 assert.equal(restored.balance,110);
-const financeSource=readFileSync(new URL('../server/src/finance/finance.service.ts',import.meta.url),'utf8');
-assert.ok(financeSource.includes('const originalPrincipal = original.principalAmount;'));
-assert.ok(!financeSource.includes('original.principalAmount || original.amount'));
+const { planPaymentRefund } = await importProfessional('backend/finance/payment-funding-plan.mjs');
+const plannedBonusRefund = planPaymentRefund({
+  amount: 50, payment:{ serviceAmount: 100, depositAllocations: used(100,0,100) },
+  priorRefunds:[{serviceAmount:20,depositAllocations:used(20,0,20)}],
+});
+assert.deepEqual(plannedBonusRefund.restoredDeposits, used(50,0,50),
+  'Used Professional refund planner keeps an explicit zero principal');
+assert.equal(plannedBonusRefund.cashRefund,0,'Bonus-only refund is never refunded as cash');
 
-const { depositDiscountForPayment, depositDiscountForRefund, depositRefundQuote } = runInNewContext(
-  stripTypeScriptTypes(body, { mode: 'strip' }) + '\n({ depositDiscountForPayment, depositDiscountForRefund, depositRefundQuote })',
-  { depositHistoricalLedger, Error, BadRequestException: class extends Error {} },
-);
+const require = createRequire(import.meta.url);
+const { planProfessionalDepositDiscountPayment: depositDiscountForPayment, planProfessionalDepositDiscountRefund: depositDiscountForRefund } =
+  require('../server/dist/finance/professional-payment-plan.js');
+const resetPlanner = await installProfessionalPlannerFixture();
+try {
 const sourceCondition = {programType:'deposit',depositId:deposit,percent:20};
 const discountSettlement = {planTotal:8000,pricePercentTotal:2000};
-const discountPayment = depositDiscountForPayment(sourceCondition,discountSettlement,8000);
+const discountPayment = await depositDiscountForPayment(sourceCondition,discountSettlement,8000);
 assert.equal(discountPayment.grossAmount,10000);
 assert.equal(discountPayment.benefitAmount,2000);
 const pData={serviceAmount:8000,priceCondition:sourceCondition,settlement:discountSettlement,depositDiscount:discountPayment};
@@ -283,15 +298,15 @@ const pRow={operationId:'p1',kind:'payment',status:'completed',data:pData};
 const quoted={depositId:deposit,terms,principalBalance:42000,benefitBalance:0,balance:42000};
 assert.equal(depositRefundQuote(quoted,[pRow]).refundableAmount,40000);
 assert.equal(depositRefundQuote(quoted,[pRow]).conditionalWrittenOff,2000);
-const refundDiscount=depositDiscountForRefund(pData,8000);
+const refundDiscount=await depositDiscountForRefund(pData,8000);
 assert.equal(refundDiscount.grossAmount,10000);
 assert.equal(refundDiscount.benefitAmount,2000);
 assert.equal(refundDiscount.netAmount,8000);
 const refundRow={kind:'refund',status:'completed',originalOperationId:'p1',data:{serviceAmount:8000,depositDiscount:refundDiscount}};
 assert.equal(depositRefundQuote({...quoted,principalBalance:50000,balance:50000},[pRow,refundRow]).refundableAmount,50000);
-assert.equal(depositDiscountForRefund(pData,4000).benefitAmount,1000);
-assert.equal(depositDiscountForRefund(pData,4000,4000).benefitAmount,1000);
-assert.equal(depositDiscountForPayment(sourceCondition,discountSettlement,4000,4000).benefitAmount,1000);
+assert.equal((await depositDiscountForRefund(pData,4000)).benefitAmount,1000);
+assert.equal((await depositDiscountForRefund(pData,4000,4000)).benefitAmount,1000);
+assert.equal((await depositDiscountForPayment(sourceCondition,discountSettlement,4000,4000)).benefitAmount,1000);
 assert.equal(depositRefundQuote(quoted,[{...pRow,data:{...pData,depositDiscount:null}}]).refundableAmount,40000);
 assert.equal(depositRefundQuote(quoted,[{...pRow,status:'cancelled'}]).refundableAmount,42000);
 await assert.rejects(restoreDepositAllocations({
@@ -299,7 +314,6 @@ await assert.rejects(restoreDepositAllocations({
   financeOperation:{findFirst:async()=>({id:'terminated'})},
 },'tenant-1',used(8000),new Date('2026-11-27T12:00:00Z')),/расторгнут/);
 
-const { depositDiscountAccounting }=runInNewContext(stripTypeScriptTypes(body,{mode:'strip'})+'\n({depositDiscountAccounting})',{depositHistoricalLedger,Error,BadRequestException:class extends Error{}});
 const funding={operationId:'fund',kind:'deposit-funding',status:'completed',sourceType:'deposit',sourceId:deposit,occurredAt:'2026-11-01T10:00:00Z',data:{amount:50000}};
 const paidOp={...pRow,occurredAt:'2026-11-02T10:00:00Z',data:{...pData,depositAllocations:used(8000)}};
 const project=depositDiscountAccounting([funding,paidOp],deposit);
@@ -333,3 +347,5 @@ const topped={...funding,operationId:'top',occurredAt:'2026-11-03T10:00:00Z',dat
 const toppedProjection=depositDiscountAccounting([funding,paidOp,topped],deposit);
 assert.equal(toppedProjection.balances.get('top').realBalance,45000);
 assert.equal(toppedProjection.balances.get('top').benefitBalance,2000);
+
+} finally { resetPlanner(); }

@@ -1,15 +1,11 @@
+import { mapProfessionalDepositPlans, planProfessionalDepositFunding, planProfessionalDepositHistory, planProfessionalDepositNet, planProfessionalDepositDisplay } from '../finance/professional-payment-plan';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
-import { depositHistoricalLedger } from './deposit-history';
 import { FinanceService } from '../finance/finance.service';
 import {
   depositBenefitMode,
-  depositBenefitRate,
-  depositRefundQuote,
-  depositDiscountAccounting,
-  depositTermActiveAt,
   expireDepositInstances,
 } from './deposit-state';
 
@@ -58,10 +54,6 @@ function money(value: unknown) {
   return Math.round(Math.max(0, numberValue(value)) * 100) / 100;
 }
 
-function signedMoney(value: unknown) {
-  const number = numberValue(value);
-  return Math.round(number * 100) / 100;
-}
 
 function requiredOccurredAt(value: unknown) {
   const raw = text(value);
@@ -69,24 +61,6 @@ function requiredOccurredAt(value: unknown) {
   const date = value instanceof Date ? value : new Date(raw);
   if (!Number.isFinite(date.getTime())) throw new BadRequestException('Некорректная фактическая дата операции');
   return date;
-}
-
-function depositAllocations(value: unknown) {
-  return arrayValue(value)
-    .map((entry) => {
-      const row = objectValue(entry);
-      return {
-        depositId: text(row.depositId ?? row.sourceId ?? row.id),
-        amount: money(row.amount),
-      };
-    })
-    .filter((entry) => entry.depositId && entry.amount > 0);
-}
-
-function allocationFor(value: unknown, depositId: string) {
-  return money(depositAllocations(value)
-    .filter((entry) => entry.depositId === depositId)
-    .reduce((sum, entry) => sum + entry.amount, 0));
 }
 
 @Injectable()
@@ -135,123 +109,45 @@ export class DepositService {
     });
   }
 
-  private history(row: DepositRow, operations: any[]): JsonObject[] {
-    const id = row.depositId;
-    const terms = objectValue(row.terms);
-    const mode = depositBenefitMode(terms);
-    const rate = depositBenefitRate(terms);
-    const items: JsonObject[] = [];
-    for (const operation of operations) {
-      if (!operation || operation.status !== 'completed') continue;
-      const data = objectValue(operation.data);
-      const occurredAt = operation.occurredAt instanceof Date ? operation.occurredAt : new Date(operation.occurredAt);
-      const meta = {
-        occurredAt: occurredAt.toISOString(),
-        recordedAt: operation.createdAt instanceof Date ? operation.createdAt.toISOString() : '',
-        status: operation.status,
-        origin: text(operation.origin) || 'application',
-        importBatchId: text(operation.importBatchId),
-        externalOperationId: text(operation.externalOperationId),
-        sourceRow: Number(operation.sourceRow || 0),
-        walletResolution: text(operation.walletResolution) || 'resolved',
-        reconciliationStatus: text(operation.reconciliationStatus) || 'not_applicable',
-        recordId: text(operation.linkedRecordId) ||
-          (operation.sourceType === 'record' ? text(operation.sourceId) : ''),
-        description: text(data.description || data.note),
-        source: { type: operation.sourceType, id: operation.sourceId },
-      };
-      if (operation.kind === 'deposit-funding' && operation.sourceType === 'deposit' && operation.sourceId === id) {
-        const amount = money(data.amount ?? data.total);
-        if (amount > 0) items.push({ ...meta, operationId: operation.operationId,
-          kind: 'deposit-funding', amount, direction: 'IN',
-          walletId: text(data.walletId), walletName: text(data.walletName),
-        });
-        if (mode === 'accrual' && rate > 0) {
-          const gain = money(amount * rate / 100);
-          if (gain > 0) items.push({ ...meta, operationId: operation.operationId + ':benefit',
-            kind: 'deposit-benefit', amount: gain, direction: 'IN',
-          });
-        }
-        continue;
-      }
-      if (operation.kind === 'deposit-withdrawal' && operation.sourceType === 'deposit' && operation.sourceId === id) {
-        const amount = money(data.amount ?? data.total);
-        if (amount > 0) items.push({ ...meta, operationId: operation.operationId,
-          kind: 'deposit-withdrawal', amount, direction: 'OUT',
-          walletId: text(data.walletId), walletName: text(data.walletName),
-        });
-        continue;
-      }
-      if (operation.kind === 'deposit-import-spend' && operation.sourceType === 'deposit' && operation.sourceId === id) {
-        const amount = allocationFor(data.depositAllocations, id);
-        if (amount > 0) items.push({ ...meta, operationId: operation.operationId,
-          kind: 'deposit-import-spend', amount, direction: 'OUT',
-        });
-        continue;
-      }
-      if (operation.kind === 'payment' || operation.kind === 'refund') {
-        const amount = allocationFor(data.depositAllocations, id);
-        if (amount > 0) items.push({ ...meta, operationId: operation.operationId,
-          kind: operation.kind, amount, direction: operation.kind === 'refund' ? 'IN' : 'OUT',
-        });
-      }
-    }
-
-    // Display balances are derived from the canonical stream. Storing an immutable
-    // "balance after" column would go stale when an earlier payment is imported.
-    items.sort((a, b) => String(a.occurredAt).localeCompare(String(b.occurredAt)));
-    const byOperation = new Map(operations.map(op => [text(op.operationId), op]));
-    const discountAccounting = mode === 'discount' ? depositDiscountAccounting(operations,id) : null;
-    let principal = 0, bonus = 0, funded = 0;
-    const nominal = money(terms.amount);
-    const fixed = text(terms.amountMode) === 'fixed' && nominal > 0;
-    return items.map(item => {
-      const amount = money(item.amount);
-      const operation = byOperation.get(text(item.operationId).replace(/:benefit$/, ''));
-      const data = objectValue(operation?.data);
-      const components = arrayValue(data.depositAllocations)
-        .map(entry => objectValue(entry))
-        .find(entry => text(entry.depositId ?? entry.sourceId ?? entry.id) === id);
-      if (item.kind === 'deposit-funding') {
-        principal = money(principal + amount);
-        funded = money(funded + amount);
-      } else if (item.kind === 'deposit-benefit') {
-        // The separate benefit line owns this increment, not the preceding
-        // funding row: preserve the true balance after *each* history line.
-        bonus = money(bonus + amount);
-      } else if (item.kind === 'deposit-withdrawal') {
-        principal = 0;
-        bonus = 0;
-      } else if (item.kind === 'refund') {
-        const p = components?.principalAmount == null ? amount : money(components.principalAmount);
-        const b = components?.benefitAmount == null ? money(amount - p) : money(components.benefitAmount);
-        principal = money(principal + p);
-        bonus = money(bonus + b);
-      } else if (item.kind === 'payment' || item.kind === 'deposit-import-spend') {
-        const p = components?.principalAmount == null ? Math.min(principal, amount) : money(components.principalAmount);
-        const b = components?.benefitAmount == null ? money(amount - p) : money(components.benefitAmount);
-        principal = Math.max(0, money(principal - p));
-        bonus = Math.max(0, money(bonus - b));
-      }
-      const accounting = discountAccounting?.complete ? discountAccounting.entries.get(text(item.operationId)) : null;
-      const splitAfter = discountAccounting?.complete ? discountAccounting.balances.get(text(item.operationId)) : null;
-      return { ...item,
-        ...(accounting ? { grossAmount:accounting.grossAmount, benefitGranted:accounting.benefitGranted, benefitReversed:accounting.benefitReversed } : {}),
-        principalAfter: splitAfter ? splitAfter.realBalance : principal,
-        benefitAfter: splitAfter ? splitAfter.benefitBalance : bonus,
-        balanceAfter: money(principal + bonus),
-        fundedTotal: funded,
-        dueToFund: fixed ? Math.max(0, money(nominal - funded)) : null,
+  private history(
+    operations: any[],
+    calculated: Awaited<ReturnType<typeof planProfessionalDepositDisplay>>['history'],
+    discountAccounting: Awaited<ReturnType<typeof planProfessionalDepositHistory>>['projection'],
+  ): JsonObject[] {
+    const byOperation=new Map(operations.map(op=>[text(op.operationId),op]));
+    const complete=discountAccounting?.complete===true;
+    return calculated.map(line=>{
+      const op=byOperation.get(line.operationId);
+      if(!op)throw new NotFoundException('Операция депозита не найдена');
+      const data=objectValue(op.data);
+      const occurredAt=op.occurredAt instanceof Date?op.occurredAt:new Date(op.occurredAt);
+      const isBonus=line.kind==='deposit-benefit';
+      const hasWallet=['deposit-funding','deposit-withdrawal'].includes(line.kind);
+      const accounting=complete?discountAccounting.entries.get(line.operationId):null;
+      const split=complete?discountAccounting.balances.get(line.operationId):null;
+      return {...line,
+        operationId:isBonus?line.operationId+':benefit':line.operationId,
+        occurredAt:occurredAt.toISOString(),
+        recordedAt:op.createdAt instanceof Date?op.createdAt.toISOString():'',
+        status:op.status,origin:text(op.origin)||'application',
+        importBatchId:text(op.importBatchId),externalOperationId:text(op.externalOperationId),
+        sourceRow:Number(op.sourceRow||0),walletResolution:text(op.walletResolution)||'resolved',
+        reconciliationStatus:text(op.reconciliationStatus)||'not_applicable',
+        recordId:text(op.linkedRecordId)||(op.sourceType==='record'?text(op.sourceId):''),
+        description:text(data.description||data.note),source:{type:op.sourceType,id:op.sourceId},
+        ...(hasWallet?{walletId:text(data.walletId),walletName:text(data.walletName)}:{}),
+        ...(accounting?{grossAmount:accounting.grossAmount,benefitGranted:accounting.benefitGranted,benefitReversed:accounting.benefitReversed}:{}),
+        principalAfter:split?split.realBalance:line.principalAfter,benefitAfter:split?split.benefitBalance:line.benefitAfter,
       };
     });
   }
 
-  private dto(row: DepositRow, operations: any[], asOf: Date | null = null) {
+  private async dto(row: DepositRow, operations: any[], asOf: Date | null = null) {
     // Older Core versions irreversibly wrote zero balances at expiry.
     // Rebuild their displayed remainder from the canonical operation journal;
     // new expirations leave stored balances untouched.
     const history = row.status === 'expired'
-      ? depositHistoricalLedger(operations, row.depositId, row.terms, new Date())
+      ? await planProfessionalDepositNet(row, operations, new Date())
       : null;
     const principalBalance = history ? history.remainingPrincipal : money(row.principalBalance);
     const benefitBalance = history ? history.remainingBenefit : money(row.benefitBalance);
@@ -259,7 +155,8 @@ export class DepositService {
     const terms = objectValue(row.terms);
     const mode = depositBenefitMode(terms);
     const presentation = objectValue(terms.presentation);
-    const quote = depositRefundQuote({ ...row, principalBalance, benefitBalance, balance }, operations);
+    const { quote, projection } = await planProfessionalDepositHistory({ ...row, principalBalance, benefitBalance, balance }, operations);
+    const display = await planProfessionalDepositDisplay(row,operations,quote,asOf);
     return {
       depositId: row.depositId,
       programId: row.programId,
@@ -270,7 +167,7 @@ export class DepositService {
       fundedAmount: money(row.initialAmount),
       principalBalance,
       benefitBalance,
-      refundableAmount: row.status === 'active' && quote.accountingComplete ? quote.refundableAmount : 0,
+      refundableAmount: display.refundableAmount,
       conditionalBenefit: quote.conditionalBenefit,
       realBalance: quote.realBalance,
       conditionalBenefitBalance: quote.conditionalBenefitBalance,
@@ -280,18 +177,15 @@ export class DepositService {
       // Expired funds are visible but can only be spent by a historic visit
       // that was inside the original term and has a sufficient as-of balance.
       expiredUnusedAmount: row.status === 'expired' ? balance : 0,
-      ...(asOf ? { availableAt: ['active', 'expired'].includes(row.status)
-        && depositTermActiveAt(terms, asOf) && row.fundedAt <= asOf
-        ? depositHistoricalLedger(operations, row.depositId, terms, asOf).available
-        : 0 } : {}),
+      ...(asOf ? { availableAt: display.availableAt } : {}),
       terms,
       benefitMode: mode,
-      discountPercent: mode === 'discount' && row.status === 'active' && depositTermActiveAt(terms, new Date()) ? depositBenefitRate(terms) : 0,
+      discountPercent: display.discountPercent,
       status: row.status,
-      canRefund: row.status === 'active' && quote.accountingComplete && quote.refundableAmount > 0.009 && depositTermActiveAt(terms, new Date()),
+      canRefund: display.canRefund,
       fundedAt: row.fundedAt.toISOString(),
       fundingOperationId: row.fundingOperationId,
-      history: this.history(row, operations),
+      history: this.history(operations,display.history,projection),
     };
   }
 
@@ -306,7 +200,7 @@ export class DepositService {
       this.rows(tenantId, text(personKeyValue)),
       this.operations(tenantId),
     ]);
-    return rows.map((row) => this.dto(row as DepositRow, operations, asOf));
+    return mapProfessionalDepositPlans(rows, (row) => this.dto(row as DepositRow, operations, asOf));
   }
 
   async get(tenantId: string, depositId: string) {
@@ -326,21 +220,6 @@ export class DepositService {
     if (!depositId) throw new NotFoundException('Созданный депозит не найден');
     await this.ensureCardSequences(tenantId);
     return this.get(tenantId, depositId);
-  }
-
-  private assertFundingTarget(row: DepositRow, nextFundedAmount: number) {
-    const terms = objectValue(row.terms);
-    const target = money(terms.amount);
-    const fixed = text(terms.amountMode) === 'fixed' || (!text(terms.amountMode) && target > 0);
-    if (fixed && target > 0 && nextFundedAmount > target + 0.009) {
-      throw new BadRequestException(`По этой программе можно внести не более ${target}`);
-    }
-  }
-
-  private fundingBenefit(terms: JsonObject, amount: number) {
-    return depositBenefitMode(terms) === 'accrual'
-      ? money(amount * depositBenefitRate(terms) / 100)
-      : 0;
   }
 
   private async createFundingOperation(
@@ -422,31 +301,8 @@ export class DepositService {
         where: { tenantId_depositId: { tenantId, depositId: id } },
       }) as DepositRow | null;
       if (!row) throw new NotFoundException('Депозит не найден');
-      const historicTopUp = row.status === 'expired'
-        && occurredAt.getTime() < Date.now()
-        && depositTermActiveAt(row.terms, occurredAt)
-        && occurredAt >= row.fundedAt;
-      if ((!historicTopUp && row.status !== 'active') || !depositTermActiveAt(row.terms, occurredAt)) {
-        throw new BadRequestException('Этот депозит нельзя пополнить на указанную дату');
-      }
-      const nextFunded = money(money(row.initialAmount) + amount);
-      this.assertFundingTarget(row, nextFunded);
-      const terms = objectValue(row.terms);
-      const benefit = this.fundingBenefit(terms, amount);
-      await tx.loyaltyDepositInstance.update({
-        where: { id: row.id },
-        data: historicTopUp
-          // Historic receipt is written to FinanceOperation. The deposit's
-          // current zeroed/expired balance is NOT reopened in 2026.
-          ? { initialAmount: nextFunded }
-          : {
-              initialAmount: nextFunded,
-              principalBalance: money(money(row.principalBalance) + amount),
-              benefitBalance: money(money(row.benefitBalance) + benefit),
-              balance: money(money(row.balance) + amount + benefit),
-              status: 'active',
-            },
-      });
+      const funding = await planProfessionalDepositFunding('add', row, { contribution:amount, occurredAt });
+      await tx.loyaltyDepositInstance.update({ where: { id: row.id }, data: funding });
       await this.createFundingOperation(tx, tenantId, row, operationId, amount, walletId, walletName, occurredAt);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
@@ -494,28 +350,8 @@ export class DepositService {
       const operation = await this.fundingOperation(tx, tenantId, id, text(operationId));
       const previous = objectValue(operation.data);
       const previousAmount = money(previous.amount ?? previous.total);
-      const delta = signedMoney(nextAmount - previousAmount);
-      const terms = objectValue(row.terms);
-      const benefitDelta = depositBenefitMode(terms) === 'accrual'
-        ? signedMoney(delta * depositBenefitRate(terms) / 100)
-        : 0;
-      const nextFunded = signedMoney(money(row.initialAmount) + delta);
-      const nextPrincipal = signedMoney(money(row.principalBalance) + delta);
-      const nextBenefit = signedMoney(money(row.benefitBalance) + benefitDelta);
-      const nextBalance = signedMoney(money(row.balance) + delta + benefitDelta);
-      if (nextFunded <= 0 || nextPrincipal < -0.009 || nextBenefit < -0.009 || nextBalance < -0.009) {
-        throw new BadRequestException('Это внесение уже частично использовано. Для полной отмены удалите карту целиком.');
-      }
-      this.assertFundingTarget(row, nextFunded);
-      await tx.loyaltyDepositInstance.update({
-        where: { id: row.id },
-        data: {
-          initialAmount: money(nextFunded),
-          principalBalance: money(nextPrincipal),
-          benefitBalance: money(nextBenefit),
-          balance: money(nextBalance),
-        },
-      });
+      const funding = await planProfessionalDepositFunding('correct', row, { contribution:nextAmount, previous:previousAmount });
+      await tx.loyaltyDepositInstance.update({ where: { id: row.id }, data: funding });
       await tx.financeLedgerEntry.deleteMany({ where: { tenantId, financeOperationId: operation.id } });
       await tx.financeOperation.update({
         where: { id: operation.id },
@@ -562,25 +398,9 @@ export class DepositService {
       const fundingCount = await tx.financeOperation.count({
         where: { tenantId, kind: 'deposit-funding', sourceType: 'deposit', sourceId: id, status: 'completed' },
       });
-      if (fundingCount <= 1) throw new BadRequestException('Последнее внесение удаляется вместе с картой депозита');
       const data = objectValue(operation.data);
-      const amount = money(data.amount ?? data.total);
-      const terms = objectValue(row.terms);
-      const benefit = this.fundingBenefit(terms, amount);
-      const nextFunded = signedMoney(money(row.initialAmount) - amount);
-      const nextPrincipal = signedMoney(money(row.principalBalance) - amount);
-      const nextBenefit = signedMoney(money(row.benefitBalance) - benefit);
-      const nextBalance = signedMoney(money(row.balance) - amount - benefit);
-      if (nextPrincipal < -0.009 || nextBenefit < -0.009 || nextBalance < -0.009) {
-        throw new BadRequestException('Это внесение уже частично использовано. Для полной отмены удалите карту целиком.');
-      }
-      await tx.loyaltyDepositInstance.update({
-        where: { id: row.id },
-        data: {
-          initialAmount: money(nextFunded), principalBalance: money(nextPrincipal),
-          benefitBalance: money(nextBenefit), balance: money(nextBalance),
-        },
-      });
+      const funding = await planProfessionalDepositFunding('remove', row, { previous:money(data.amount ?? data.total), count:fundingCount });
+      await tx.loyaltyDepositInstance.update({ where: { id: row.id }, data: funding });
       await tx.financeLedgerEntry.deleteMany({ where: { tenantId, financeOperationId: operation.id } });
       await tx.financeOperation.delete({ where: { id: operation.id } });
       await this.syncFundingHead(tx, tenantId, id);

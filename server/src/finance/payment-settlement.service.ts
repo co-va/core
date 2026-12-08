@@ -4,24 +4,28 @@ import { readProfessionalRecordStockFacts } from '../inventory/professional-reco
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
-import { calculateSettlement as calculateCanonicalSettlement } from '../../../core/finance/rules.js';
 import { PrismaService } from '../prisma.service';
 import {
   consumeDepositAllocations,
   restoreDepositAllocations,
-  depositDiscountForPayment,
-  depositDiscountForRefund,
   assertDepositDiscountRefundAllowed,
 } from '../loyalty/deposit-state';
 import { resolvePersonPricePercent, resolveSelectedRecordProgramPricePercent, visitDatePriceMoment } from '../loyalty/price-condition';
 import {
   applyPersonalAccountMovement,
   personalAccountMoney,
-  personalAccountSpendAvailability,
+  personalAccountPaymentFacts,
   syncPersonalAccountDebt,
 } from '../loyalty/personal-account-state';
 import { FinanceService } from './finance.service';
-import { splitCashByComponent } from './position-movements';
+import { planProfessionalCashComponents,
+  planProfessionalDepositDiscountPayment,
+  planProfessionalDepositDiscountRefund,
+  planProfessionalPaymentFunding,
+  planProfessionalPaymentRefund,
+  planProfessionalSettlementExecution,
+  planProfessionalCanonicalSettlement,
+} from './professional-payment-plan';
 import { zonedDateTimeToDate } from '../../../core/time/zone.js';
 
 type JsonObject = Record<string, any>;
@@ -31,9 +35,6 @@ function objectValue(value: unknown): JsonObject {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};
 }
 
-function arrayValue(value: unknown): any[] {
-  return Array.isArray(value) ? value : [];
-}
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
@@ -56,9 +57,6 @@ function money(value: unknown) {
   return Math.round(Math.max(0, numberValue(value)) * 100) / 100;
 }
 
-function percent(value: unknown) {
-  return Math.max(0, Math.min(100, numberValue(value)));
-}
 
 function requiredOccurredAt(value: unknown) {
   const raw = text(value);
@@ -83,63 +81,7 @@ function personKey(value: unknown) {
   return text(person.key ?? person.personKey ?? person.id);
 }
 
-function allocationsValue(value: unknown) {
-  return arrayValue(value)
-    .map((entry) => {
-      const row = objectValue(entry);
-      return {
-        walletId: text(row.walletId),
-        walletName: text(row.walletName),
-        amount: money(row.amount),
-      };
-    })
-    .filter((entry) => entry.walletId && entry.amount > 0);
-}
 
-function depositAllocationsValue(value: unknown) {
-  return arrayValue(value)
-    .map((entry) => {
-      const row = objectValue(entry);
-      return {
-        depositId: text(row.depositId ?? row.sourceId ?? row.id),
-        name: text(row.name ?? row.label),
-        amount: money(row.amount),
-        principalAmount: row.principalAmount == null ? Math.max(0, money(money(row.amount) - money(row.benefitAmount))) : money(row.principalAmount),
-        benefitAmount: row.benefitAmount == null ? Math.max(0, money(money(row.amount) - money(row.principalAmount == null ? row.amount : row.principalAmount))) : money(row.benefitAmount),
-      };
-    })
-    .filter((entry) => entry.depositId && entry.amount > 0);
-}
-
-function canonicalSettlementInput(value: unknown, pricePercent: number) {
-  const source = objectValue(value);
-  const rows = arrayValue(source.items);
-  if (!rows.length) throw new BadRequestException('У оплаты отсутствует расчёт');
-  const items = rows.map((value) => {
-    const row = objectValue(value);
-    const price = money(row.price ?? row.cost);
-    const correctionModeValue = text(row.correctionMode);
-    const correctionMode = ['percent', 'money', 'none'].includes(correctionModeValue) ? correctionModeValue : 'none';
-    const correctionPercent = percent(row.correctionPercent);
-    const correctionMoney = Math.min(price, money(row.correctionMoney));
-    return {
-      sourceType: text(row.sourceType) || 'procedure',
-      sourceId: text(row.sourceId ?? row.id),
-      name: text(row.name),
-      price,
-      correctionMode,
-      correctionPercent,
-      correctionMoney,
-    };
-  });
-  return calculateCanonicalSettlement(items, { pricePercent });
-}
-
-function splitCashComponents(allocations: JsonObject[], serviceAmount: number, tips: number) {
-  const entries=splitCashByComponent(allocations,serviceAmount,tips);
-  if(!entries)throw new BadRequestException('Сумма по кошелькам не совпадает с оплатой');
-  return entries;
-}
 
 @Injectable()
 export class PaymentSettlementService {
@@ -258,35 +200,18 @@ export class PaymentSettlementService {
     if (!source.type || !source.id) throw new BadRequestException('У оплаты отсутствует источник');
     const person = clone(objectValue(input.person));
     const ownerKey = personKey(person);
-    const allocations = allocationsValue(input.allocations);
-    const requestedDepositAllocations = depositAllocationsValue(input.depositAllocations);
-    const personalAccountAmount = money(input.personalAccountAmount);
-    if (!allocations.length && !requestedDepositAllocations.length && personalAccountAmount <= 0) {
-      throw new BadRequestException('Не выбран источник оплаты');
-    }
-    if (personalAccountAmount > 0 && !ownerKey) throw new BadRequestException('Для Личного счёта выберите человека');
-
-    const cashAllocated = money(allocations.reduce((sum, entry) => sum + entry.amount, 0));
-    const depositAllocated = money(requestedDepositAllocations.reduce((sum, entry) => sum + entry.amount, 0));
-    const tips = Math.min(cashAllocated, money(input.tips));
-    const cashServiceAmount = money(cashAllocated - tips);
-    const defaultService = money(cashServiceAmount + depositAllocated + personalAccountAmount);
-    const serviceAmount = money(input.serviceAmount == null ? defaultService : input.serviceAmount);
-    if ((serviceAmount <= 0 && tips <= 0) || money(serviceAmount + tips) !== money(cashAllocated + depositAllocated + personalAccountAmount)) {
-      throw new BadRequestException('Сумма оплаты не совпадает с распределением по источникам');
-    }
+    const { allocations, requestedDepositAllocations, personalAccountAmount, cashAllocated,
+      depositAllocated, tips, cashServiceAmount, serviceAmount } = await planProfessionalPaymentFunding(input, Boolean(ownerKey));
 
     const occurredAt = requiredOccurredAt(input.occurredAt);
     const paymentTiming=text(input.paymentTiming);
-    const prepayment=paymentTiming==='prepayment';
-    if(paymentTiming&&!['prepayment','settlement'].includes(paymentTiming))throw new BadRequestException('Некорректный вид оплаты');
-    if(paymentTiming&&occurredAt.getTime()>Date.now()+60000)throw new BadRequestException('Дата фактической оплаты не может быть в будущем');
-    if(prepayment&&(source.type!=='record'||tips>0||depositAllocated>0||personalAccountAmount>0||input.finalizeDebt===true))throw new BadRequestException('Предоплата записи принимается в кошелёк без чаевых, списания лояльности и оформления долга');
     const operationId = randomUUID();
     let remainingDue = 0;
+    let fullyPaid = false;
     await this.serializable(async (tx) => {
       let condition;
-      let historicalRecordPayment = false;
+      let visitStart: Date | null = null;
+      let recordUnavailable = false;
       let recordVisitAt: Date | null = null;
       let visitDate='';
       if (source.type === 'record') {
@@ -301,20 +226,12 @@ export class PaymentSettlementService {
         visitDate=visitDay;
         if(paymentTiming){
           const workplace=await tx.workplace.findUnique({where:{tenantId_key:{tenantId,key:text(record.workplaceId)}}});
-          const start=zonedDateTimeToDate(visitDay+'T'+text(record.from),workplace?.timeZone);
-          if(!start)throw new BadRequestException('Не определено время визита');
-          if(prepayment&&occurredAt>=start)throw new BadRequestException('Предоплата проводится до начала визита');
-          if(!prepayment&&occurredAt<start)throw new BadRequestException('До начала визита оформите предоплату');
-          if(prepayment){
+          visitStart=zonedDateTimeToDate(visitDay+'T'+text(record.from),workplace?.timeZone);
+          if(paymentTiming==='prepayment'){
             const events=await tx.recordEvent.findMany({where:{tenantId,recordId:source.id},select:{data:true}});
-            if(['Отменил','Удалена'].includes(text(record.historicalAction))||events.some(e=>['cancelled','completed'].includes(text(objectValue(e.data).type))))throw new BadRequestException('Предоплата недоступна для завершённой или отменённой записи');
+            recordUnavailable=['Отменил','Удалена'].includes(text(record.historicalAction))||events.some(e=>['cancelled','completed'].includes(text(objectValue(e.data).type)));
           }
         }
-        const paymentDay = occurredAt.toISOString().slice(0, 10);
-        const today = new Date().toISOString().slice(0, 10);
-        // Historical entry is identified by the dated service AND dated
-        // operation. Current-day payment of a past record is not backfill.
-        historicalRecordPayment = Boolean(visitDay && visitDay < today && paymentDay < today);
         // The visit, not the money transfer, determines the deposit percent.
         condition = await resolveSelectedRecordProgramPricePercent(
           tx, tenantId, objectValue(record.person), record.loyaltyProgram,
@@ -323,27 +240,21 @@ export class PaymentSettlementService {
       } else {
         condition = await resolvePersonPricePercent(tx, tenantId, person, occurredAt);
       }
-      const settlement = canonicalSettlementInput(input.settlement, condition.percent);
+      const settlement = await planProfessionalCanonicalSettlement(input.settlement, condition.percent);
       const paid = await this.serviceNet(tx, tenantId, source);
-      const due = Math.max(0, money(settlement.planTotal - paid));
-      if (serviceAmount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
-      // Explicitly accept partial advances only. Fully prepaid completion and
-      // conditional deposit benefit require the service-completion contract.
-      if(prepayment&&(serviceAmount>=due-0.009||settlement.items.some((i:any)=>i.sourceType==='product')||condition.source?.programType==='deposit'&&condition.percent>0))throw new BadRequestException('Предоплата должна быть частичной оплатой услуг без условной выгоды по депозиту');
-
-      let canonicalPersonKey = ownerKey;
-      if (personalAccountAmount > 0) {
-        const availability = await personalAccountSpendAvailability(tx, tenantId, ownerKey, settlement.planTotal);
-        const alreadyUsed = await this.personalAccountUsed(tx, tenantId, source);
-        const totalLimit = money(settlement.planTotal * availability.spendLimitPercent / 100);
-        const remainingLimit = Math.max(0, money(totalLimit - alreadyUsed));
-        const allowed = Math.min(availability.balance, remainingLimit, due);
-        if (personalAccountAmount > allowed + 0.009) {
-          throw new BadRequestException(`С Личного счёта для этой операции доступно не более ${allowed}`);
-        }
-        canonicalPersonKey = availability.personKey;
-      }
-
+      const account = personalAccountAmount > 0 ? await personalAccountPaymentFacts(tx, tenantId, ownerKey) : null;
+      const plan = await planProfessionalSettlementExecution({
+        timing:paymentTiming, occurredAt, record:source.type==='record', visitDay:visitDate, visitStart, recordUnavailable,
+        tips, depositAllocated, personalAccountAmount, finalizeDebt:input.finalizeDebt,
+        containsProducts:settlement.items.some((i:any)=>i.sourceType==='product'),
+        conditionalDepositBenefit:condition.source?.programType==='deposit'&&condition.percent>0,
+        planTotal:settlement.planTotal, paid, serviceAmount, balance:account?.balance, spendLimitPercent:account?.spendLimitPercent,
+        alreadyUsed:account ? await this.personalAccountUsed(tx, tenantId, source) : 0,
+      });
+      const { prepayment, historicalRecordPayment } = plan;
+      const canonicalPersonKey = account?.personKey || ownerKey;
+      remainingDue = plan.remainingDue;
+      fullyPaid = plan.fullyPaid;
       const depositAllocations = await consumeDepositAllocations(
         tx, tenantId, requestedDepositAllocations, ownerKey,
         // Keep the actual money-operation date separate from the visit date.
@@ -367,8 +278,7 @@ export class PaymentSettlementService {
         });
       }
 
-      remainingDue = Math.max(0, money(due - serviceAmount));
-      if (!prepayment && !historicalRecordPayment && source.type === 'record' && remainingDue <= 0.009) {
+      if (!prepayment && !historicalRecordPayment && source.type === 'record' && fullyPaid) {
         const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
         const record = objectValue(row?.data);
         if (row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
@@ -380,7 +290,7 @@ export class PaymentSettlementService {
         }
       }
       await this.saveSettlement(tx, tenantId, source, settlement);
-      const components = splitCashComponents(allocations, cashServiceAmount, tips);
+      const components = await planProfessionalCashComponents(allocations, cashServiceAmount, tips);
       await this.createOperation(tx, tenantId, {
         operationId,
         kind: 'payment',
@@ -393,7 +303,7 @@ export class PaymentSettlementService {
           depositAllocations,
           personalAccountAmount,
           priceCondition: condition.source ? clone(condition.source) : null,
-          depositDiscount: prepayment?null:depositDiscountForPayment(condition.source, settlement, serviceAmount, paid),
+          depositDiscount: prepayment ? null : await planProfessionalDepositDiscountPayment(condition.source, settlement, serviceAmount, paid),
           ...(paymentTiming?{paymentTiming,visitDate}:{}),
           ...(historicalRecordPayment ? { historicalBackfill: true } : {}),
           cashTotal: cashAllocated,
@@ -450,13 +360,14 @@ export class PaymentSettlementService {
           data: clone(operation.data),
         },
       },
-      payment: { due: remainingDue, state: remainingDue <= 0.009 ? 'paid' : 'partial' },
+      payment: { due: remainingDue, state: fullyPaid ? 'paid' : 'partial' },
     };
   }
 
   async recordRefund(tenantId: string, operationIdValue: string, body: unknown) {
     const operationId = text(operationIdValue);
     await this.serializable(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${operationId} FOR UPDATE`;
     const payment = await tx.financeOperation.findUnique({
       where: { tenantId_operationId: { tenantId, operationId } },
     });
@@ -468,60 +379,13 @@ export class PaymentSettlementService {
     const refunds = await tx.financeOperation.findMany({
       where: { tenantId, kind: 'refund', originalOperationId: operationId, status: 'completed' },
     });
-    const refundedTips = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).tips), 0));
+    // Read the amount already refunded; Professional applies the discount rule.
     const refundedService = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).serviceAmount), 0));
-    const tipsRemaining = Math.max(0, money(paymentData.tips - refundedTips));
-    const serviceRemaining = Math.max(0, money(paymentData.serviceAmount - refundedService));
-    const remaining = money(tipsRemaining + serviceRemaining);
-    if (remaining <= 0.009) throw new BadRequestException('Оплата уже возвращена полностью');
-
     const input = objectValue(body);
-    const requested = Math.min(remaining, money(input.amount == null ? remaining : input.amount));
-    if (requested <= 0) throw new BadRequestException('Некорректная сумма возврата');
-    const serviceAmount = Math.min(requested, serviceRemaining);
-    const tips = Math.min(money(requested - serviceAmount), tipsRemaining);
-
-    const originalDeposits = depositAllocationsValue(paymentData.depositAllocations);
-    const restoredByDeposit = new Map<string, { amount: number; principalAmount: number; benefitAmount: number }>();
-    for (const refund of refunds) {
-      for (const allocation of depositAllocationsValue(objectValue(refund.data).depositAllocations)) {
-        const previous = restoredByDeposit.get(allocation.depositId) || { amount: 0, principalAmount: 0, benefitAmount: 0 };
-        restoredByDeposit.set(allocation.depositId, {
-          amount: money(previous.amount + allocation.amount),
-          principalAmount: money(previous.principalAmount + allocation.principalAmount),
-          benefitAmount: money(previous.benefitAmount + allocation.benefitAmount),
-        });
-      }
-    }
-
-    let sourceLeft = serviceAmount;
-    const restoredDeposits: JsonObject[] = [];
-    for (const original of originalDeposits) {
-      const previous = restoredByDeposit.get(original.depositId) || { amount: 0, principalAmount: 0, benefitAmount: 0 };
-      const originalPrincipal = original.principalAmount;
-      const originalBenefit = original.benefitAmount;
-      const principalAvailable = Math.max(0, money(originalPrincipal - previous.principalAmount));
-      const benefitAvailable = Math.max(0, money(originalBenefit - previous.benefitAmount));
-      const available = money(principalAvailable + benefitAvailable);
-      const restore = Math.min(sourceLeft, available);
-      const principalAmount = Math.min(restore, principalAvailable);
-      const benefitAmount = Math.min(money(restore - principalAmount), benefitAvailable);
-      if (restore > 0) restoredDeposits.push({ ...original, amount: restore, principalAmount, benefitAmount });
-      sourceLeft = money(sourceLeft - restore);
-      if (sourceLeft <= 0.009) break;
-    }
-
-    const originalPersonalAccount = money(paymentData.personalAccountAmount);
-    const alreadyRestoredPersonalAccount = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).personalAccountRestored), 0));
-    const personalAccountAvailable = Math.max(0, money(originalPersonalAccount - alreadyRestoredPersonalAccount));
-    const personalAccountRestored = Math.min(sourceLeft, personalAccountAvailable);
-    sourceLeft = money(sourceLeft - personalAccountRestored);
-
-    const cashServiceAmount = sourceLeft;
-    const cashRefund = money(cashServiceAmount + tips);
+    const { serviceAmount, tips, restoredDeposits, personalAccountRestored,
+      cashServiceAmount, cashRefund } = await planProfessionalPaymentRefund(input, paymentData, refunds.map(row => objectValue(row.data)));
     const walletId = text(input.walletId);
     const walletName = text(input.walletName);
-    if (cashRefund > 0.009 && !walletId) throw new BadRequestException('Не выбран кошелёк возврата');
     const occurredAt = requiredOccurredAt(input.occurredAt);
     const refundId = randomUUID();
     const person = clone(objectValue(paymentData.person));
@@ -564,7 +428,7 @@ export class PaymentSettlementService {
           personalAccountRestored,
           reason: text(input.reason),
           settlement: clone(objectValue(paymentData.settlement)),
-          depositDiscount: depositDiscountForRefund(paymentData, serviceAmount, refundedService),
+          depositDiscount: await planProfessionalDepositDiscountRefund(paymentData, serviceAmount, refundedService),
           ...(paymentData.paymentTiming==='prepayment'?{refundOfPrepayment:true}:{}),
         },
         entries: [
@@ -576,7 +440,7 @@ export class PaymentSettlementService {
       if (input.finalizeDebt === true && ownerKey) {
         const settlement = objectValue(paymentData.settlement);
         const net = await this.serviceNet(tx, tenantId, { type: payment.sourceType, id: payment.sourceId });
-        const due = Math.max(0, money(settlement.planTotal - net));
+        const { remainingDue:due } = await planProfessionalSettlementExecution({ planTotal:settlement.planTotal, paid:net, occurredAt });
         await syncPersonalAccountDebt(tx, {
           tenantId,
           personKey: ownerKey,

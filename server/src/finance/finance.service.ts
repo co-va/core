@@ -1,10 +1,15 @@
+import { planProfessionalCashComponents,
+  mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
+  planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
+  planProfessionalSpecialFinance, planProfessionalRepricedSettlement, planProfessionalStoredSettlement,
+  planProfessionalDepositDiscountPayment, planProfessionalDepositDiscountRefund, planProfessionalImportedFinance,
+} from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
-import { calculateSettlement as calculateCanonicalSettlement, repriceSettlement as repriceCanonicalSettlement } from '../../../core/finance/rules.js';
 import {
   closeDepositForRefund,
   consumeDepositAllocations,
@@ -12,21 +17,13 @@ import {
   depositBenefitMode,
   expireDepositInstances,
   depositBenefitRate,
-  depositRefundQuote,
-  depositDiscountAccounting,
-  depositDiscountForPayment,
-  depositDiscountForRefund,
-  savedDepositDiscount,
-  assertDepositDiscountRefundAllowed,
-  depositTermActiveAt,
+  paymentDepositDiscountId,
   restoreDepositAllocations,
   reconsumeDepositAllocations,
 } from '../loyalty/deposit-state';
 import { resolvePersonPricePercent } from '../loyalty/price-condition';
-import { financeArticleCatalog, classifyFinanceLedger, financeArticleRoute, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
-import { projectPositionMovements, splitCashByComponent, detailDepositPositionComponents } from './position-movements';
-import { planManualWalletDocuments } from './manual-operation';
-import { registeredFinanceArticle, resolveManualArticle } from './article-catalog';
+import { articleIdentityForRoute, planArticleSnapshot, planManualArticle, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
+import { planProfessionalPositionMovements,planProfessionalDepositPositionDetails } from './professional-position-plan';
 
 type JsonObject = Record<string, any>;
 type Db = PrismaService | Prisma.TransactionClient;
@@ -60,10 +57,6 @@ function money(value: unknown) {
   return Math.round(Math.max(0, numberValue(value)) * 100) / 100;
 }
 
-function percent(value: unknown) {
-  return Math.max(0, Math.min(100, numberValue(value)));
-}
-
 function requiredOccurredAt(value: unknown) {
   const raw = text(value);
   if (!raw) throw new BadRequestException('Укажите фактическую дату и время операции');
@@ -77,70 +70,9 @@ function isRetryableTransactionError(error: unknown) {
   return code === 'P2034' || code === '40001';
 }
 
-function sourceValue(value: unknown) {
-  const source = objectValue(value);
-  return { type: text(source.type), id: text(source.id) };
-}
-
-function normalizeSettlement(value: unknown) {
-  const source = objectValue(value);
-  const items = arrayValue(source.items).map((item) => {
-    const row = objectValue(item);
-    const price = money(row.price ?? row.cost);
-    const correctionModeValue = text(row.correctionMode);
-    const correctionMode = ['percent', 'money', 'none'].includes(correctionModeValue) ? correctionModeValue : 'none';
-    const correctionPercent = percent(row.correctionPercent);
-    const correctionMoney = Math.min(price, money(row.correctionMoney));
-    const correctedPrice = Math.min(price, money(row.correctedPrice ?? (price - correctionMoney)));
-    const pricePercent = percent(row.pricePercent);
-    const inferredPricePercentMoney = Math.max(0, correctedPrice - money(row.planAmount ?? correctedPrice));
-    const pricePercentMoney = Math.min(correctedPrice, money(row.pricePercentMoney ?? inferredPricePercentMoney));
-    const planAmount = Math.max(0, money(row.planAmount ?? (correctedPrice - pricePercentMoney)));
-    return {
-      sourceType: text(row.sourceType) || 'procedure',
-      sourceId: text(row.sourceId ?? row.id),
-      name: text(row.name),
-      price,
-      correctionMode,
-      correctionPercent,
-      correctionMoney,
-      correctedPrice,
-      pricePercent,
-      pricePercentMoney,
-      planAmount,
-    };
-  });
-  const serviceTotal = money(items.reduce((sum, item) => sum + item.price, 0));
-  const correctionTotal = money(items.reduce((sum, item) => sum + item.correctionMoney, 0));
-  const pricePercentTotal = money(items.reduce((sum, item) => sum + item.pricePercentMoney, 0));
-  const planTotal = money(items.reduce((sum, item) => sum + item.planAmount, 0));
-  const percents = [...new Set(items.map((item) => Math.round(item.pricePercent * 10000) / 10000))];
-  return {
-    items,
-    serviceTotal,
-    pricePercent: source.pricePercent == null ? (percents.length === 1 ? percents[0] : null) : percent(source.pricePercent),
-    correctionTotal,
-    pricePercentTotal,
-    planTotal,
-  };
-}
-
-function validSettlement(value: unknown) {
-  const settlement = normalizeSettlement(value);
-  return settlement.items.length > 0 || settlement.planTotal > 0 ? settlement : null;
-}
-
-function canonicalSettlementInput(value: unknown, pricePercent: number) {
-  const requested = validSettlement(value);
-  if (!requested) throw new BadRequestException('У оплаты отсутствует расчёт');
-  const items = requested.items.map((item) => ({
-    ...item,
-    pricePercent: null,
-    pricePercentMoney: undefined,
-    planAmount: undefined,
-    correctedPrice: undefined,
-  }));
-  return calculateCanonicalSettlement(items, { pricePercent });
+async function validSettlement(value: unknown) {
+  const settlement = await planProfessionalStoredSettlement(value);
+  return settlement.items.length > 0 ? settlement : null;
 }
 
 function allocationsValue(value: unknown) {
@@ -216,29 +148,6 @@ const ARTICLE_ECONOMIC_TYPES = new Set([
   'DEPOSIT_RECEIVED', 'DEPOSIT_RETURN', 'PERSONAL_ACCOUNT_LIABILITY_IN', 'PERSONAL_ACCOUNT_LIABILITY_OUT',
 ]);
 
-const SPECIAL_FINANCE_DEFINITIONS: Record<string, {
-  direction: 'IN' | 'OUT';
-  economicType: string;
-  systemKey: string;
-  financeEntityType: 'loan' | 'investment';
-  roles?: Array<'self' | 'raise' | 'external'>;
-}> = {
-  'loan-received': { direction: 'IN', economicType: 'LOAN_RECEIVED', systemKey: 'LOAN_RECEIVED', financeEntityType: 'loan' },
-  'loan-repayment': { direction: 'OUT', economicType: 'LOAN_REPAYMENT', systemKey: 'LOAN_REPAYMENT', financeEntityType: 'loan' },
-  'investment-received': { direction: 'IN', economicType: 'INVESTMENT_RECEIVED', systemKey: 'INVESTMENT_RECEIVED', financeEntityType: 'investment', roles: ['raise'] },
-  'investment-return': { direction: 'OUT', economicType: 'INVESTMENT_RETURN', systemKey: 'INVESTMENT_RETURN', financeEntityType: 'investment', roles: ['raise'] },
-  'investment-income-payment': { direction: 'OUT', economicType: 'INVESTMENT_INCOME_PAYMENT', systemKey: 'INVESTMENT_INCOME_PAYMENT', financeEntityType: 'investment', roles: ['raise'] },
-  'investment-contribution': { direction: 'OUT', economicType: 'INVESTMENT_CONTRIBUTION', systemKey: 'INVESTMENT_CONTRIBUTION', financeEntityType: 'investment', roles: ['self', 'external'] },
-  'investment-capital-return': { direction: 'IN', economicType: 'INVESTMENT_CAPITAL_RETURN', systemKey: 'INVESTMENT_CAPITAL_RETURN', financeEntityType: 'investment', roles: ['self', 'external'] },
-  'investment-income': { direction: 'IN', economicType: 'INVESTMENT_INCOME', systemKey: 'INVESTMENT_INCOME', financeEntityType: 'investment', roles: ['self', 'external'] },
-  'investment-expense': { direction: 'OUT', economicType: 'INVESTMENT_EXPENSE', systemKey: 'INVESTMENT_EXPENSE', financeEntityType: 'investment', roles: ['self', 'external'] },
-};
-
-function splitAllocationComponents(allocations: JsonObject[], serviceAmount: number, tips: number) {
-  const entries=splitCashByComponent(allocations,serviceAmount,tips);
-  if(!entries)throw new BadRequestException('Сумма по кошелькам не совпадает с оплатой');
-  return entries;
-}
 
 @Injectable()
 export class FinanceService {
@@ -311,17 +220,13 @@ export class FinanceService {
     const paid=objectValue(payment.data);
     if(depositAllocationsValue(paid.depositAllocations).length)
       throw new BadRequestException('Возврат депозита загрузите в разделе «Депозиты»');
-    const amount=money(input.financeAmount),tips=money(input.tips);
-    if(amount<=0||tips>amount)throw new BadRequestException('Проверьте сумму возврата и чаевые');
     const prior=await tx.financeOperation.findMany({
       where:{tenantId,kind:'refund',status:'completed',originalOperationId:originalId},
     });
-    const refundedService=money(prior.reduce((total,row)=>total+money(objectValue(row.data).serviceAmount),0));
-    const refundedTips=money(prior.reduce((total,row)=>total+money(objectValue(row.data).tips),0));
-    const serviceAmount=money(amount-tips);
-    if(serviceAmount-money(paid.serviceAmount-refundedService)>0.009 ||
-      tips-money(paid.tips-refundedTips)>0.009)
-      throw new BadRequestException('Сумма возврата превышает не возвращённую часть оплаты');
+    const { total:amount,tips,serviceAmount }=await planProfessionalImportedFinance({
+      mode:'refund',total:input.financeAmount,tips:input.tips,payment:paid,
+      priorRefunds:prior.map(row=>objectValue(row.data)),
+    });
     const wallet=await this.resolveTransferredWallet(tenantId,input,tx);
     const occurredAt=requiredOccurredAt(input.occurredAt);
     if(targetId)throw new BadRequestException('Изменение связанного возврата выполняется через ДДС');
@@ -365,11 +270,17 @@ export class FinanceService {
       const direction=kind==='Доход'?'IN':'OUT';if(articles[0].direction!==direction || articles[0].economicType==='GROUP')throw new BadRequestException('Статья не соответствует операции');
       entries=[{walletId:input.walletId,walletName:input.walletName,direction,economicType:articles[0].economicType,articleId:articles[0].articleId,articleName:articles[0].name,amount}];
     } else {
-      const definition=SPECIAL_FINANCE_DEFINITIONS[kind];if(!definition)throw new BadRequestException('Уточните вид финансовой операции');
-      const state=await tx.businessAuxiliaryState.findUnique({where:{tenantId}});const entities=arrayValue(objectValue(state?.data)[definition.financeEntityType==='loan'?'loans':'investments']);
+      const definition=await planProfessionalSpecialFinance({kind,amount,walletPresent:Boolean(input.walletId)});
+      if(definition.kind==='transfer')throw new BadRequestException('Уточните вид финансовой операции');
+      const state=await tx.businessAuxiliaryState.findUnique({where:{tenantId}});const entities=arrayValue(objectValue(state?.data)[definition.entityType==='loan'?'loans':'investments']);
       const found=entities.filter(p=>text(p.name)===text(input.loan || input.investment));if(found.length!==1)throw new BadRequestException('Не удалось однозначно определить займ или инвестицию');
-      if(definition.financeEntityType==='investment'){const role=text(found[0].investmentTerms?.role)||'raise';if(!definition.roles?.includes(role as any))throw new BadRequestException('Операция не соответствует роли инвестиции');await this.assertInvestmentRoleAllowed(tenantId,role);}
-      data={...data,financeEntityType:definition.financeEntityType,financeEntityId:found[0].id,financeEntityName:found[0].name};
+      if(definition.entityType==='investment'){
+        const role=text(found[0].investmentTerms?.role)||'raise';
+        if(!['raise','external','self'].includes(role))throw new BadRequestException('Операция не соответствует роли инвестиции');
+        await planProfessionalSpecialFinance({kind,amount,role,walletPresent:true});
+        await this.assertInvestmentRoleAllowed(tenantId,role);
+      }
+      data={...data,financeEntityType:definition.entityType,financeEntityId:found[0].id,financeEntityName:found[0].name};
       entries=[{walletId:input.walletId,walletName:input.walletName,direction:definition.direction,economicType:definition.economicType,amount}];
     }
     const current=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}});
@@ -384,11 +295,11 @@ export class FinanceService {
   ) {}
 
   calculateSettlement(items: JsonObject[], pricePercent: unknown = 0) {
-    return calculateCanonicalSettlement(items, { pricePercent });
+    return planProfessionalRepricedSettlement('calculate',items,pricePercent);
   }
 
   repriceSettlement(items: JsonObject[], current: unknown, pricePercent: unknown = 0) {
-    return repriceCanonicalSettlement(items, current, { pricePercent });
+    return planProfessionalRepricedSettlement('reprice',items,pricePercent,current);
   }
 
   private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
@@ -405,8 +316,12 @@ export class FinanceService {
   }
 
   private async saveSettlementWith(db: Db, tenantId: string, sourceType: string, sourceId: string, value: unknown) {
-    const settlement = validSettlement(value);
+    const settlement = await validSettlement(value);
     if (!settlement) throw new BadRequestException('Расчёт не содержит суммы');
+    return this.persistVerifiedSettlement(db,tenantId,sourceType,sourceId,settlement);
+  }
+
+  private async persistVerifiedSettlement<T extends JsonObject>(db: Db, tenantId: string, sourceType: string, sourceId: string, settlement: T) {
     const type = text(sourceType);
     const id = text(sourceId);
     if (!type || !id) throw new BadRequestException('У расчёта отсутствует источник');
@@ -426,19 +341,19 @@ export class FinanceService {
     const type = text(sourceType);
     const id = text(sourceId);
     const row = await this.prisma.financeSettlement.findUnique({ where: { tenantId_sourceType_sourceId: { tenantId, sourceType: type, sourceId: id } } });
-    if (row) return normalizeSettlement(row.data);
+    if (row) return planProfessionalStoredSettlement(row.data);
     if (type === 'record') {
       const recordRow = await this.prisma.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: id } } });
       const record = objectValue(recordRow?.data);
       if (record.historicalTransfer && (!arrayValue(record.procedures).length || arrayValue(record.procedures).some(item => item.cost == null || item.cost === ''))) return null;
     }
-    const settlement = validSettlement(fallback);
+    const settlement = await validSettlement(fallback);
     if (!settlement) return null;
-    return this.saveSettlementWith(this.prisma, tenantId, type, id, settlement);
+    return this.persistVerifiedSettlement(this.prisma, tenantId, type, id, settlement);
   }
 
   async saveSettlement(tenantId: string, sourceType: string, sourceId: string, value: unknown) {
-    const settlement = validSettlement(value);
+    const settlement = await validSettlement(value);
     if (!settlement) throw new BadRequestException('Расчёт не содержит суммы');
     const type = text(sourceType);
     const id = text(sourceId);
@@ -446,7 +361,7 @@ export class FinanceService {
     await this.serializable(async (tx) => {
       const paid = Math.max(0, await this.serviceNet(tx, tenantId, type, id));
       if (money(settlement.planTotal) + 0.009 < paid) throw new BadRequestException('Расчёт нельзя уменьшить ниже уже оплаченной суммы. Сначала выполните возврат или отмените ошибочную оплату.');
-      await this.saveSettlementWith(tx, tenantId, type, id, settlement);
+      await this.persistVerifiedSettlement(tx, tenantId, type, id, settlement);
     });
     return this.snapshot(tenantId);
   }
@@ -508,44 +423,6 @@ export class FinanceService {
     };
   }
 
-  private async validateDepositAllocationsWith(
-    db: Db,
-    tenantId: string,
-    values: JsonObject[],
-    expectedPersonKey: string,
-    occurredAt: Date,
-    excludeOperationId = '',
-  ) {
-    const allocations = depositAllocationsValue(values);
-    const seen = new Set<string>();
-    const excluded = excludeOperationId
-      ? await db.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: excludeOperationId } } })
-      : null;
-
-    for (const allocation of allocations) {
-      if (seen.has(allocation.depositId)) throw new BadRequestException('Один депозит нельзя указать дважды');
-      seen.add(allocation.depositId);
-      const deposit = await this.canonicalDepositWith(db, tenantId, allocation.depositId);
-      if (expectedPersonKey && personKey(deposit.person) !== expectedPersonKey) throw new BadRequestException('Депозит принадлежит другому человеку');
-      if (!depositTermActiveAt(deposit.terms, occurredAt)) throw new BadRequestException(`Срок депозита «${deposit.programName || 'Депозит'}» завершён`);
-      if (deposit.status !== 'active' && !(excluded && deposit.status === 'closed')) {
-        throw new BadRequestException(`Депозит «${deposit.programName || 'Депозит'}» недоступен для оплаты`);
-      }
-
-      let available = deposit.balance;
-      if (excluded?.kind === 'payment' && excluded.status === 'completed') {
-        const previousAllocation = depositAllocationsValue(objectValue(excluded.data).depositAllocations)
-          .filter((entry) => entry.depositId === allocation.depositId)
-          .reduce((sum, entry) => sum + entry.amount, 0);
-        available = Math.max(0, money(available + previousAllocation));
-      }
-
-      if (allocation.amount > available + 0.009) throw new BadRequestException(`На депозите «${deposit.programName || 'Депозит'}» недостаточно средств`);
-      allocation.name = allocation.name || `${deposit.programName || 'Депозит'} · остаток ${available}`;
-    }
-    return allocations;
-  }
-
   async listDeposits(tenantId: string, personId = '') {
     const key = text(personId);
     const rows = await this.prisma.loyaltyDepositInstance.findMany({
@@ -553,8 +430,8 @@ export class FinanceService {
       orderBy: [{ fundedAt: 'desc' }, { createdAt: 'desc' }],
     });
     const operations = await this.prisma.financeOperation.findMany({ where: { tenantId, status: 'completed', kind: { in: ['deposit-funding','deposit-withdrawal','deposit-import-spend','payment', 'refund'] } } });
-    return rows.map((row) => {
-      const quote=depositRefundQuote(row,operations);
+    return mapProfessionalDepositPlans(rows, async (row) => {
+      const { quote } = await planProfessionalDepositHistory(row, operations);
       return {
       depositId: row.depositId,
       programId: row.programId,
@@ -721,7 +598,7 @@ export class FinanceService {
   async savePositionMovementsInTx(db: Db,tenantId:string,operation:{id:string;operationId:string;kind:string;sourceType:string;sourceId:string}) {
     if(!['payment','refund'].includes(operation.kind))return;
     const rows=await db.financeOperation.findMany({where:{tenantId,sourceType:operation.sourceType,sourceId:operation.sourceId,kind:{in:['payment','refund']}},include:{ledgerEntries:true}});
-    const movements=projectPositionMovements(rows,rows.flatMap(row=>row.ledgerEntries),operation.id).get(operation.operationId);
+    const movements=(await planProfessionalPositionMovements(rows,rows.flatMap(row=>row.ledgerEntries),operation.id)).get(operation.operationId);
     const current=rows.find(row=>row.id===operation.id);
     if(!current)return;
     const data=clone(objectValue(current.data));
@@ -792,6 +669,7 @@ export class FinanceService {
     const original = await db.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: originalOperationId } }, include: { ledgerEntries: true } });
     if (!original) return null;
     const reversalId = `cancel-${originalOperationId}`;
+    const reversed = await planProfessionalReverseEntries(original.ledgerEntries);
     return this.createOperationWithEntries(db, tenantId, {
       operationId: reversalId,
       kind: 'cancel',
@@ -799,10 +677,9 @@ export class FinanceService {
       originalOperationId: original.operationId,
       occurredAt,
       data: { reason, cancelledOperationId: original.operationId },
-      entries: original.ledgerEntries.map((entry) => ({
+      entries: reversed.map(({ original: entry, direction, economicType }) => ({
         walletId: entry.walletId, walletName: text(objectValue(entry.data).walletName), amount: numberValue(entry.amount),
-        component: text(objectValue(entry.data).component), direction: entry.direction === 'IN' ? 'OUT' : 'IN',
-        economicType: 'REVERSAL', relatedOperationId: original.operationId,
+        component: text(objectValue(entry.data).component), direction, economicType, relatedOperationId: original.operationId,
       })),
     });
   }
@@ -1044,26 +921,22 @@ export class FinanceService {
   private async prepareManualDocuments(db: Db, tenantId: string, input: JsonObject, direction: string) {
     const raw = await db.financeArticle.findMany({ where: { tenantId } });
     const byId = new Map(raw.map(a=>[a.articleId,a]));
-    const canonical=financeArticleCatalog(raw);
     const explicit=text(input.canonicalArticleId);
-    const selected=explicit?resolveManualArticle(raw,canonical,explicit,text(input.articleValueId),direction):null;
+    const {selected,status}=await planManualArticle(raw,explicit,text(input.articleValueId),direction);
     if(explicit&&!selected)throw new BadRequestException('Статья или значение недоступны для ручной операции');
     const operationArticleId=selected?.rawId||text(input.articleId);
     const rawLines=arrayValue(input.lines);
     const lines=rawLines.length?rawLines.map((value,index)=>{
-      const row=objectValue(value),quantity=numberValue(row.quantity??1),unitPrice=money(row.unitPrice??row.price);
-      return {lineName:text(row.name??row.lineName)||`Позиция ${index+1}`,quantity,unitPrice,total:money(quantity*unitPrice),articleId:explicit?operationArticleId:text(row.articleId||operationArticleId)};
-    }):[{lineName:text(input.name),quantity:1,unitPrice:money(input.amount),total:money(input.amount),articleId:operationArticleId}];
-    if(lines.some(l=>l.quantity<=0||l.unitPrice<=0||l.total<=0))throw new BadRequestException('Введите положительную сумму каждой позиции');
+      const row=objectValue(value);
+      return {lineName:text(row.name??row.lineName)||`Позиция ${index+1}`,quantity:row.quantity??1,unitPrice:row.unitPrice??row.price,
+        articleId:explicit?operationArticleId:text(row.articleId||operationArticleId)};
+    }):[{lineName:text(input.name),quantity:1,unitPrice:input.amount,articleId:operationArticleId}];
+    const { documents:planned, total } = await planProfessionalManualFinance(lines,input);
     for(const line of lines){
-      const a=byId.get(line.articleId);
-      if(!a||a.archivedAt||a.economicType==='GROUP'||a.direction!==direction||RETIRED_SYSTEM_ARTICLE_KEYS.has(a.systemKey))throw new BadRequestException('Статья не найдена или не соответствует типу операции');
-      if(['DEPOSIT_RECEIVED','DEPOSIT_RETURN','PERSONAL_ACCOUNT_LIABILITY_IN','PERSONAL_ACCOUNT_LIABILITY_OUT','SERVICE_PREPAYMENT'].includes(a.economicType)||a.systemKey==='SERVICE_PREPAYMENT')throw new BadRequestException('Используйте соответствующий механизм операции');
+      const eligibility=status.get(line.articleId);
+      if(!eligibility||eligibility==='unavailable')throw new BadRequestException('Статья не найдена или не соответствует типу операции');
+      if(eligibility==='mechanism')throw new BadRequestException('Используйте соответствующий механизм операции');
     }
-    const total=money(lines.reduce((sum,line)=>sum+line.total,0));
-    const allocations=input.allocations==null?[{walletId:text(input.walletId),walletName:text(input.walletName),amount:total}]:arrayValue(input.allocations);
-    let planned:ReturnType<typeof planManualWalletDocuments>;
-    try{planned=planManualWalletDocuments(lines,allocations);}catch(error){throw new BadRequestException(error instanceof Error?error.message:'Некорректное распределение оплаты');}
     // Prevent new split payments from referring to a permanently removed wallet.
     if(input.allocations!=null){
       const state=objectValue((await db.businessAuxiliaryState.findUnique({where:{tenantId}}))?.data);
@@ -1114,108 +987,54 @@ export class FinanceService {
     return this.snapshot(tenantId);
   }
 
-  async recordSpecialOperation(tenantId: string, body: unknown) {
-    await this.ensureDefaultArticles(tenantId);
-    const input = objectValue(body);
-    const kind = text(input.kind);
-    const amount = money(input.amount);
-    if (amount <= 0) throw new BadRequestException('Введите сумму операции');
-    const occurredAt = requiredOccurredAt(input.occurredAt);
-    const operationId = randomUUID();
-    const note = text(input.note);
-    if (kind === 'transfer') {
-      const fromWalletId = text(input.fromWalletId);
-      const fromWalletName = text(input.fromWalletName);
-      const toWalletId = text(input.toWalletId);
-      const toWalletName = text(input.toWalletName);
-      if (!fromWalletId || !toWalletId) throw new BadRequestException('Выберите оба кошелька');
-      if (fromWalletId === toWalletId) throw new BadRequestException('Для перевода нужны разные кошельки');
-      const article = await this.prisma.financeArticle.findFirst({ where: { tenantId, systemKey: 'TRANSFER', archivedAt: null } });
-      if (!article) throw new BadRequestException('Системная статья перевода не найдена');
-      await this.serializable(async (tx) => {
-        await this.createOperationWithEntries(tx, tenantId, {
-          operationId, kind: 'transfer', source: { type: 'finance', id: operationId }, occurredAt,
-          data: { total: amount, fromWalletId, fromWalletName, toWalletId, toWalletName, note },
-          entries: [
-            { walletId: fromWalletId, walletName: fromWalletName, direction: 'OUT', economicType: 'TRANSFER', amount, component: 'transfer-out', articleId: article.articleId, articleName: article.name, note },
-            { walletId: toWalletId, walletName: toWalletName, direction: 'IN', economicType: 'TRANSFER', amount, component: 'transfer-in', articleId: article.articleId, articleName: article.name, note },
-          ],
-        });
-      });
-      return this.snapshot(tenantId);
+  private async prepareSpecialFinance(tenantId: string, input: JsonObject, current: JsonObject = {}, correction = false) {
+    const kind = text(input.kind), note = text(input.note ?? current.note);
+    const walletId=text(input.walletId ?? current.walletId), walletName=text(input.walletName ?? current.walletName);
+    const fromWalletId=text(input.fromWalletId ?? current.fromWalletId), fromWalletName=text(input.fromWalletName ?? current.fromWalletName);
+    const toWalletId=text(input.toWalletId ?? current.toWalletId), toWalletName=text(input.toWalletName ?? current.toWalletName);
+    const preliminary={kind,correction,amount:input.amount ?? current.total,walletPresent:Boolean(walletId),
+      fromPresent:Boolean(fromWalletId),toPresent:Boolean(toWalletId),sameWallet:fromWalletId===toWalletId};
+    const plan=await planProfessionalSpecialFinance(preliminary);
+    const amount=plan.amount;
+    if (plan.kind === 'transfer') {
+      const article=await this.prisma.financeArticle.findFirst({where:{tenantId,systemKey:plan.systemKey,archivedAt:null}});
+      if(!article)throw new BadRequestException('Системная статья перевода не найдена');
+      const data={total:amount,fromWalletId,fromWalletName,toWalletId,toWalletName,note};
+      const entries=plan.entries.map((row:JsonObject)=>({
+        walletId:row.side==='from'?fromWalletId:toWalletId,
+        walletName:row.side==='from'?fromWalletName:toWalletName,
+        direction:row.direction,economicType:row.economicType,amount,component:row.component,
+        articleId:article.articleId,articleName:article.name,note,
+      }));
+      return {data,entries};
     }
-    const definition = SPECIAL_FINANCE_DEFINITIONS[kind];
-    if (!definition) throw new BadRequestException('Неизвестный вид финансовой операции');
-    const walletId = text(input.walletId);
-    const walletName = text(input.walletName);
-    if (!walletId) throw new BadRequestException('Выберите кошелёк');
-    const financeEntity = await this.financeEntity(tenantId, definition.financeEntityType, text(input.financeEntityId));
-    if (definition.financeEntityType === 'investment') {
-      if (!definition.roles?.includes(financeEntity.role as 'self' | 'raise' | 'external')) throw new BadRequestException('Операция не соответствует роли инвестиции');
-      await this.assertInvestmentRoleAllowed(tenantId, financeEntity.role);
+    const entity=await this.financeEntity(tenantId,plan.entityType,text(input.financeEntityId ?? current.financeEntityId));
+    if(plan.entityType==='investment'){
+      await planProfessionalSpecialFinance({...preliminary,role:entity.role});
+      await this.assertInvestmentRoleAllowed(tenantId,entity.role);
     }
-    const article = await this.prisma.financeArticle.findFirst({ where: { tenantId, systemKey: definition.systemKey, archivedAt: null } });
-    if (!article) throw new BadRequestException('Системная статья операции не найдена');
-    await this.serializable(async (tx) => {
-      await this.createOperationWithEntries(tx, tenantId, {
-        operationId, kind, source: { type: 'finance', id: operationId }, occurredAt,
-        data: { total: amount, walletId, walletName, financeEntityType: financeEntity.type, financeEntityId: financeEntity.id, financeEntityName: financeEntity.name, note, articleId: article.articleId },
-        entries: [{ walletId, walletName, direction: definition.direction, economicType: definition.economicType, amount, component: kind, articleId: article.articleId, articleName: article.name, lineName: financeEntity.name, quantity: 1, unitPrice: amount, note }],
-      });
-    });
-    return this.snapshot(tenantId);
+    const article=await this.prisma.financeArticle.findFirst({where:{tenantId,systemKey:plan.systemKey,archivedAt:null}});
+    if(!article)throw new BadRequestException('Системная статья операции не найдена');
+    const data={total:amount,walletId,walletName,financeEntityType:entity.type,financeEntityId:entity.id,financeEntityName:entity.name,note,articleId:article.articleId};
+    return {data,entries:[{walletId,walletName,direction:plan.direction,economicType:plan.economicType,amount,component:kind,
+      articleId:article.articleId,articleName:article.name,lineName:entity.name,quantity:1,unitPrice:amount,note}]};
   }
 
-  async recordPayment(tenantId: string, body: unknown) {
-    const input = objectValue(body);
-    const source = sourceValue(input.source);
-    if (!source.type || !source.id) throw new BadRequestException('У оплаты отсутствует источник');
-    const requestedSettlement = validSettlement(input.settlement);
-    if (!requestedSettlement) throw new BadRequestException('У оплаты отсутствует расчёт');
-    const allocations = allocationsValue(input.allocations);
-    const requestedDepositAllocations = depositAllocationsValue(input.depositAllocations);
-    if (!allocations.length && !requestedDepositAllocations.length) throw new BadRequestException('Не выбран источник оплаты');
-    const cashAllocated = money(allocations.reduce((sum, entry) => sum + entry.amount, 0));
-    const depositAllocated = money(requestedDepositAllocations.reduce((sum, entry) => sum + entry.amount, 0));
-    const tips = Math.min(cashAllocated, money(input.tips));
-    const defaultService = money(cashAllocated - tips + depositAllocated);
-    const serviceAmount = money(input.serviceAmount == null ? defaultService : input.serviceAmount);
-    if (serviceAmount < 0 || (serviceAmount <= 0 && tips <= 0) || money(serviceAmount + tips) !== money(cashAllocated + depositAllocated)) {
-      throw new BadRequestException('Сумма оплаты не совпадает с распределением по источникам');
-    }
-    const cashServiceAmount = money(cashAllocated - tips);
-    const operationId = randomUUID();
-    const occurredAt = requiredOccurredAt(input.occurredAt);
-    await this.serializable(async (tx) => {
-      const condition = await resolvePersonPricePercent(tx, tenantId, input.person, occurredAt);
-      const settlement = canonicalSettlementInput(requestedSettlement, condition.percent);
-      const paid = Math.max(0, await this.serviceNet(tx, tenantId, source.type, source.id));
-      const due = Math.max(0, money(settlement.planTotal - paid));
-      if (serviceAmount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
-      const depositAllocations = await consumeDepositAllocations(tx, tenantId, requestedDepositAllocations, personKey(input.person), occurredAt);
-      await this.saveSettlementWith(tx, tenantId, source.type, source.id, settlement);
-      const components = splitAllocationComponents(allocations, cashServiceAmount, tips);
-      await this.createOperationWithEntries(tx, tenantId, {
-        operationId,
-        kind: 'payment',
-        source,
-        occurredAt,
-        data: {
-          workplace: text(input.workplace), person: clone(objectValue(input.person)), allocations, depositAllocations,
-          priceCondition: condition.source ? clone(condition.source) : null,
-          depositDiscount: depositDiscountForPayment(condition.source, settlement, serviceAmount, paid),
-          cashTotal: cashAllocated, cashServiceAmount, total: money(serviceAmount + tips), serviceAmount, tips, settlement,
-        },
-        entries: components.map((entry) => ({ ...entry, direction: 'IN', economicType: entry.component === 'tips' ? 'TIPS' : 'SERVICE_REVENUE' })),
-      });
-    });
+  async recordSpecialOperation(tenantId: string, body: unknown) {
+    await this.ensureDefaultArticles(tenantId);
+    const input=objectValue(body), kind=text(input.kind), occurredAt=requiredOccurredAt(input.occurredAt);
+    const operationId=randomUUID();
+    const { data, entries }=await this.prepareSpecialFinance(tenantId,input);
+    await this.serializable(tx=>this.createOperationWithEntries(tx,tenantId,{
+      operationId,kind,source:{type:'finance',id:operationId},occurredAt,data,entries,
+    }));
     return this.snapshot(tenantId);
   }
 
   async importRecordSettlement(tenantId: string, recordId: string, procedures: JsonObject[], tx: Prisma.TransactionClient) {
     // Actual work price and historical catalog price are independent input facts.
     if (!procedures.length || procedures.some(item => item.cost == null || item.cost === '')) return;
-    const settlement = this.calculateSettlement(procedures.map(item => ({ ...item, sourceType: 'procedure', sourceId: item.id })), 0);
+    const settlement = await this.calculateSettlement(procedures.map(item => ({ ...item, sourceType: 'procedure', sourceId: item.id })), 0);
     await this.saveSettlementWith(tx, tenantId, 'record', recordId, settlement);
   }
 
@@ -1229,34 +1048,27 @@ export class FinanceService {
 
   async importPayment(tenantId: string, input: JsonObject, targetId: string, tx: Prisma.TransactionClient) {
     const operationId = targetId || randomUUID();
-    const amount = Number(input.amount);
-    if (!Number.isFinite(amount) || amount <= 0) throw new BadRequestException('Сумма имеет неверный формат');
     const fromDeposit=input.paymentSource==='Депозит';
     if (!fromDeposit && !text(input.walletId)) throw new BadRequestException('Не указан кошелёк оплаты');
     const occurredAt = requiredOccurredAt(input.occurredAt);
     const source = input.recordId ? { type: 'record', id: text(input.recordId) } : { type: 'payment', id: operationId };
+    const requested=Array.isArray(input.allocations) && input.allocations.length
+      ? input.allocations : [{walletId:input.walletId,walletName:input.walletName,amount:input.amount}];
+    const allocations:JsonObject[]=[];
+    if(!fromDeposit)for(const item of requested){
+      const wallet=await this.resolveTransferredWallet(tenantId,{
+        walletId:text(item.walletId),wallet:text(item.wallet || item.walletName),
+      },tx);
+      allocations.push({walletId:wallet.id,walletName:wallet.name,amount:money(item.amount)});
+    }
+    const plan=await planProfessionalImportedFinance({mode:'payment',total:input.amount,tips:input.tips,fromDeposit,allocations});
+    const {total:amount,tips,serviceAmount}=plan;
     let depositAllocations: JsonObject[]=[];
     if(fromDeposit) {
       if(targetId && await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}}))throw new BadRequestException('Оплата депозитом уже выполнена. Есть зависимые данные.');
       const deposit=await this.resolveHistoricalDeposit(tenantId,{...input,personKey:input.person?.key},tx);
       depositAllocations=await consumeDepositAllocations(tx,tenantId,[{depositId:deposit.depositId,amount}],text(input.person?.key),occurredAt,true);
     }
-    const tips=money(input.tips);
-    if(tips>amount || fromDeposit && tips>0)throw new BadRequestException('Чаевые превышают сумму оплаты');
-    const serviceAmount=money(amount-tips);
-    const requested=Array.isArray(input.allocations) && input.allocations.length
-      ? input.allocations : [{walletId:input.walletId,walletName:input.walletName,amount}];
-    const allocations:JsonObject[]=[];
-    if(!fromDeposit)for(const item of requested){
-      const wallet=await this.resolveTransferredWallet(tenantId,{
-        walletId:text(item.walletId),wallet:text(item.wallet || item.walletName),
-      },tx);
-      const allocationAmount=money(item.amount);
-      if(allocationAmount<=0)throw new BadRequestException('Сумма по кошельку должна быть больше нуля');
-      allocations.push({walletId:wallet.id,walletName:wallet.name,amount:allocationAmount});
-    }
-    if(!fromDeposit && Math.abs(money(allocations.reduce((sum,item)=>sum+item.amount,0))-amount)>0.009)
-      throw new BadRequestException('Сумма по кошелькам не совпадает с общей суммой оплаты');
     // Invoice quotation is a historical source fact. It is NOT current
     // catalog pricing and must not be multiplied by split wallet movements.
     const sourceQuote = input.purpose && input.invoiceDate ? {
@@ -1271,16 +1083,8 @@ export class FinanceService {
       cashTotal: fromDeposit?0:amount,cashServiceAmount:fromDeposit?0:serviceAmount,
       total: amount,serviceAmount,tips,depositAllocations,
       ...(sourceQuote ? {sourceQuote} : {}) };
-    let tipsLeft=tips;
-    const entries:JsonObject[]=[];
-    for(let i=allocations.length-1;i>=0;i--){
-      const entry=allocations[i];
-      const tipAmount=Math.min(tipsLeft,entry.amount);
-      tipsLeft=money(tipsLeft-tipAmount);
-      const paidService=money(entry.amount-tipAmount);
-      if(paidService>0)entries.unshift({...entry,amount:paidService,component:'service',direction:'IN',economicType:'SERVICE_REVENUE'});
-      if(tipAmount>0)entries.push({...entry,amount:tipAmount,component:'tips',direction:'IN',economicType:'TIPS'});
-    }
+    const entries=plan.entries.map(entry=>({...entry,direction:'IN',
+      economicType:entry.component==='tips'?'TIPS':'SERVICE_REVENUE'}));
     const existing = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId } } });
     if (targetId && !existing && !fromDeposit) throw new NotFoundException('Перенесённая оплата не найдена');
     if (existing) {
@@ -1291,98 +1095,24 @@ export class FinanceService {
     return operationId;
   }
 
-  async recordRefund(tenantId: string, operationId: string, body: unknown) {
-    const id = text(operationId);
-    await this.serializable(async (tx) => {
-    const payment = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
-    if (!payment || payment.kind !== 'payment') throw new NotFoundException('Оплата не найдена');
-    if (payment.status === 'cancelled') throw new BadRequestException('Отменённую оплату вернуть нельзя');
-    const paymentData = objectValue(payment.data);
-    await assertDepositDiscountRefundAllowed(tx,tenantId,paymentData);
-    const refunds = await tx.financeOperation.findMany({ where: { tenantId, kind: 'refund', originalOperationId: id, status: 'completed' } });
-    const refundedTips = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).tips), 0));
-    const refundedService = money(refunds.reduce((sum, row) => sum + money(objectValue(row.data).serviceAmount), 0));
-    const tipsRemaining = Math.max(0, money(paymentData.tips - refundedTips));
-    const serviceRemaining = Math.max(0, money(paymentData.serviceAmount - refundedService));
-    const remaining = money(tipsRemaining + serviceRemaining);
-    if (remaining <= 0.009) throw new BadRequestException('Оплата уже возвращена полностью');
-    const input = objectValue(body);
-    const requested = Math.min(remaining, money(input.amount == null ? remaining : input.amount));
-    if (requested <= 0) throw new BadRequestException('Некорректная сумма возврата');
-    const serviceAmount = Math.min(requested, serviceRemaining);
-    const tips = Math.min(money(requested - serviceAmount), tipsRemaining);
-
-    const originalDeposits = depositAllocationsValue(paymentData.depositAllocations);
-    const restoredByDeposit = new Map<string, { amount: number; principalAmount: number; benefitAmount: number }>();
-    for (const refund of refunds) {
-      for (const allocation of depositAllocationsValue(objectValue(refund.data).depositAllocations)) {
-        const previous = restoredByDeposit.get(allocation.depositId) || { amount: 0, principalAmount: 0, benefitAmount: 0 };
-        restoredByDeposit.set(allocation.depositId, {
-          amount: money(previous.amount + allocation.amount),
-          principalAmount: money(previous.principalAmount + allocation.principalAmount),
-          benefitAmount: money(previous.benefitAmount + allocation.benefitAmount),
-        });
-      }
-    }
-    let depositLeft = serviceAmount;
-    const restoredDeposits: JsonObject[] = [];
-    for (const original of originalDeposits) {
-      const previous = restoredByDeposit.get(original.depositId) || { amount: 0, principalAmount: 0, benefitAmount: 0 };
-      const originalPrincipal = original.principalAmount;
-      const originalBenefit = original.benefitAmount;
-      const principalAvailable = Math.max(0, money(originalPrincipal - previous.principalAmount));
-      const benefitAvailable = Math.max(0, money(originalBenefit - previous.benefitAmount));
-      const available = money(principalAvailable + benefitAvailable);
-      const restore = Math.min(depositLeft, available);
-      const principalAmount = Math.min(restore, principalAvailable);
-      const benefitAmount = Math.min(money(restore - principalAmount), benefitAvailable);
-      if (restore > 0) restoredDeposits.push({ ...original, amount: restore, principalAmount, benefitAmount });
-      depositLeft = money(depositLeft - restore);
-      if (depositLeft <= 0.009) break;
-    }
-    const cashServiceAmount = money(depositLeft);
-    const cashRefund = money(cashServiceAmount + tips);
-    const walletId = text(input.walletId);
-    const walletName = text(input.walletName);
-    if (cashRefund > 0.009 && !walletId) throw new BadRequestException('Не выбран кошелёк возврата');
-    const refundId = randomUUID();
-    const occurredAt = requiredOccurredAt(input.occurredAt);
-      await restoreDepositAllocations(tx, tenantId, restoredDeposits, occurredAt);
-      await this.createOperationWithEntries(tx, tenantId, {
-        operationId: refundId,
-        kind: 'refund',
-        source: { type: payment.sourceType, id: payment.sourceId },
-        originalOperationId: payment.operationId,
-        occurredAt,
-        data: {
-          workplace: text(paymentData.workplace), person: clone(objectValue(paymentData.person)), walletId, walletName,
-          total: money(serviceAmount + tips), cashTotal: cashRefund, cashServiceAmount, serviceAmount, tips,
-          depositAllocations: restoredDeposits, reason: text(input.reason), settlement: clone(objectValue(paymentData.settlement)),
-          depositDiscount: depositDiscountForRefund(paymentData, serviceAmount, refundedService),
-        },
-        entries: [
-          ...(cashServiceAmount > 0 ? [{ walletId, walletName, amount: cashServiceAmount, component: 'service', direction: 'OUT', economicType: 'SERVICE_REFUND' }] : []),
-          ...(tips > 0 ? [{ walletId, walletName, amount: tips, component: 'tips', direction: 'OUT', economicType: 'TIPS_REFUND' }] : []),
-        ],
-      });
-    });
-    return this.snapshot(tenantId);
-  }
-
   async correctOperation(tenantId: string, operationId: string, body: unknown) {
     await this.ensureDefaultArticles(tenantId);
     const id = text(operationId);
     const current = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } }, include: { ledgerEntries: true } });
     if (!current) throw new NotFoundException('Операция не найдена');
-    if (current.sourceType === 'inventory-purchase-order') throw new BadRequestException('Оплата заказа изменяется только через заказ');
-    if (current.kind === 'cancel' || current.status === 'cancelled') throw new BadRequestException('Отменённую операцию корректировать нельзя');
     const related = await this.prisma.financeOperation.findFirst({ where: { tenantId, originalOperationId: current.operationId }, select: { operationId: true } });
-    if (related) throw new BadRequestException('Операцию со связанными возвратами или отменами сначала нужно привести в исходное состояние');
     const input = objectValue(body);
     const currentData = objectValue(current.data);
+    const depositLinked = current.kind === 'payment'
+      ? Boolean(await paymentDepositDiscountId(currentData) || depositAllocationsValue(currentData.depositAllocations).length || depositAllocationsValue(input.depositAllocations).length)
+      : current.kind === 'refund' && Boolean(objectValue(currentData.depositDiscount).depositId || depositAllocationsValue(currentData.depositAllocations).length);
+    await planProfessionalOperationChange({ mode:'correct', source:current.sourceType, kind:current.kind,
+      status:current.status, related:Boolean(related), depositLinked });
     const occurredAt = requiredOccurredAt(input.occurredAt ?? current.occurredAt);
     let nextData: JsonObject = {};
     let nextEntries: JsonObject[] = [];
+    let originalPaymentId = '';
+    let recheckFunds: ((tx: Prisma.TransactionClient) => Promise<boolean>) | null = null;
 
     if((current.kind==='manual-income'||current.kind==='manual-expense')&&(currentData.manualGroupId||currentData.manualArticleClass||input.canonicalArticleId||input.allocations!=null)){
       const direction=current.kind==='manual-income'?'IN':'OUT';
@@ -1448,88 +1178,48 @@ export class FinanceService {
         const original = originalArticles.get(line.articleId);
         return { walletId, walletName, direction, economicType: original?.economicType || article.economicType, amount: line.total, component: 'manual', articleId: article.articleId, articleName: text(objectValue(original?.data).articleName) || article.name, lineName: line.lineName, quantity: line.quantity, unitPrice: line.unitPrice, note };
       });
-    } else if ([...Object.keys(SPECIAL_FINANCE_DEFINITIONS), 'transfer'].includes(current.kind)) {
-      const amount = money(input.amount == null ? currentData.total : input.amount);
-      if (amount <= 0) throw new BadRequestException('Введите сумму операции');
-      const note = input.note == null ? text(currentData.note) : text(input.note);
-      if (current.kind === 'transfer') {
-        const fromWalletId = text(input.fromWalletId ?? currentData.fromWalletId);
-        const fromWalletName = text(input.fromWalletName ?? currentData.fromWalletName);
-        const toWalletId = text(input.toWalletId ?? currentData.toWalletId);
-        const toWalletName = text(input.toWalletName ?? currentData.toWalletName);
-        if (!fromWalletId || !toWalletId) throw new BadRequestException('Выберите оба кошелька');
-        if (fromWalletId === toWalletId) throw new BadRequestException('Для перевода нужны разные кошельки');
-        const article = await this.prisma.financeArticle.findFirst({ where: { tenantId, systemKey: 'TRANSFER', archivedAt: null } });
-        if (!article) throw new BadRequestException('Системная статья перевода не найдена');
-        nextData = { total: amount, fromWalletId, fromWalletName, toWalletId, toWalletName, note };
-        nextEntries = [
-          { walletId: fromWalletId, walletName: fromWalletName, direction: 'OUT', economicType: 'TRANSFER', amount, component: 'transfer-out', articleId: article.articleId, articleName: article.name, note },
-          { walletId: toWalletId, walletName: toWalletName, direction: 'IN', economicType: 'TRANSFER', amount, component: 'transfer-in', articleId: article.articleId, articleName: article.name, note },
-        ];
-      } else {
-        const definition = SPECIAL_FINANCE_DEFINITIONS[current.kind];
-        if (!definition) throw new BadRequestException('Неизвестный вид финансовой операции');
-        const walletId = text(input.walletId ?? currentData.walletId);
-        const walletName = text(input.walletName ?? currentData.walletName);
-        if (!walletId) throw new BadRequestException('Выберите кошелёк');
-        const financeEntity = await this.financeEntity(tenantId, definition.financeEntityType, text(input.financeEntityId ?? currentData.financeEntityId));
-        if (definition.financeEntityType === 'investment') {
-          if (!definition.roles?.includes(financeEntity.role as 'self' | 'raise' | 'external')) throw new BadRequestException('Операция не соответствует роли инвестиции');
-          await this.assertInvestmentRoleAllowed(tenantId, financeEntity.role);
-        }
-        const article = await this.prisma.financeArticle.findFirst({ where: { tenantId, systemKey: definition.systemKey, archivedAt: null } });
-        if (!article) throw new BadRequestException('Системная статья операции не найдена');
-        nextData = { total: amount, walletId, walletName, financeEntityType: financeEntity.type, financeEntityId: financeEntity.id, financeEntityName: financeEntity.name, note, articleId: article.articleId };
-        nextEntries = [{ walletId, walletName, direction: definition.direction, economicType: definition.economicType, amount, component: current.kind, articleId: article.articleId, articleName: article.name, lineName: financeEntity.name, quantity: 1, unitPrice: amount, note }];
-      }
+    } else if (!['payment','refund'].includes(current.kind)) {
+      ({ data:nextData, entries:nextEntries }=await this.prepareSpecialFinance(tenantId,{...input,kind:current.kind},currentData,true));
     } else if (current.kind === 'payment') {
-      const requestedDeposits = input.depositAllocations == null ? depositAllocationsValue(currentData.depositAllocations) : depositAllocationsValue(input.depositAllocations);
-      if (savedDepositDiscount(currentData) || depositAllocationsValue(currentData.depositAllocations).length || requestedDeposits.length) {
-        throw new BadRequestException('Оплату с депозитом нельзя корректировать напрямую. Отмените оплату и проведите её заново.');
-      }
-      const settlement = validSettlement(currentData.settlement);
+      const settlement = await validSettlement(currentData.settlement);
       if (!settlement) throw new BadRequestException('У оплаты отсутствует расчёт');
-      const allocations = input.allocations == null ? allocationsValue(currentData.allocations) : allocationsValue(input.allocations);
-      if (!allocations.length) throw new BadRequestException('Не выбран источник оплаты');
-      const cashAllocated = money(allocations.reduce((sum, entry) => sum + entry.amount, 0));
-      const tips = Math.min(cashAllocated, money(input.tips == null ? currentData.tips : input.tips));
-      const cashServiceAmount = money(cashAllocated - tips);
-      const serviceAmount = money(input.serviceAmount == null ? cashServiceAmount : input.serviceAmount);
-      if (serviceAmount < 0 || (serviceAmount <= 0 && tips <= 0) || money(serviceAmount + tips) !== cashAllocated) {
-        throw new BadRequestException('Сумма оплаты не совпадает с распределением по источникам');
-      }
+      const { allocations, cashAllocated, cashServiceAmount, serviceAmount, tips } = await planProfessionalPaymentFunding({
+        allocations:input.allocations ?? currentData.allocations, tips:input.tips ?? currentData.tips, serviceAmount:input.serviceAmount,
+      }, false);
       const otherPaid = await this.serviceNet(this.prisma, tenantId, current.sourceType, current.sourceId, current.operationId);
-      const due = Math.max(0, money(settlement.planTotal - otherPaid));
-      if (serviceAmount > due + 0.009) throw new BadRequestException('Оплата превышает остаток к оплате');
-      const prepayment=currentData.paymentTiming==='prepayment';
-      if(prepayment&&(tips>0||occurredAt.getTime()>Date.now()+60000))throw new BadRequestException('Некорректная дата или сумма предоплаты');
-      const components = splitAllocationComponents(allocations, cashServiceAmount, tips);
+      recheckFunds = async (tx) => await this.serviceNet(tx, tenantId, current.sourceType, current.sourceId, current.operationId) === otherPaid;
+      const { prepayment } = await planProfessionalOperationChange({ mode:'payment-correction', planTotal:settlement.planTotal,
+        otherPaid, serviceAmount, tips, occurredAt, prepayment:currentData.paymentTiming==='prepayment' });
+      const components = await planProfessionalCashComponents(allocations, cashServiceAmount, tips);
       nextData = {
         workplace: text(currentData.workplace), person: clone(objectValue(currentData.person)), allocations, depositAllocations: [],
         cashTotal: cashAllocated, cashServiceAmount, total: money(serviceAmount + tips), serviceAmount, tips, settlement,
         ...(currentData.paymentTiming?{paymentTiming:currentData.paymentTiming,visitDate:currentData.visitDate}:{}),
       };
       nextEntries = components.map((entry) => ({ ...entry, direction: 'IN', economicType: entry.component === 'tips' ? 'TIPS' : prepayment?'SERVICE_PREPAYMENT':'SERVICE_REVENUE' }));
-    } else if (current.kind === 'refund' && (objectValue(currentData.depositDiscount).depositId || depositAllocationsValue(currentData.depositAllocations).length)) {
-      throw new BadRequestException('Возврат со списанием депозита нельзя корректировать напрямую. Отмените возврат и проведите его заново.');
     } else if (current.kind === 'refund') {
       const paymentId = text(current.originalOperationId);
+      originalPaymentId = paymentId;
       const payment = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: paymentId } } });
       if (!payment || payment.kind !== 'payment') throw new NotFoundException('Исходная оплата не найдена');
       const paymentData = objectValue(payment.data);
       const siblings = await this.prisma.financeOperation.findMany({ where: { tenantId, kind: 'refund', originalOperationId: paymentId, status: 'completed', operationId: { not: current.operationId } } });
-      const refundedTips = money(siblings.reduce((sum, row) => sum + money(objectValue(row.data).tips), 0));
-      const refundedService = money(siblings.reduce((sum, row) => sum + money(objectValue(row.data).serviceAmount), 0));
-      const tipsRemaining = Math.max(0, money(paymentData.tips - refundedTips));
-      const serviceRemaining = Math.max(0, money(paymentData.serviceAmount - refundedService));
-      const remaining = money(tipsRemaining + serviceRemaining);
-      const requested = Math.min(remaining, money(input.amount == null ? currentData.total : input.amount));
-      if (requested <= 0) throw new BadRequestException('Некорректная сумма возврата');
-      const serviceAmount = Math.min(requested, serviceRemaining);
-      const tips = Math.min(money(requested - serviceAmount), tipsRemaining);
+      const revision = (rows: typeof siblings) => rows.map(row=>row.operationId+':'+row.updatedAt.toISOString()).sort().join('|');
+      const prior = revision(siblings);
+      recheckFunds = async (tx) => {
+        const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: paymentId } } });
+        if (!original || original.updatedAt.getTime() !== payment.updatedAt.getTime()) return false;
+        const rows = await tx.financeOperation.findMany({ where: { tenantId, kind:'refund', originalOperationId:paymentId,
+          status:'completed', operationId:{ not:current.operationId } } });
+        return revision(rows) === prior;
+      };
       const walletId = text(input.walletId ?? currentData.walletId);
       const walletName = text(input.walletName ?? currentData.walletName);
-      if (!walletId) throw new BadRequestException('Не выбран кошелёк возврата');
+      const { serviceAmount, tips } = await planProfessionalPaymentRefund(
+        { amount:input.amount ?? currentData.total, walletId },
+        { serviceAmount:paymentData.serviceAmount, tips:paymentData.tips },
+        siblings.map(row=>({ serviceAmount:objectValue(row.data).serviceAmount, tips:objectValue(row.data).tips })), true,
+      );
       const reason = input.reason == null ? text(currentData.reason) : text(input.reason);
       nextData = { workplace: text(paymentData.workplace), person: clone(objectValue(paymentData.person)), walletId, walletName, total: money(serviceAmount + tips), serviceAmount, tips, reason, settlement: clone(objectValue(paymentData.settlement)), ...(paymentData.paymentTiming==='prepayment'?{refundOfPrepayment:true}: {}) };
       nextEntries = [
@@ -1539,7 +1229,17 @@ export class FinanceService {
     } else {
       throw new BadRequestException('Для этой операции корректировка недоступна');
     }
-    await this.serializable(async (tx) => { await this.replaceOperationWithEntries(tx, tenantId, current, occurredAt, nextData, nextEntries); });
+    await this.serializable(async (tx) => {
+      if (originalPaymentId) await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${originalPaymentId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
+      const latest = await tx.financeOperation.findUnique({ where:{ tenantId_operationId:{ tenantId, operationId:id } } });
+      if (!latest || latest.updatedAt.getTime() !== current.updatedAt.getTime() ||
+          await tx.financeOperation.findFirst({ where:{ tenantId, originalOperationId:id }, select:{ operationId:true } }) ||
+          (recheckFunds && !await recheckFunds(tx))) {
+        throw new BadRequestException('Финансовая операция изменилась. Обновите список и повторите.');
+      }
+      await this.replaceOperationWithEntries(tx, tenantId, current, occurredAt, nextData, nextEntries);
+    });
     return this.snapshot(tenantId);
   }
 
@@ -1547,21 +1247,20 @@ export class FinanceService {
     const id = text(operationId);
     const input = objectValue(body);
     const occurredAt = requiredOccurredAt(input.occurredAt);
-    const original = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
-    if (!original) throw new NotFoundException('Операция не найдена');
-    if (original.sourceType === 'inventory-purchase-order') throw new BadRequestException('Оплату заказа нельзя отменять отдельно от заказа');
-    if (original.status === 'cancelled'&&input.wholeGroup!==true) return this.snapshot(tenantId);
-    if (original.kind === 'deposit-funding' || original.kind === 'deposit-withdrawal') {
-      throw new BadRequestException('Финансовый факт Депозита отменяется через сам Депозит, чтобы не разрушить его состояние.');
-    }
     await this.serializable(async (tx) => {
-      let targets = [original];
+      await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
+      const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
+      if (!original) throw new NotFoundException('Операция не найдена');
       const groupId=text(objectValue(original.data).manualGroupId);
-      if(input.wholeGroup===true&&groupId&&original.sourceType==='manual'){
+      const plan=await planProfessionalOperationChange({ mode:'cancel', source:original.sourceType, status:original.status,
+        kind:original.kind, wholeGroup:input.wholeGroup, groupPresent:Boolean(groupId) });
+      if (plan.noop) return;
+      let targets = original.status === 'cancelled' ? [] : [original];
+      if(plan.includeGroup){
         await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId+':'+groupId}))::text`;
         targets=await tx.financeOperation.findMany({where:{tenantId,sourceType:'manual',sourceId:groupId,kind:original.kind,status:'completed'}});
       }
-      if (original.kind === 'payment') {
+      if (plan.includeRefunds) {
         const refunds = await tx.financeOperation.findMany({ where: { tenantId, kind: 'refund', originalOperationId: original.operationId, status: 'completed' } });
         targets.push(...refunds);
       }
@@ -1665,9 +1364,12 @@ export class FinanceService {
       this.prisma.loyaltyDepositInstance.findMany({ where: { tenantId }, select: { depositId: true, terms: true } }),
     ]);
     const accountingByOperation = new Map<string, JsonObject[]>();
-    const discountIds = new Set(deposits.filter(row=>depositBenefitMode(row.terms)==='discount').map(row=>row.depositId));
-    for (const depositId of discountIds) {
-      const projection=depositDiscountAccounting(operations,depositId);
+    const discountDeposits = deposits.filter(row => depositBenefitMode(row.terms) === 'discount');
+    const plannedDeposits = await mapProfessionalDepositPlans(discountDeposits, async row => ({
+      depositId: row.depositId, ...(await planProfessionalDepositHistory(row, operations)),
+    }));
+    for (const { depositId, projection } of plannedDeposits) {
+      if (!projection) continue;
       for (const [operationId, entry] of projection.entries) {
         const items=accountingByOperation.get(operationId)||[];
         items.push(projection.complete?{...entry,confirmed:true}:{depositId,netAmount:entry.netAmount,confirmed:false});
@@ -1676,27 +1378,6 @@ export class FinanceService {
     }
     const originalById=new Map(operations.map(row=>[row.operationId,row]));
     const refundedBefore=new Map<string,number>();
-    const positionProjection=projectPositionMovements(operations,ledger);
-    const articleCatalog=financeArticleCatalog(articles);
-    const operationRows = operations.map((row) => {
-      const data=clone(objectValue(row.data));
-      if (row.kind==='payment' && !data.depositDiscount) data.depositDiscount=savedDepositDiscount(data);
-      if (row.kind==='refund' && row.originalOperationId) {
-        const original=originalById.get(row.originalOperationId);
-        const before=refundedBefore.get(row.originalOperationId)||0;
-        if (!data.depositDiscount && original) data.depositDiscount=depositDiscountForRefund(original.data,data.serviceAmount,before);
-        if (row.status==='completed') refundedBefore.set(row.originalOperationId,money(before+money(data.serviceAmount)));
-      }
-      if(positionProjection.has(row.operationId)){
-        const parts=positionProjection.get(row.operationId);
-        data.positionMovements=parts?detailDepositPositionComponents(parts,data,row.kind,accountingByOperation.get(row.operationId)||[]).map(part=>({...part,articleClass:financeArticleRoute(articleCatalog,part.route)})):null;
-      }
-      const accounting=accountingByOperation.get(row.operationId);
-      if (accounting?.length) data.depositAccounting=accounting;
-      return {operationId:row.operationId,kind:row.kind,status:row.status,source:{type:row.sourceType,id:row.sourceId},
-        originalOperationId:row.originalOperationId,occurredAt:row.occurredAt.toISOString(),recordedAt:row.createdAt.toISOString(),data};
-    });
-    const operationById = new Map(operations.map((operation) => [operation.id, operation.operationId]));
     const systemArticles = new Map(articles.filter(a => a.systemKey).map(a => [a.systemKey, a]));
     const operationByInternalId=new Map(operations.map(row=>[row.id,row]));
     // Resolve existing system facts without modifying the historical ledger or its amounts.
@@ -1707,7 +1388,37 @@ export class FinanceService {
       const article = systemArticles.get(key);
       return { articleId: article?.articleId || '', articleName: article?.name || '' };
     };
-    const ledgerRows = ledger.map((row) => ({
+    const [positionProjection,{catalog:articleCatalog,classified}]=await Promise.all([
+      planProfessionalPositionMovements(operations,ledger),
+      planArticleSnapshot(articles,ledger.map(row=>({...articleFor(row),economicType:row.economicType,direction:row.direction,
+        component:text(objectValue(row.data).component),registered:objectValue(row.data).articleClass,
+        operation:operationByInternalId.get(row.financeOperationId)||null}))),
+    ]);
+    const operationDrafts = operations.map((row) => {
+      const data=clone(objectValue(row.data));
+      const original=row.kind==='refund' && row.originalOperationId ? originalById.get(row.originalOperationId) : undefined;
+      const before=row.kind==='refund' && row.originalOperationId ? refundedBefore.get(row.originalOperationId)||0 : 0;
+      if(row.kind==='refund' && row.originalOperationId && row.status==='completed')
+        refundedBefore.set(row.originalOperationId,money(before+money(data.serviceAmount)));
+      return {row,data,original,before};
+    });
+    const operationRows=await mapProfessionalDepositPlans(operationDrafts,async ({row,data,original,before})=>{
+      if(!data.depositDiscount && row.kind==='payment')
+        data.depositDiscount=await planProfessionalDepositDiscountPayment(data.priceCondition,data.settlement,data.serviceAmount);
+      if(!data.depositDiscount && original)
+        data.depositDiscount=await planProfessionalDepositDiscountRefund(objectValue(original.data),data.serviceAmount,before);
+      if(positionProjection.has(row.operationId)){
+        const parts=positionProjection.get(row.operationId);
+        const detailed=parts?await planProfessionalDepositPositionDetails(parts,data,row.kind,accountingByOperation.get(row.operationId)||[]):null;
+        data.positionMovements=detailed?.map(part=>({...part,articleClass:articleIdentityForRoute(articleCatalog,part.route)}))??null;
+      }
+      const accounting=accountingByOperation.get(row.operationId);
+      if (accounting?.length) data.depositAccounting=accounting;
+      return {operationId:row.operationId,kind:row.kind,status:row.status,source:{type:row.sourceType,id:row.sourceId},
+        originalOperationId:row.originalOperationId,occurredAt:row.occurredAt.toISOString(),recordedAt:row.createdAt.toISOString(),data};
+    });
+    const operationById = new Map(operations.map((operation) => [operation.id, operation.operationId]));
+    const ledgerRows = ledger.map((row,index) => ({
       entryId: row.entryId,
       operationId: operationById.get(row.financeOperationId) || '',
       walletId: row.walletId,
@@ -1721,7 +1432,7 @@ export class FinanceService {
       component: text(objectValue(row.data).component),
       relatedOperationId: text(objectValue(row.data).relatedOperationId),
       ...articleFor(row),
-      articleClass: objectValue(row.data).articleClass?registeredFinanceArticle(articleCatalog,text(objectValue(row.data).articleClass.articleId),text(objectValue(row.data).articleClass.valueId)):classifyFinanceLedger({...articleFor(row),economicType:row.economicType,direction:row.direction,component:text(objectValue(row.data).component)},operationByInternalId.get(row.financeOperationId)||null,articles,articleCatalog),
+      articleClass: classified[index],
       ...(objectValue(row.data).positionIndex!=null?{positionIndex:objectValue(row.data).positionIndex,positionTotal:objectValue(row.data).positionTotal,positionQuantity:objectValue(row.data).positionQuantity,partial:objectValue(row.data).partial===true}:{}),
       lineName: text(objectValue(row.data).lineName),
       quantity: objectValue(row.data).quantity == null ? null : numberValue(objectValue(row.data).quantity),
