@@ -269,8 +269,10 @@ export class PaymentSettlementService {
           tx, tenantId, objectValue(record.person), record.loyaltyProgram,
           visitDatePriceMoment(record.date),
         );
+      } else if (standalone) {
+        condition = await resolvePersonPricePercent(tx, tenantId, {}, occurredAt);
       } else {
-        condition = await resolvePersonPricePercent(tx, tenantId, standalone ? {} : person, occurredAt);
+        condition = await resolvePersonPricePercent(tx, tenantId, person, occurredAt);
       }
       const settlement = await planProfessionalCanonicalSettlement(input.settlement, condition.percent);
       if (standalone && (!Array.isArray(settlement.items) || settlement.items.length!==saleItems.length ||
