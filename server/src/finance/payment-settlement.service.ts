@@ -198,7 +198,7 @@ export class PaymentSettlementService {
     const input = objectValue(body);
     const source = sourceValue(input.source);
     if (!source.type || !source.id) throw new BadRequestException('У оплаты отсутствует источник');
-    const person = clone(objectValue(input.person));
+    let person = clone(objectValue(input.person));
     const ownerKey = personKey(person);
     const { allocations, requestedDepositAllocations, personalAccountAmount, cashAllocated,
       depositAllocated, tips, cashServiceAmount, serviceAmount } = await planProfessionalPaymentFunding(input, Boolean(ownerKey));
@@ -208,7 +208,7 @@ export class PaymentSettlementService {
     const standalone=source.type==='standalone-sale';
     const saleItems: JsonObject[]=standalone && Array.isArray(input.saleItems)?input.saleItems.map(objectValue):[];
     if (standalone && (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(source.id)
-        || paymentTiming || ownerKey || tips || personalAccountAmount || depositAllocated || input.finalizeDebt
+        || paymentTiming || tips || personalAccountAmount || depositAllocated || input.finalizeDebt
         || !saleItems.length || saleItems.length>100 ||
         new Set(saleItems.map(item=>text(item.inventoryItemId))).size!==saleItems.length ||
         saleItems.some(item=>!text(item.inventoryItemId)||!text(item.unit)||typeof item.quantity!=='number'||
@@ -218,7 +218,7 @@ export class PaymentSettlementService {
     const operationId = standalone ? 'sale-'+source.id : randomUUID();
     const saleFingerprint=standalone ? createHash('sha256').update(JSON.stringify([
       saleItems.map(item=>[item.inventoryItemId,item.quantity,item.unit,item.unitPrice]),
-      allocations.map(item=>[item.walletId,item.amount]),text(input.workplace),
+      allocations.map(item=>[item.walletId,item.amount]),text(input.workplace),ownerKey,
     ])).digest('hex') : '';
     let remainingDue = 0;
     let fullyPaid = false;
@@ -235,6 +235,11 @@ export class PaymentSettlementService {
         }
         const workplace=await tx.workplace.findUnique({where:{tenantId_key:{tenantId,key:text(input.workplace)}}});
         if(!workplace||workplace.deletedAt)throw new BadRequestException('Выберите рабочее пространство.');
+        if(ownerKey){
+          const customer=await tx.person.findUnique({where:{tenantId_key:{tenantId,key:ownerKey}}});
+          if(!customer)throw new BadRequestException('Клиент не найден.');
+          person={...clone(objectValue(customer.data)),key:ownerKey};
+        }else person={};
       }
       let condition;
       let visitStart: Date | null = null;
@@ -265,7 +270,7 @@ export class PaymentSettlementService {
           visitDatePriceMoment(record.date),
         );
       } else {
-        condition = await resolvePersonPricePercent(tx, tenantId, person, occurredAt);
+        condition = await resolvePersonPricePercent(tx, tenantId, standalone ? {} : person, occurredAt);
       }
       const settlement = await planProfessionalCanonicalSettlement(input.settlement, condition.percent);
       if (standalone && (!Array.isArray(settlement.items) || settlement.items.length!==saleItems.length ||
@@ -289,7 +294,7 @@ export class PaymentSettlementService {
       if (standalone && (!fullyPaid || prepayment || serviceAmount<=0 || serviceAmount!==settlement.planTotal))
         throw new BadRequestException('Распределите всю сумму продажи по кошелькам.');
       if (standalone) await this.inventory.syncRecordSalesInTx(tx,tenantId,source.id,saleItems,{
-        standalone:true,workplaceKey:text(input.workplace),occurredAt:occurredAt.toISOString(),
+        standalone:true,workplaceKey:text(input.workplace),personKey:ownerKey,occurredAt:occurredAt.toISOString(),
       });
       const depositAllocations = await consumeDepositAllocations(
         tx, tenantId, requestedDepositAllocations, ownerKey,
@@ -428,7 +433,7 @@ export class PaymentSettlementService {
       if(refunds.length||serviceAmount!==money(paymentData.serviceAmount)||tips)
         throw new BadRequestException('Для продажи без записи доступен полный возврат с возвратом товаров.');
       await this.inventory.syncRecordSalesInTx(tx,tenantId,payment.sourceId,[],{
-        standalone:true,workplaceKey:text(paymentData.workplace),occurredAt:occurredAt.toISOString(),
+        standalone:true,workplaceKey:text(paymentData.workplace),personKey:ownerKey,occurredAt:occurredAt.toISOString(),
       });
     }
     const refundId = randomUUID();

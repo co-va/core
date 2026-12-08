@@ -42,8 +42,17 @@ test('sale and stock commit together, with no synthetic appointment',async()=>{
    assert.equal(await db.inventoryMovement.count({where:{tenantId,sourceId:id}}),0);};
  const insufficient=randomUUID();await tried(insufficient,payments.recordPayment(tenantId,input(insufficient,6)));
  const underpaid=randomUUID();await tried(underpaid,payments.recordPayment(tenantId,input(underpaid,2,1000)));
- const shot=input(saleId,2);
+ const clientKey='fixture-client';
+ await db.person.create({data:{tenantId,key:clientKey,data:{key:clientKey,name:'Тестовый клиент'}}});
+ const noClient=input(randomUUID(),1), anonymous=await payments.recordPayment(tenantId,noClient);
+ assert.equal(anonymous.payment.state,'paid');
+ assert.deepEqual(anonymous.financePatch.operation.data.person,{});
+ await payments.recordRefund(tenantId,anonymous.financePatch.operation.operationId,{amount:1000,walletId:'cash',walletName:'Касса',occurredAt:new Date().toISOString()});
+ const badClient=randomUUID();
+ await tried(badClient,payments.recordPayment(tenantId,{...input(badClient,1),person:{key:'unknown'}}));
+ const shot={...input(saleId,2),person:{key:clientKey,name:'Неверное имя из запроса'}};
  const paid=await payments.recordPayment(tenantId,shot);
+ assert.equal(paid.financePatch.operation.data.person.name,'Тестовый клиент');
  assert.equal(paid.payment.state,'paid');
  const receiptId=paid.financePatch.operation.operationId;
  const again=await payments.recordPayment(tenantId,shot);
