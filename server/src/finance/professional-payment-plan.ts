@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance' | 'article-classification' | 'deposit-display' | 'deposit-excel-policy', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance' | 'article-classification' | 'deposit-display' | 'deposit-excel-policy' | 'receipt-destinations', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -719,4 +719,23 @@ export async function planProfessionalExcelDepositRules(mode:'term'|'funding',ro
     initialAmount:num(row.initialAmount),toAdd,nominal:num(terms.amount),amountMode:safeKind(terms.amountMode)});
   if(!plan||!validMoney(plan.initialAmount))throw unavailable();
   return {initialAmount:plan.initialAmount};
+}
+
+export async function planProfessionalReceiptDestinations(amount: number, businessDay: string, eligible: boolean, programmes: Row[]) {
+  const sources = programmes.map((row,index) => {
+    const terms = obj(row.data), ref = 'd'+index;
+    return { ref,
+      status: (!text(terms.status) || terms.status === 'active') && !terms.archivedAt && terms.enabled !== false && !terms.depositId && !terms.person && !terms.personKey && text(terms.name) ? 'active' : 'other',
+      termMode: safeKind(terms.termMode), termStartDate: safeDay(terms.termStartDate),
+      termEndDate: safeDay(terms.termEndDate), amountMode: safeKind(terms.amountMode),
+      amount: num(terms.amount),
+    };
+  });
+  const result = await calculate('receipt-destinations',{amount,businessDay,eligible,programs:sources});
+  if (!result || typeof result.personalAccount !== 'boolean' || !Array.isArray(result.programRefs)) throw unavailable();
+  const byRef = new Map(sources.map((source,index)=>[source.ref,index]));
+  if (new Set(result.programRefs).size !== result.programRefs.length ||
+      result.programRefs.some((ref: unknown)=>typeof ref !== 'string'||!byRef.has(ref)) ||
+      (!eligible && (result.personalAccount||result.programRefs.length))) throw unavailable();
+  return { personalAccount:result.personalAccount, indexes:result.programRefs.map((ref: string)=>byRef.get(ref)!) as number[] };
 }

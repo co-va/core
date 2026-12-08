@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { NotificationModule } from '../notification/notification.module';
 import { PrismaService } from '../prisma.service';
 import { SaasAccessModule } from '../saas-access/saas-access.module';
+import { ReceiptCreditController } from './receipt-credit.controller';
 import { FinanceController } from './finance.controller';
 import { FinanceService } from './finance.service';
 import { InventoryModule } from '../inventory/inventory.module';
@@ -11,7 +12,7 @@ import { PersonalAccountFinanceService } from './personal-account-finance.servic
 
 @Module({
   imports: [AuthModule, forwardRef(() => NotificationModule), forwardRef(() => InventoryModule), SaasAccessModule],
-  controllers: [FinanceController],
+  controllers: [FinanceController, ReceiptCreditController],
   providers: [FinanceService, PaymentSettlementService, PersonalAccountFinanceService, PrismaService],
   exports: [FinanceService, PaymentSettlementService, PersonalAccountFinanceService],
 })
