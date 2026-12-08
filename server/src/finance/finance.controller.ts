@@ -49,6 +49,20 @@ export class FinanceController {
     return this.finance.snapshot(request.auth!.tenantId);
   }
 
+  @Get('payment-credits/:operationId')
+  paymentCreditTargets(@Req() request: AuthenticatedRequest, @Param('operationId') operationId: string) {
+    return this.finance.listPaymentCreditTargets(request.auth!.tenantId, operationId);
+  }
+
+  @Post('payment-credits/:operationId')
+  reassignPaymentCredit(
+    @Req() request: AuthenticatedRequest,
+    @Param('operationId') operationId: string,
+    @Body() body: unknown,
+  ) {
+    return this.finance.reassignPaymentCredit(request.auth!.tenantId, operationId, body);
+  }
+
   @Put('settlements/:sourceType/:sourceId')
   saveSettlement(
     @Req() request: AuthenticatedRequest,
