@@ -1421,9 +1421,10 @@ export class InventoryService {
   // Retried record writes become no-ops; quantity edits create only the delta.
   async syncRecordSalesInTx(
     tx: Tx, tenantId: string, recordId: string, products: AnyRecord[],
-    context: { personKey?: string; workplaceKey?: string } = {},
+    context: { personKey?: string; workplaceKey?: string; standalone?: boolean; occurredAt?: string } = {},
   ) {
-    const sourceType = 'record-sale';
+    let sourceType = 'record-sale';
+    if (context.standalone) sourceType = 'standalone-sale';
     const requested = (Array.isArray(products) ? products : []).filter(row => text(row?.inventoryItemId))
       .map(row => ({ inventoryItemId: text(row.inventoryItemId), quantity: row.quantity, unit: row.unit }));
     const previousScope = { tenantId, movement: { tenantId, sourceType, sourceId: recordId } };
@@ -1461,13 +1462,14 @@ export class InventoryService {
         (row.containerDelta != null && !Number.isSafeInteger(row.containerDelta))))
         throw new BadRequestException('Некорректный план складской части продажи.');
     }
-    const metadata = { sourceType, sourceId: recordId, recordId, personKey: text(context.personKey),
-      workplaceKey: text(context.workplaceKey) };
+    const metadata = { sourceType, sourceId: recordId, ...(context.standalone ? {} : { recordId }),
+      ...(context.occurredAt ? {occurredAt:context.occurredAt} : {}),
+      personKey: text(context.personKey), workplaceKey: text(context.workplaceKey) };
     if (plan.returns.length) await this.createMovementInTx(tx, tenantId, {
-      ...metadata, kind: 'RETURN', lines: plan.returns, note: 'Корректировка продажи по записи',
+      ...metadata, kind: 'RETURN', lines: plan.returns, note: context.standalone ? 'Возврат продажи' : 'Корректировка продажи по записи',
     }, { allowRecordSale: true });
     if (plan.sale.length) await this.createMovementInTx(tx, tenantId, {
-      ...metadata, kind: 'SALE', lines: plan.sale, note: 'Продажа по записи',
+      ...metadata, kind: 'SALE', lines: plan.sale, note: context.standalone ? 'Продажа' : 'Продажа по записи',
     }, { allowRecordSale: true });
   }
 
@@ -2089,7 +2091,7 @@ export class InventoryService {
     }
     if (text(raw.kind) === 'SUPPLIER_RETURN' && !options.allowSupplierReturn)
       throw new BadRequestException('Возврат поставщику оформляется только из полученного заказа.');
-    if (text(raw.sourceType) === 'record-sale' && !options.allowRecordSale) {
+    if (['record-sale','standalone-sale'].includes(text(raw.sourceType)) && !options.allowRecordSale) {
       throw new BadRequestException('Продажа из записи создаётся только при сохранении записи');
     }
     if (text(raw.sourceType) === 'record-consumption' && !options.allowRecordConsumption)

@@ -15,7 +15,7 @@ const validMoney = (value: unknown): value is number => typeof value === 'number
 const unavailable = () => new ServiceUnavailableException('Professional не подтвердил расчёт. Финансовая операция не записана.');
 const ENDPOINT = 'https://prof.va-tools.ru/api/professional/finance/payment-plan';
 
-async function calculate(intent: 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance' | 'article-classification' | 'deposit-display' | 'deposit-excel-policy', facts: unknown): Promise<Row | null> {
+async function calculate(intent: 'receipt-destinations' | 'funding' | 'refund' | 'discount-payment' | 'discount-refund' | 'price-condition' | 'deposit-expiry' | 'deposit-opening' | 'deposit-funding' | 'deposit-history' | 'personal-account' | 'settlement-execution' | 'personal-refund' | 'operation-change' | 'canonical-settlement' | 'manual-finance' | 'special-finance' | 'deposit-activity' | 'deposit-net-replay' | 'cash-components' | 'position-movements' | 'position-deposit-details' | 'reprice-settlement' | 'stored-settlement' | 'imported-finance' | 'article-classification' | 'deposit-display' | 'deposit-excel-policy', facts: unknown): Promise<Row | null> {
   const revision = createHash('sha256').update(JSON.stringify([intent, facts])).digest('hex');
   let response: Response;
   try {
@@ -719,4 +719,23 @@ export async function planProfessionalExcelDepositRules(mode:'term'|'funding',ro
     initialAmount:num(row.initialAmount),toAdd,nominal:num(terms.amount),amountMode:safeKind(terms.amountMode)});
   if(!plan||!validMoney(plan.initialAmount))throw unavailable();
   return {initialAmount:plan.initialAmount};
+}
+
+/** Send only anonymous references, date and numeric eligibility facts. */
+export async function planProfessionalReceiptDestinations(amount: number, businessDay: string, programs: Row[]) {
+  const enumerated = programs.map((program, index) => {
+    const day = (value: unknown) => /^\d{4}-\d{2}-\d{2}$/.test(text(value).slice(0, 10)) ? text(value).slice(0, 10) : '';
+    const mode = (value: unknown) => /^[a-z-]{1,30}$/.test(text(value).toLowerCase()) ? text(value).toLowerCase() : '';
+    return {
+      ref: 'd' + index,
+      status: ['', 'active'].includes(text(program.status)) && !text(program.archivedAt) ? 'active' : 'other',
+      termMode: mode(program.termMode), termStartDate: day(program.termStartDate), termEndDate: day(program.termEndDate),
+      amountMode: mode(program.amountMode) || 'fixed', amount: Math.max(0, num(program.amount)),
+    };
+  });
+  const plan = await calculate('receipt-destinations', { amount, businessDay, eligible: true, programs: enumerated });
+  const known = new Set(enumerated.map(({ ref }) => ref));
+  if (!plan || typeof plan.personalAccount !== 'boolean' || !Array.isArray(plan.programRefs) ||
+    !plan.programRefs.every(ref => typeof ref === 'string' && known.has(ref))) throw unavailable();
+  return { personalAccount: plan.personalAccount, indexes: new Set<number>(plan.programRefs.map(ref => Number(ref.slice(1)))) };
 }

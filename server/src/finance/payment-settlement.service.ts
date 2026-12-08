@@ -3,7 +3,7 @@ import { planProfessionalStock } from '../inventory/professional-record-stock-pl
 import { readProfessionalRecordStockFacts } from '../inventory/professional-record-stock-facts';
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
 import {
   consumeDepositAllocations,
@@ -198,17 +198,49 @@ export class PaymentSettlementService {
     const input = objectValue(body);
     const source = sourceValue(input.source);
     if (!source.type || !source.id) throw new BadRequestException('У оплаты отсутствует источник');
-    const person = clone(objectValue(input.person));
+    let person = clone(objectValue(input.person));
     const ownerKey = personKey(person);
     const { allocations, requestedDepositAllocations, personalAccountAmount, cashAllocated,
       depositAllocated, tips, cashServiceAmount, serviceAmount } = await planProfessionalPaymentFunding(input, Boolean(ownerKey));
 
     const occurredAt = requiredOccurredAt(input.occurredAt);
     const paymentTiming=text(input.paymentTiming);
-    const operationId = randomUUID();
+    const standalone=source.type==='standalone-sale';
+    const saleItems: JsonObject[]=standalone && Array.isArray(input.saleItems)?input.saleItems.map(objectValue):[];
+    if (standalone && (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(source.id)
+        || paymentTiming || tips || personalAccountAmount || depositAllocated || input.finalizeDebt
+        || !saleItems.length || saleItems.length>100 ||
+        new Set(saleItems.map(item=>text(item.inventoryItemId))).size!==saleItems.length ||
+        saleItems.some(item=>!text(item.inventoryItemId)||!text(item.unit)||typeof item.quantity!=='number'||
+          !Number.isFinite(item.quantity)||item.quantity<=0||typeof item.unitPrice!=='number'||
+          !Number.isFinite(item.unitPrice)||item.unitPrice<0)))
+      throw new BadRequestException('Некорректный состав продажи.');
+    const operationId = standalone ? 'sale-'+source.id : randomUUID();
+    const saleFingerprint=standalone ? createHash('sha256').update(JSON.stringify([
+      saleItems.map(item=>[item.inventoryItemId,item.quantity,item.unit,item.unitPrice]),
+      allocations.map(item=>[item.walletId,item.amount]),text(input.workplace),ownerKey,
+    ])).digest('hex') : '';
     let remainingDue = 0;
     let fullyPaid = false;
     await this.serializable(async (tx) => {
+      if (standalone) {
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId+':sale:'+source.id}))::text`;
+        const previous=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}});
+        if(previous){
+          if(previous.sourceType!==source.type||previous.sourceId!==source.id||previous.status!=='completed'||
+              objectValue(previous.data).saleFingerprint!==saleFingerprint)
+            throw new ConflictException('Продажа уже сохранена с другими данными. Не принимайте оплату повторно.');
+          fullyPaid=true;
+          return;
+        }
+        const workplace=await tx.workplace.findUnique({where:{tenantId_key:{tenantId,key:text(input.workplace)}}});
+        if(!workplace||workplace.deletedAt)throw new BadRequestException('Выберите рабочее пространство.');
+        if(ownerKey){
+          const customer=await tx.person.findUnique({where:{tenantId_key:{tenantId,key:ownerKey}}});
+          if(!customer)throw new BadRequestException('Клиент не найден.');
+          person={...clone(objectValue(customer.data)),key:ownerKey};
+        }else person={};
+      }
       let condition;
       let visitStart: Date | null = null;
       let recordUnavailable = false;
@@ -237,10 +269,16 @@ export class PaymentSettlementService {
           tx, tenantId, objectValue(record.person), record.loyaltyProgram,
           visitDatePriceMoment(record.date),
         );
+      } else if (standalone) {
+        condition = await resolvePersonPricePercent(tx, tenantId, {}, occurredAt);
       } else {
         condition = await resolvePersonPricePercent(tx, tenantId, person, occurredAt);
       }
       const settlement = await planProfessionalCanonicalSettlement(input.settlement, condition.percent);
+      if (standalone && (!Array.isArray(settlement.items) || settlement.items.length!==saleItems.length ||
+        saleItems.some(sale=>!settlement.items.some((row:JsonObject)=>row.sourceType==='product'&&
+          row.sourceId===sale.inventoryItemId&&money(row.planAmount)===money(sale.unitPrice*sale.quantity)))))
+        throw new BadRequestException('Позиции продажи не совпадают с расчётом.');
       const paid = await this.serviceNet(tx, tenantId, source);
       const account = personalAccountAmount > 0 ? await personalAccountPaymentFacts(tx, tenantId, ownerKey) : null;
       const plan = await planProfessionalSettlementExecution({
@@ -255,6 +293,11 @@ export class PaymentSettlementService {
       const canonicalPersonKey = account?.personKey || ownerKey;
       remainingDue = plan.remainingDue;
       fullyPaid = plan.fullyPaid;
+      if (standalone && (!fullyPaid || prepayment || serviceAmount<=0 || serviceAmount!==settlement.planTotal))
+        throw new BadRequestException('Распределите всю сумму продажи по кошелькам.');
+      if (standalone) await this.inventory.syncRecordSalesInTx(tx,tenantId,source.id,saleItems,{
+        standalone:true,workplaceKey:text(input.workplace),personKey:ownerKey,occurredAt:occurredAt.toISOString(),
+      });
       const depositAllocations = await consumeDepositAllocations(
         tx, tenantId, requestedDepositAllocations, ownerKey,
         // Keep the actual money-operation date separate from the visit date.
@@ -300,6 +343,7 @@ export class PaymentSettlementService {
           workplace: text(input.workplace),
           person: { ...person, ...(canonicalPersonKey ? { key: canonicalPersonKey } : {}) },
           allocations,
+          ...(standalone?{saleFingerprint,saleItems}:{}),
           depositAllocations,
           personalAccountAmount,
           priceCondition: condition.source ? clone(condition.source) : null,
@@ -331,7 +375,7 @@ export class PaymentSettlementService {
           data: { settlement, workplace: text(input.workplace), paymentOperationId: operationId },
         });
       }
-    },source.type==='record'?12000:undefined);
+    },(source.type==='record'||standalone)?12000:undefined);
 
     const [operation, settlementRow] = await Promise.all([
       this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId } } }),
@@ -387,9 +431,16 @@ export class PaymentSettlementService {
     const walletId = text(input.walletId);
     const walletName = text(input.walletName);
     const occurredAt = requiredOccurredAt(input.occurredAt);
-    const refundId = randomUUID();
     const person = clone(objectValue(paymentData.person));
     const ownerKey = personKey(person);
+    if(payment.sourceType==='standalone-sale'){
+      if(refunds.length||serviceAmount!==money(paymentData.serviceAmount)||tips)
+        throw new BadRequestException('Для продажи без записи доступен полный возврат с возвратом товаров.');
+      await this.inventory.syncRecordSalesInTx(tx,tenantId,payment.sourceId,[],{
+        standalone:true,workplaceKey:text(paymentData.workplace),personKey:ownerKey,occurredAt:occurredAt.toISOString(),
+      });
+    }
+    const refundId = randomUUID();
 
       await restoreDepositAllocations(tx, tenantId, restoredDeposits, occurredAt);
       if (personalAccountRestored > 0) {

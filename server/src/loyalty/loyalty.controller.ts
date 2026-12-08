@@ -1,9 +1,10 @@
-import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { NotificationEventService } from '../notification/notification-event.service';
 import { DepositService } from './deposit.service';
 import { PersonalAccountService } from './personal-account.service';
+import { SaasAccessService } from '../saas-access/saas-access.service';
 
 type AuthenticatedRequest = Request & {
   auth?: { platformAccountId: string; tenantId: string; role: string };
@@ -26,6 +27,7 @@ export class LoyaltyController {
     private readonly deposits: DepositService,
     private readonly personalAccounts: PersonalAccountService,
     private readonly notifications: NotificationEventService,
+    private readonly saas: SaasAccessService,
   ) {}
 
   private async notifyLoyalty(tenantId: string, resultValue: unknown) {
@@ -71,6 +73,15 @@ export class LoyaltyController {
     @Query('at') at = '',
   ) {
     return this.deposits.list(request.auth!.tenantId, personKey, at);
+  }
+
+  @Post('deposits/assign')
+  async assignDeposit(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
+    const tenantId = request.auth!.tenantId;
+    if ((await this.saas.resolveCapability(tenantId, 'loyalty.deposit.access')).enabled !== true) {
+      throw new ForbiddenException('Депозитные программы недоступны');
+    }
+    return this.deposits.assign(tenantId, body);
   }
 
   @Post('deposits/fund')

@@ -8,9 +8,10 @@ import { LoyaltyController } from './loyalty.controller';
 import { DepositExcelService } from './deposit-excel.service';
 import { DepositExcelController } from './deposit-excel.controller';
 import { PersonalAccountService } from './personal-account.service';
+import { SaasAccessModule } from '../saas-access/saas-access.module';
 
 @Module({
-  imports: [AuthModule, FinanceModule, NotificationModule],
+  imports: [AuthModule, FinanceModule, NotificationModule, SaasAccessModule],
   controllers: [LoyaltyController, DepositExcelController],
   providers: [DepositService, DepositExcelService, PersonalAccountService, PrismaService],
   exports: [DepositService, PersonalAccountService],

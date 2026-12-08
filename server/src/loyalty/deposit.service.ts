@@ -6,8 +6,10 @@ import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
 import {
   depositBenefitMode,
+  depositBenefitRate,
   expireDepositInstances,
 } from './deposit-state';
+import { resolvePersonPricePercent } from './price-condition';
 
 type JsonObject = Record<string, any>;
 type DepositRow = {
@@ -143,6 +145,7 @@ export class DepositService {
   }
 
   private async dto(row: DepositRow, operations: any[], asOf: Date | null = null) {
+    if (row.status === 'pending') return this.pendingAssignmentDto(row, asOf);
     // Older Core versions irreversibly wrote zero balances at expiry.
     // Rebuild their displayed remainder from the canonical operation journal;
     // new expirations leave stored balances untouched.
@@ -214,7 +217,135 @@ export class DepositService {
     return this.dto(row as DepositRow, await this.operations(tenantId));
   }
 
+  private async selectableProgram(tx: Prisma.TransactionClient, tenantId: string, programId: string) {
+    const row = await tx.loyaltyDepositProgram.findUnique({
+      where: { tenantId_programId: { tenantId, programId } },
+      select: { data: true },
+    });
+    const program = objectValue(row?.data);
+    if (!row || text(program.archivedAt) || !['active', ''].includes(text(program.status))) {
+      throw new BadRequestException('Депозитная программа сейчас недоступна для оформления');
+    }
+    return program;
+  }
+
+  private pendingAssignmentDto(row: DepositRow, asOf: Date | null = null) {
+    const terms = objectValue(row.terms);
+    const presentation = objectValue(terms.presentation);
+    return {
+      depositId: row.depositId,
+      programId: row.programId,
+      programName: row.programName,
+      person: objectValue(row.person),
+      terms,
+      cardSequence: Math.max(0, Math.trunc(numberValue(terms.cardSequence))),
+      visibleToPersonOverride: typeof presentation.visibleToPerson === 'boolean' ? presentation.visibleToPerson : null,
+      fundedAmount: 0,
+      principalBalance: 0,
+      benefitBalance: 0,
+      balance: 0,
+      refundableAmount: 0,
+      conditionalBenefit: false,
+      realBalance: 0,
+      conditionalBenefitBalance: 0,
+      accountingComplete: true,
+      conditionalWrittenOff: 0,
+      expiredUnusedAmount: 0,
+      ...(asOf ? { availableAt: 0 } : {}),
+      benefitMode: depositBenefitMode(terms),
+      discountPercent: 0,
+      status: 'pending',
+      assignedAt: row.createdAt.toISOString(),
+      canRefund: false,
+      fundedAt: '',
+      fundingOperationId: '',
+      history: [],
+    };
+  }
+
+  async assign(tenantId: string, body: unknown) {
+    const input = objectValue(body);
+    const personKey = text(input.personKey);
+    const programId = text(input.programId);
+    if (!personKey || !programId) throw new BadRequestException('Выберите клиента и депозитную программу');
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const assignment = await this.prisma.$transaction(async tx => {
+          const [program, person, assignments] = await Promise.all([
+            this.selectableProgram(tx, tenantId, programId),
+            tx.person.findUnique({ where: { tenantId_key: { tenantId, key: personKey } }, select: { data: true } }),
+            tx.loyaltyDepositInstance.findMany({ where: { tenantId, personKey, status: { in: ['active', 'pending'] } } }),
+          ]);
+          if (!person) throw new NotFoundException('Клиент не найден');
+          const now = new Date();
+          const today = now.toISOString().slice(0, 10);
+          const validExisting = assignments.filter(row => {
+            const terms = objectValue(row.terms);
+            return !['dated', 'fixed'].includes(text(terms.termMode))
+              || !text(terms.termEndDate) || text(terms.termEndDate).slice(0, 10) >= today;
+          });
+          const same = validExisting.find(row => row.programId === programId);
+          if (same) return same;
+          const client = objectValue(person.data);
+          const incomingPercent = depositBenefitMode(program) === 'discount' ? depositBenefitRate(program) : 0;
+          if (incomingPercent > 0) {
+            // Reserve at most one overlapping percentage program, whether it
+            // has been funded or only assigned. Neither personal pricing nor
+            // the active Deposit planner treats a pending row as a benefit.
+            const bounds = (terms: JsonObject): [string, string] => {
+              if (!['dated','fixed'].includes(text(terms.termMode))) return [today, '9999-12-31'];
+              const start = text(terms.termStartDate).slice(0, 10);
+              return [start > today ? start : today, text(terms.termEndDate).slice(0, 10) || '9999-12-31'];
+            };
+            const [from, to] = bounds(program);
+            if (validExisting.some(row => {
+              const terms = objectValue(row.terms);
+              const [oldFrom, oldTo] = bounds(terms);
+              return depositBenefitMode(terms) === 'discount' && depositBenefitRate(terms) > 0
+                && from <= oldTo && oldFrom <= to;
+            })) throw new BadRequestException('На этот срок клиенту уже присвоена программа с процентной скидкой');
+          }
+          const existingCards = await tx.loyaltyDepositInstance.findMany({
+            where: { tenantId, programId }, select: { terms: true },
+          });
+          const cardSequence = existingCards.reduce((max, row) =>
+            Math.max(max, Math.trunc(numberValue(objectValue(row.terms).cardSequence))), 0) + 1;
+          const id = randomUUID();
+          return tx.loyaltyDepositInstance.create({ data: {
+            id, tenantId, depositId: id, programId, programName: text(program.name) || 'Депозит',
+            personKey,
+            person: { key: personKey, name: text(client.name), surname: text(client.surname), uei: text(client.uei) },
+            terms: { ...clone(program), cardSequence } as Prisma.InputJsonValue,
+            initialAmount: 0, principalBalance: 0, benefitBalance: 0, balance: 0,
+            status: 'pending',
+            // This required physical timestamp is not presented as funding
+            // while status is pending. The first receipt replaces it.
+            fundedAt: now, fundingOperationId: '',
+          } });
+        }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+        return assignment.status === 'pending'
+          ? this.pendingAssignmentDto(assignment)
+          : { depositId: assignment.depositId, programId: assignment.programId, status: 'active' };
+      } catch (error) {
+        if ((error as { code?: string })?.code !== 'P2034' || attempt === 2) throw error;
+      }
+    }
+    throw new BadRequestException('Не удалось присвоить программу');
+  }
+
   async fund(tenantId: string, body: unknown) {
+    const input = objectValue(body);
+    const person = objectValue(input.person);
+    const personKey = text(person.key ?? person.personKey ?? person.id);
+    const programId = text(input.programId);
+    if (personKey && programId) {
+      const assignment = await this.prisma.loyaltyDepositInstance.findFirst({
+        where: { tenantId, personKey, programId, status: 'pending' },
+        orderBy: { createdAt: 'desc' },
+        select: { depositId: true },
+      });
+      if (assignment) return this.fundExisting(tenantId, assignment.depositId, body);
+    }
     const result = await this.finance.recordDepositFunding(tenantId, body);
     const depositId = text(objectValue(result).depositId);
     if (!depositId) throw new NotFoundException('Созданный депозит не найден');
@@ -301,8 +432,23 @@ export class DepositService {
         where: { tenantId_depositId: { tenantId, depositId: id } },
       }) as DepositRow | null;
       if (!row) throw new NotFoundException('Депозит не найден');
-      const funding = await planProfessionalDepositFunding('add', row, { contribution:amount, occurredAt });
-      await tx.loyaltyDepositInstance.update({ where: { id: row.id }, data: funding });
+      const isFirstFunding = row.status === 'pending';
+      if (isFirstFunding) {
+        await this.selectableProgram(tx, tenantId, row.programId);
+        if (occurredAt.toISOString().slice(0, 10) < row.createdAt.toISOString().slice(0, 10)) {
+          throw new BadRequestException('Дата внесения не может быть раньше назначения программы');
+        }
+        const percent = depositBenefitMode(row.terms) === 'discount' ? depositBenefitRate(row.terms) : 0;
+        await resolvePersonPricePercent(tx, tenantId, row.person, occurredAt, percent > 0 ? [{
+          type: 'program', programType: 'deposit', programId: row.programId, name: row.programName, percent,
+        }] : []);
+      }
+      const funding = await planProfessionalDepositFunding('add', isFirstFunding
+        ? { ...row, status: 'active' } : row, { contribution:amount, occurredAt });
+      await tx.loyaltyDepositInstance.update({
+        where: { id: row.id },
+        data: isFirstFunding ? { ...funding, status: 'active', fundedAt: occurredAt, fundingOperationId: operationId } : funding,
+      });
       await this.createFundingOperation(tx, tenantId, row, operationId, amount, walletId, walletName, occurredAt);
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
@@ -316,6 +462,9 @@ export class DepositService {
     });
     if (!operation || operation.kind !== 'deposit-funding' || operation.sourceType !== 'deposit' || operation.sourceId !== depositId) {
       throw new NotFoundException('Внесение не найдено');
+    }
+    if (text(objectValue(objectValue(operation.data).receiptCredit).recordId)) {
+      throw new BadRequestException('Измените перенесённую предоплату через исходный платёж записи');
     }
     return operation;
   }
@@ -453,6 +602,13 @@ export class DepositService {
     });
     if (!row) return;
 
+    const funding = await tx.financeOperation.findMany({
+      where: { tenantId, sourceType: 'deposit', sourceId: id, kind: 'deposit-funding' },
+      select: { data: true },
+    });
+    if (funding.some(entry => text(objectValue(objectValue(entry.data).receiptCredit).recordId))) {
+      throw new BadRequestException('Сначала отмените перенос предоплаты в исходной записи');
+    }
     const operations = await tx.financeOperation.findMany({
       where: { tenantId, kind: { in: ['payment', 'refund'] } },
       orderBy: [{ occurredAt: 'asc' }, { createdAt: 'asc' }],
