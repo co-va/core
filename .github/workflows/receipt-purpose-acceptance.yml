@@ -32,7 +32,7 @@ jobs:
           node --test scripts/ci/{deposit-advance,payment-credit-command,payment-credit-route,payment-credit-targets}-smoke.mjs
       - name: Compile Core
         run: |
-          npm ci --prefix server
+          npm install --prefix server
           (cd server && npm run prisma:generate && npm run build)
       - name: Credit existing receipts against isolated PostgreSQL
         run: |
