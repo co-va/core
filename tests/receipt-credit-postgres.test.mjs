@@ -116,6 +116,7 @@ test('Core persistence and Professional payment client preserve every wallet arr
           if(typeof path==='string' && path.startsWith('/api/professional/finance/payment-credits/')) {
             return nativeFetch(proUrl+path.replace('/api/professional',''),opts);
           }
+          if (path === 'https://prof.va-tools.ru/api/professional/finance/payment-plan') return nativeFetch(path,opts); // Intercepted by the isolated planner bootstrap.
           throw new Error('Tests may not open external URLs');
         };
         const {paymentCreditChoices,savePaymentCredit}=await importProfessional('core/payment/receipt-credit-client.js');

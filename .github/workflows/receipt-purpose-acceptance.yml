@@ -1,0 +1,49 @@
+name: Receipt purpose acceptance
+on:
+  push:
+    branches: [candidate/receipt-purpose-wallet-rows-dec08]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  isolated-receipt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Fetch and verify exact Professional candidate
+        run: |
+          set -euo pipefail
+          PRO="$RUNNER_TEMP/professional-receipt"
+          echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$PRO" >> "$GITHUB_ENV"
+          git init -q "$PRO"
+          git -C "$PRO" fetch --no-tags --depth=1 https://github.com/co-va/professional.git b29fa11041561bddedbb12edcbd86bb9e804c5b2
+          git -C "$PRO" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$PRO" rev-parse HEAD)" = "b29fa11041561bddedbb12edcbd86bb9e804c5b2"
+          cd "$PRO"
+          npm install --no-save --no-package-lock esbuild@0.25.12
+          node scripts/build-web.mjs
+          node scripts/ci/record-payment-selection-smoke.mjs
+          node --test scripts/ci/{deposit-advance,payment-credit-command,payment-credit-route,payment-credit-targets}-smoke.mjs
+      - name: Compile Core
+        run: |
+          npm ci --prefix server
+          (cd server && npm run prisma:generate && npm run build)
+      - name: Credit existing receipts against isolated PostgreSQL
+        run: |
+          set -euo pipefail
+          compose=(docker compose -p receipt_purpose_acceptance -f docker-compose.staging.yml)
+          "${compose[@]}" up -d db
+          trap '"${compose[@]}" down -v' EXIT
+          for n in {1..30}; do
+            if "${compose[@]}" exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
+          (cd server && npx prisma migrate deploy)
+          node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/receipt-credit-postgres.test.mjs
