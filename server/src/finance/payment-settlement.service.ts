@@ -429,6 +429,8 @@ export class PaymentSettlementService {
     const walletId = text(input.walletId);
     const walletName = text(input.walletName);
     const occurredAt = requiredOccurredAt(input.occurredAt);
+    const person = clone(objectValue(paymentData.person));
+    const ownerKey = personKey(person);
     if(payment.sourceType==='standalone-sale'){
       if(refunds.length||serviceAmount!==money(paymentData.serviceAmount)||tips)
         throw new BadRequestException('Для продажи без записи доступен полный возврат с возвратом товаров.');
@@ -437,8 +439,6 @@ export class PaymentSettlementService {
       });
     }
     const refundId = randomUUID();
-    const person = clone(objectValue(paymentData.person));
-    const ownerKey = personKey(person);
 
       await restoreDepositAllocations(tx, tenantId, restoredDeposits, occurredAt);
       if (personalAccountRestored > 0) {
