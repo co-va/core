@@ -26,7 +26,7 @@ test('sale and stock commit together, with no synthetic appointment',async()=>{
  const profile=await db.profile.create({data:{tenantId,platformAccountId:account.id,key:'profile',
    phones:[],telegrams:[],emails:[],customProfessions:[]}});
  await db.workplace.create({data:{tenantId,profileId:profile.id,key:workplace,name:'Synthetic studio',links:[]}});
- await db.businessAuxiliaryState.create({data:{tenantId,data:{wallets:[{id:'cash',name:'Касса'}]}}});
+ await db.businessAuxiliaryState.create({data:{tenantId,data:{wallets:[{id:'cash',name:'Касса'},{id:'card',name:'Карта'}]}}});
  await db.inventoryItem.create({data:{tenantId,itemId,name:'Товар',position:1,unit:'шт.',canSell:true,saleUnit:'шт.',salePrice:1000,saleQuantity:1}});
  await db.$transaction(tx=>inv.createMovementInTx(tx,tenantId,{kind:'RECEIPT',occurredAt:new Date(Date.now()-86400000).toISOString(),
    lines:[{itemId,quantity:3,unitCost:500}]}),{timeout:30000});
@@ -40,7 +40,9 @@ test('sale and stock commit together, with no synthetic appointment',async()=>{
  const tried=async(id,job)=>{await assert.rejects(job);
    assert.equal(await db.financeOperation.count({where:{tenantId,sourceId:id}}),0);
    assert.equal(await db.inventoryMovement.count({where:{tenantId,sourceId:id}}),0);};
- const insufficient=randomUUID();await tried(insufficient,payments.recordPayment(tenantId,input(insufficient,6)));
+ const invalidItemId=randomUUID();const invalidItemSale=input(invalidItemId,1);
+ invalidItemSale.saleItems[0].inventoryItemId='unknown-product';
+ await tried(invalidItemId,payments.recordPayment(tenantId,invalidItemSale));
  const underpaid=randomUUID();await tried(underpaid,payments.recordPayment(tenantId,input(underpaid,2,1000)));
  const clientKey='fixture-client';
  await db.person.create({data:{tenantId,key:clientKey,data:{key:clientKey,name:'Тестовый клиент'}}});
@@ -50,7 +52,8 @@ test('sale and stock commit together, with no synthetic appointment',async()=>{
  await payments.recordRefund(tenantId,anonymous.financePatch.operation.operationId,{amount:1000,walletId:'cash',walletName:'Касса',occurredAt:new Date().toISOString()});
  const badClient=randomUUID();
  await tried(badClient,payments.recordPayment(tenantId,{...input(badClient,1),person:{key:'unknown'}}));
- const shot={...input(saleId,2),person:{key:clientKey,name:'Неверное имя из запроса'}};
+ const shot={...input(saleId,2),person:{key:clientKey,name:'Неверное имя из запроса'},
+   allocations:[{walletId:'cash',walletName:'Касса',amount:800},{walletId:'card',walletName:'Карта',amount:1200}]};
  const paid=await payments.recordPayment(tenantId,shot);
  assert.equal(paid.financePatch.operation.data.person.name,'Тестовый клиент');
  assert.equal(paid.payment.state,'paid');
@@ -59,6 +62,8 @@ test('sale and stock commit together, with no synthetic appointment',async()=>{
  assert.equal(again.financePatch.operation.operationId,receiptId);
  assert.equal(await db.record.count({where:{tenantId}}),0);
  assert.equal(await db.financeOperation.count({where:{tenantId,sourceId:saleId,kind:'payment'}}),1);
+ const walletRows=await db.financeLedgerEntry.findMany({where:{tenantId,sourceType:'standalone-sale',sourceId:saleId},orderBy:{walletId:'asc'}});
+ assert.deepEqual(walletRows.map(row=>[row.walletId,Number(row.amount)]),[['card',1200],['cash',800]]);
  const movements=async()=>db.inventoryMovement.findMany({where:{tenantId,sourceType:'standalone-sale',sourceId:saleId},include:{lines:true}});
  assert.deepEqual((await movements()).map(row=>[row.kind,row.recordId,Number(row.lines[0].quantity)]),[['SALE','',2]]);
  await assert.rejects(payments.recordRefund(tenantId,receiptId,{amount:500,walletId:'cash',walletName:'Касса',occurredAt:new Date().toISOString()}),/полный возврат/);
