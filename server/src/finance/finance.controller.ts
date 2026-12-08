@@ -41,6 +41,9 @@ export class FinanceController {
     }).catch(() => null);
   }
 
+  @Get('sale-persistence')
+  salePersistence() { return {version:1}; }
+
   @Get()
   get(@Req() request: AuthenticatedRequest) {
     return this.finance.snapshot(request.auth!.tenantId);

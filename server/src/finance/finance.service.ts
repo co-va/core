@@ -1103,6 +1103,7 @@ export class FinanceService {
     const related = await this.prisma.financeOperation.findFirst({ where: { tenantId, originalOperationId: current.operationId }, select: { operationId: true } });
     const input = objectValue(body);
     const currentData = objectValue(current.data);
+    if(current.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
     const depositLinked = current.kind === 'payment'
       ? Boolean(await paymentDepositDiscountId(currentData) || depositAllocationsValue(currentData.depositAllocations).length || depositAllocationsValue(input.depositAllocations).length)
       : current.kind === 'refund' && Boolean(objectValue(currentData.depositDiscount).depositId || depositAllocationsValue(currentData.depositAllocations).length);
@@ -1251,6 +1252,7 @@ export class FinanceService {
       await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
       const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
       if (!original) throw new NotFoundException('Операция не найдена');
+      if(original.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
       const groupId=text(objectValue(original.data).manualGroupId);
       const plan=await planProfessionalOperationChange({ mode:'cancel', source:original.sourceType, status:original.status,
         kind:original.kind, wholeGroup:input.wholeGroup, groupPresent:Boolean(groupId) });
@@ -1285,6 +1287,7 @@ export class FinanceService {
     if (!id) throw new BadRequestException('Операция не найдена');
     const current = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } }, select: { operationId: true, sourceType: true } });
     if (!current) return this.snapshot(tenantId);
+    if(current.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
     if (current.sourceType === 'inventory-purchase-order') throw new BadRequestException('Оплату заказа нельзя удалить отдельно от заказа');
     await this.serializable(async (tx) => {
       const operationIds = new Set([current.operationId]);
