@@ -58,7 +58,8 @@ function json(value: unknown): Prisma.InputJsonValue {
   return clone(value) as Prisma.InputJsonValue;
 }
 
-const DEPOSIT_MUTABLE_FIELDS = new Set(['status', 'archivedAt', 'cardAppearance', 'photo', 'photoPosition']);
+// Client visibility is presentation, not a financial or contractual term.
+const DEPOSIT_MUTABLE_FIELDS = new Set(['status', 'archivedAt', 'cardAppearance', 'photo', 'photoPosition', 'showToAll']);
 
 function protectedDepositSnapshot(value: unknown) {
   const source = clone(objectValue(value));
@@ -221,6 +222,9 @@ export class AuxiliaryStateService {
       if (!id) throw new BadRequestException('У депозитной программы отсутствует id');
       if (seenId.has(id)) throw new BadRequestException('Депозитная программа продублирована');
       seenId.add(id);
+      if (Object.hasOwn(entity, 'showToAll') && typeof entity.showToAll !== 'boolean') {
+        throw new BadRequestException('Укажите, показывать ли карты программы клиентам.');
+      }
       const previous = beforeById.get(id);
       if (previous && JSON.stringify(stable(protectedDepositSnapshot(previous))) !== JSON.stringify(stable(protectedDepositSnapshot(entity)))) {
         throw new ConflictException('Условия созданной депозитной программы нельзя изменять. Создайте новую программу.');
