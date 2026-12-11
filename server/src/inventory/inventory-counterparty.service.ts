@@ -351,6 +351,35 @@ export class InventoryCounterpartyService {
     if (!value) throw new NotFoundException('Контрагент не найден');
     return value;
   }
+  async contactFields(tenantId: string) {
+    await this.requireAccess(tenantId);
+    return { multiple: true };
+  }
+
+  private contactChanges(input: Record<string, unknown>) {
+    const changes: { extraPhones?: string[]; extraEmails?: string[]; extraLinks?: { type: string; url: string }[] } = {};
+    for (const [key, maxLength] of [['extraPhones', 100], ['extraEmails', 254]] as const) {
+      if (!Object.hasOwn(input, key)) continue;
+      const values = input[key];
+      if (!Array.isArray(values) || values.length > 50 ||
+          values.some(value => typeof value !== 'string' || value.length > maxLength))
+        throw new BadRequestException('Недопустимый список контактов');
+      changes[key] = values;
+    }
+    if (Object.hasOwn(input, 'extraLinks')) {
+      const values = input.extraLinks;
+      if (!Array.isArray(values) || values.length > 50)
+        throw new BadRequestException('Недопустимый список ссылок');
+      changes.extraLinks = values.map(value => {
+        if (!value || typeof value.type !== 'string' || !value.type || value.type.length > 40 ||
+            typeof value.url !== 'string' || !value.url || value.url.length > 500)
+          throw new BadRequestException('Недопустимая ссылка');
+        return { type: value.type, url: value.url };
+      });
+    }
+    return changes;
+  }
+
   async list(tenantId: string) {
     await this.requireAccess(tenantId);
     const companies=await this.prisma.inventoryCounterparty.findMany({
@@ -372,13 +401,13 @@ export class InventoryCounterpartyService {
       contactName: plain(input?.contactName).slice(0, 160),
       phone: plain(input?.phone).slice(0, 100), email: plain(input?.email).slice(0, 254),
       website: plain(input?.website).slice(0, 500), note: plain(input?.note).slice(0, 2000),
-      discountPercent: this.discount(input?.discountPercent) } });
+      discountPercent: this.discount(input?.discountPercent), ...this.contactChanges(input || {}) } });
   }
   async update(tenantId: string, id: string, input: Record<string, unknown>) {
     await this.requireAccess(tenantId);
     await this.company(tenantId, id);
     const allowed = ['name','kind','contactName','phone','email','website','note'] as const;
-    const changes: Record<string, any> = {};
+    const changes: Record<string, any> = this.contactChanges(input || {});
     for (const key of allowed) if (Object.prototype.hasOwnProperty.call(input || {}, key)) {
       changes[key] = plain(input[key]).slice(0, key === 'note' ? 2000 : key === 'website' ? 500 : 254);
     }
