@@ -14,6 +14,9 @@ export class InventoryCounterpartyController {
   @Get()
   list(@Req() request: Authorized) { return this.companies.list(request.auth!.tenantId); }
 
+  @Get('contact-fields')
+  contactFields(@Req() request: Authorized) { return this.companies.contactFields(request.auth!.tenantId); }
+
   @Post()
   create(@Req() request: Authorized, @Body() body: Record<string, unknown>) {
     return this.companies.create(request.auth!.tenantId, body);

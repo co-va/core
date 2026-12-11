@@ -1,0 +1,4 @@
+ALTER TABLE "InventoryCounterparty"
+  ADD COLUMN "extraPhones" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  ADD COLUMN "extraEmails" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  ADD COLUMN "extraLinks" JSONB NOT NULL DEFAULT '[]'::JSONB;
