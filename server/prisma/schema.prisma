@@ -1214,6 +1214,9 @@ model InventoryCounterparty {
   phone String @default("")
   email String @default("")
   website String @default("")
+  extraPhones String[] @default([])
+  extraEmails String[] @default([])
+  extraLinks Json @default("[]")
   note String @default("")
   archivedAt DateTime?
   createdAt DateTime @default(now())

@@ -105,6 +105,35 @@ export class InventoryCounterpartyService {
     if (!value) throw new NotFoundException('Контрагент не найден');
     return value;
   }
+  async contactFields(tenantId: string) {
+    await this.requireAccess(tenantId);
+    return { multiple: true };
+  }
+
+  private contactChanges(input: Record<string, unknown>) {
+    const changes: { extraPhones?: string[]; extraEmails?: string[]; extraLinks?: { type: string; url: string }[] } = {};
+    for (const [key, maxLength] of [['extraPhones', 100], ['extraEmails', 254]] as const) {
+      if (!Object.hasOwn(input, key)) continue;
+      const values = input[key];
+      if (!Array.isArray(values) || values.length > 50 ||
+          values.some(value => typeof value !== 'string' || value.length > maxLength))
+        throw new BadRequestException('Недопустимый список контактов');
+      changes[key] = values;
+    }
+    if (Object.hasOwn(input, 'extraLinks')) {
+      const values = input.extraLinks;
+      if (!Array.isArray(values) || values.length > 50)
+        throw new BadRequestException('Недопустимый список ссылок');
+      changes.extraLinks = values.map(value => {
+        if (!value || typeof value.type !== 'string' || !value.type || value.type.length > 40 ||
+            typeof value.url !== 'string' || !value.url || value.url.length > 500)
+          throw new BadRequestException('Недопустимая ссылка');
+        return { type: value.type, url: value.url };
+      });
+    }
+    return changes;
+  }
+
   async list(tenantId: string) {
     await this.requireAccess(tenantId);
     const companies=await this.prisma.inventoryCounterparty.findMany({
@@ -134,12 +163,13 @@ export class InventoryCounterpartyService {
     return this.prisma.inventoryCounterparty.create({data:{
       tenantId,name:plan.name,kind:plan.kind,contactName:plan.contactName,phone:plan.phone,
       email:plan.email,website:plan.website,note:plan.note,discountPercent:plan.discountPercent,
+      ...this.contactChanges(input || {}),
     }});
   }
   async update(tenantId: string, id: string, input: Record<string, unknown>) {
     await this.requireAccess(tenantId);
     await this.company(tenantId,id);
-    const plan=this.readCounterpartyPlan(await planProfessionalPurchaseOrder('counterparty-card',{mode:'update',input:this.counterpartyFactInput(input)}));
+    const plan={...this.readCounterpartyPlan(await planProfessionalPurchaseOrder('counterparty-card',{mode:'update',input:this.counterpartyFactInput(input)})), ...this.contactChanges(input || {})};
     if(!Object.hasOwn(plan,'discountPercent')){
       await this.prisma.inventoryCounterparty.updateMany({where:{tenantId,id,archivedAt:null},data:plan});
       return this.company(tenantId,id);

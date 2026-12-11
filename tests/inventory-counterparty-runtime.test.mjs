@@ -150,6 +150,30 @@ const db = {
   }),
 };
 const service = new InventoryCounterpartyService(db, { resolveCapability: async () => ({ enabled: true }) });
+// Multiple contacts attach to the same company; legacy fields keep their contract.
+assert.deepEqual(await service.contactFields('tenant'),{multiple:true});
+const extraContacts={
+  extraPhones:['+79990000001'],
+  extraEmails:['orders@example.com','accounts@example.com'],
+  extraLinks:[{type:'Instagram',url:'https://www.instagram.com/supplier/'},{type:'Сайт',url:'https://catalog.example.com'}],
+};
+const expanded=await service.create('tenant',{name:'Contact contract fixture',phone:'+79990000000',...extraContacts});
+assert.deepEqual(await db.inventoryCounterparty.findFirst({where:{tenantId:'tenant',id:expanded.id}}),expanded);
+assert.deepEqual(expanded.extraEmails,extraContacts.extraEmails);
+assert.deepEqual(expanded.extraLinks,extraContacts.extraLinks);
+assert.equal(expanded.phone,'+79990000000');
+await service.update('tenant','company',extraContacts);
+const stillSame=await service.update('tenant','company',{contactName:'Legacy writer'});
+assert.equal(stillSame.id,'company');
+assert.deepEqual(stillSame.extraPhones,extraContacts.extraPhones);
+assert.deepEqual(stillSame.extraLinks,extraContacts.extraLinks);
+const cleared=await service.update('tenant','company',{extraPhones:[],extraEmails:[],extraLinks:[]});
+assert.deepEqual(cleared.extraPhones,[]);
+assert.deepEqual(cleared.extraEmails,[]);
+assert.deepEqual(cleared.extraLinks,[]);
+await assert.rejects(service.update('another-tenant','company',extraContacts),/Контрагент не найден/);
+await assert.rejects(service.update('tenant','company',{extraLinks:[{type:'Instagram'}]}),/Недопустимая ссылка/);
+console.log('PASS: counterparty contact arrays persist on the same tenant-scoped ID');
 // Contract of the entire Professional editor: no field may be silently ignored on create.
 const inputCompany = {
   name: 'Supplier One', kind: 'DISTRIBUTOR', contactName: 'Alex',
