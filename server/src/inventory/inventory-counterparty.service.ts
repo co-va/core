@@ -169,7 +169,8 @@ export class InventoryCounterpartyService {
   async update(tenantId: string, id: string, input: Record<string, unknown>) {
     await this.requireAccess(tenantId);
     await this.company(tenantId,id);
-    const plan={...this.readCounterpartyPlan(await planProfessionalPurchaseOrder('counterparty-card',{mode:'update',input:this.counterpartyFactInput(input)})), ...this.contactChanges(input || {})};
+    const plan=this.readCounterpartyPlan(await planProfessionalPurchaseOrder('counterparty-card',{mode:'update',input:this.counterpartyFactInput(input)}));
+    Object.assign(plan,this.contactChanges(input || {}));
     if(!Object.hasOwn(plan,'discountPercent')){
       await this.prisma.inventoryCounterparty.updateMany({where:{tenantId,id,archivedAt:null},data:plan});
       return this.company(tenantId,id);
