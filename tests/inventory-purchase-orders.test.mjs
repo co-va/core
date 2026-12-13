@@ -101,7 +101,7 @@ owner.prisma = {
 owner.finance = {
   recordInventoryPurchaseExpenseInTx: async (...args) => {
     expenses.push(args);
-    return { id: 'finance-expense' };
+    return { id: 'finance-expense', operationId: 'inventory-purchase-'+args[2] };
   },
 };
 owner.createMovementInTx = async (db, tenantId, movement, options) => {
