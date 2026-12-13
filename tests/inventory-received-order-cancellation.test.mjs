@@ -42,7 +42,7 @@ function fixture(change=()=>{},financeFailure=false){
       },
       inventorySupplierClaim:{findFirst:async()=>d.claims[0]},
       inventoryItem:{findMany:async()=>d.items,update:async({where,data})=>Object.assign(d.items.find(i=>i.id===where.id),data)},
-      inventoryMovementLine:{findFirst:async({where})=>where.direction==='IN'?d.prior:d.otherMoves[0],
+      inventoryMovementLine:{findFirst:async({where})=>d.otherMoves[0],
         deleteMany:async()=>{d.lines=[];}},
       inventoryMovementAllocation:{findFirst:async()=>d.otherAllocations[0]},
       inventoryLot:{deleteMany:async()=>{d.lots=[];}},
@@ -80,14 +80,14 @@ for(const [change,error] of [
   [s=>s.otherMoves.push({id:'transfer'}),/другие движения/],
   [s=>{s.lots[0].quantityRemaining=59;},/Партия/],
   [s=>s.otherAllocations.push({id:'alloc'}),/связана/],
-  [s=>{s.payment.data={};},/подтвердить цену/],
+  [s=>{s.payment.data={};},/не сохранена предыдущая цена/],
   [s=>{s.items[0].containerCount=1;},/упаковок/],
 ]){
   const o=fixture(change),before=o.snapshot();
   await assert.rejects(call(o),error);
   assert.deepEqual(o.snapshot(),before);
 }
-const legacy=fixture(s=>{s.payment.data={};s.prior={unitCost:9};});
+const legacy=fixture(s=>{s.payment.data={};s.items[0].lastPurchasePrice=9;});
 assert.equal((await call(legacy)).items[0].lastPurchasePrice,9);
 const unavailable=fixture(()=>{},true),initialUnavailable=unavailable.snapshot();
 await assert.rejects(call(unavailable),/Finance rejected/);

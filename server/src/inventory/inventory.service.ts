@@ -855,14 +855,9 @@ export class InventoryService {
           if(currentPrice===after&&before!==after)
             data.lastPurchasePrice=before;
         }else if(currentPrice!==null&&allLines.get(item.id)?.some(line=>line.costKnown&&decimalNumber(line.quantity)>0&&decimalNumber(line.unitCost)===currentPrice)){
-          // Older receipts do not store the exact previous card price. Do
-          // not erase a possibly independent manual price without evidence.
-          const prior=await tx.inventoryMovementLine.findFirst({where:{tenantId,inventoryItemId:item.id,
-            direction:'IN',costKnown:true,quantity:{gt:0},inventoryMovementId:{not:movement.id},
-            movement:{tenantId,kind:'RECEIPT',status:'completed',occurredAt:{lt:movement.occurredAt}}},
-            select:{unitCost:true},orderBy:[{movement:{occurredAt:'desc'}},{movement:{createdAt:'desc'}},{position:'desc'}]});
-          if(!prior)throw new BadRequestException('Не удалось подтвердить цену до старого прихода: '+item.name+'. Ничего не изменено.');
-          data.lastPurchasePrice=prior.unitCost;
+          // A prior receipt is not a snapshot of the card: the price could
+          // have been independently edited in between. Never guess on undo.
+          throw new BadRequestException('У старого прихода не сохранена предыдущая цена: '+item.name+'. Ничего не изменено.');
         }
         if(Object.keys(data).length)restoreItems.push({id:item.id,data});
       }
