@@ -770,121 +770,87 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
-  // Reverse a test/mistaken receipt and its payment together. The original
-  // supplier document and its lines are never deleted or rewritten.
+
+  // Remove a mistaken receipt and its bookkeeping payment, not a supplier refund.
   async cancelReceivedPurchaseOrder(tenantId: string, orderId: string, body: unknown) {
     const raw=objectValue(body),financeOperationId=text(raw.financeOperationId),receiptMovementId=text(raw.receiptMovementId);
     if(!financeOperationId||!receiptMovementId)throw new BadRequestException('Обновите полученный заказ.');
-    const archivedSource='inventory-purchase-order-cancelled';
     await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
       const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}}});
       if(!order)throw new NotFoundException('Заказ не найден.');
+      if(order.status==='formed'&&!order.financeOperationId&&!order.receiptMovementId)return;
+      if(order.status!=='received'||order.financeOperationId!==financeOperationId||order.receiptMovementId!==receiptMovementId)
+        throw new BadRequestException('Получение или оплата изменились. Обновите заказ.');
       await tx.$queryRaw`SELECT id FROM "InventoryMovement" WHERE "tenantId"=${tenantId} AND "movementId"=${receiptMovementId} FOR UPDATE`;
       const movementKey={tenantId_movementId:{tenantId,movementId:receiptMovementId}};
       const movement=await tx.inventoryMovement.findUnique({where:movementKey,
         include:{lines:{select:{inventoryItemId:true}}}});
-      if(!movement||movement.sourceId!==orderId||movement.kind!=='RECEIPT')
+      if(!movement||movement.sourceId!==orderId||movement.sourceType!=='inventory-purchase-order'||
+        movement.kind!=='RECEIPT'||movement.status!=='completed'||!movement.lines.length)
         throw new BadRequestException('Приход по заказу не найден.');
-      if(order.status==='formed'&&movement.status==='cancelled'&&
-        [archivedSource,'inventory-purchase-order'].includes(movement.sourceType)){
-        const original=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:financeOperationId}}});
-        if(objectValue(objectValue(original?.data).purchaseReceiptCancellation).receiptMovementId!==receiptMovementId)
-          throw new BadRequestException('Получение или оплата изменились. Обновите заказ.');
-        await this.finance.cancelInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,financeOperationId,true);
-        return;
-      }
-      if(order.status!=='received'||order.financeOperationId!==financeOperationId||order.receiptMovementId!==receiptMovementId||
-        movement.sourceType!=='inventory-purchase-order'||movement.status!=='completed'||!movement.lines.length)
-        throw new BadRequestException('Получение или оплата изменились. Обновите заказ.');
       if(await tx.inventorySupplierClaim.findFirst({where:{tenantId,orderId},select:{id:true}}))
         throw new BadRequestException('По заказу уже оформлен возврат или расхождение.');
       const itemIds=[...new Set<string>(movement.lines.map((line:AnyRecord)=>line.inventoryItemId))];
       await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId}
         AND id IN (${Prisma.join(itemIds)}) ORDER BY id FOR UPDATE`;
-      const source=await tx.inventoryMovement.findUnique({where:movementKey,include:{lines:true}});
+      const source=await tx.inventoryMovement.findUnique({where:movementKey,
+        include:{lines:{include:{allocations:{include:{lot:true}}}}}});
       if(!source||source.lines.length!==movement.lines.length||
-        source.lines.some((line:AnyRecord)=>line.tenantId!==tenantId||line.direction!=='IN'||!itemIds.includes(line.inventoryItemId)))
-        throw new BadRequestException('Складские строки изменились. Обновите заказ.');
-      const [items,locationRows,totals]=await Promise.all([
-        tx.inventoryItem.findMany({where:{tenantId,id:{in:itemIds}},select:{id:true,containerCount:true,lastPurchasePrice:true}}),
-        tx.inventoryStorageLocation.findMany({where:{tenantId,archivedAt:null},select:{locationId:true}}),
-        tx.inventoryMovementLine.groupBy({by:['inventoryItemId','storageLocationId','direction'],
-          where:{tenantId,inventoryItemId:{in:itemIds}},_sum:{quantity:true,containerDelta:true}}),
-      ]);
-      if(items.length!==itemIds.length)throw new BadRequestException('Складские позиции изменились.');
-      const locations=[PRIMARY_STORAGE,...locationRows.map((row:AnyRecord)=>row.locationId)];
-      const receipt=source.lines.map((line:AnyRecord)=>({
-        item:line.inventoryItemId,location:line.storageLocationId||PRIMARY_STORAGE,
-        quantity:decimalNumber(line.quantity),containers:Number(line.containerDelta??0),
-      }));
-      const withdrawals=await planProfessionalPurchaseOrder('receipt-reversal',{receipt,locations,primary:PRIMARY_STORAGE,
-        balances:totals.map((line:AnyRecord)=>({item:line.inventoryItemId,location:line.storageLocationId||PRIMARY_STORAGE,
-          direction:line.direction,quantity:decimalNumber(line._sum.quantity),containers:Number(line._sum.containerDelta??0)}))});
-      // Validate conservation before writing either ledger. Negative stock is
-      // allowed for this linked correction only, not for ordinary movements.
-      const remaining=new Map<string,{quantity:number,containers:number}>();
-      for(const row of receipt){
-        const r=remaining.get(row.item)||{quantity:0,containers:0};
-        r.quantity+=Math.round(row.quantity*1000);r.containers+=row.containers;remaining.set(row.item,r);
+        source.lines.some((line:AnyRecord)=>!itemIds.includes(line.inventoryItemId)))
+        throw new BadRequestException('Изменились исходные строки прихода.');
+      const lotIds=new Set<string>(),containers=new Map<string,number>(),usedItems=new Set<string>();
+      for(const line of source.lines as AnyRecord[]){
+        const quantity=decimalNumber(line.quantity),count=line.containerDelta??0;
+        if(line.tenantId!==tenantId||line.direction!=='IN'||quantity<0||!Number.isSafeInteger(count)||count<0||
+          line.allocations.length!==(quantity>0?1:0))
+          throw new BadRequestException('Изменились исходные строки прихода.');
+        for(const row of line.allocations){
+          if(row.tenantId!==tenantId||row.lot?.tenantId!==tenantId||row.lot.inventoryItemId!==line.inventoryItemId||
+            lotIds.has(row.inventoryLotId)||decimalNumber(row.quantity)!==quantity)
+            throw new BadRequestException('Не удалось однозначно определить партии прихода.');
+          lotIds.add(row.inventoryLotId);
+          if(decimalNumber(row.lot.quantityRemaining)<quantity)usedItems.add(line.inventoryItemId);
+        }
+        containers.set(line.inventoryItemId,(containers.get(line.inventoryItemId)||0)+count);
       }
-      const balanceKeys=new Set<string>();
-      if(!Array.isArray(withdrawals)||!withdrawals.length||withdrawals.some((row:AnyRecord)=>{
-        if(!row||!locations.includes(row.location)||!remaining.has(row.item)||!Number.isFinite(row.quantity)||
-          row.quantity<0||!Number.isSafeInteger(row.containers)||row.containers<0||!(row.quantity||row.containers)||
-          Math.abs(row.quantity*1000-Math.round(row.quantity*1000))>0.00001)return true;
-        const key=JSON.stringify([row.item,row.location]);
-        if(balanceKeys.has(key))return true;
-        balanceKeys.add(key);
-        const r=remaining.get(row.item)!;
-        r.quantity-=Math.round(row.quantity*1000);r.containers-=row.containers;
-        return r.quantity<0||r.containers<0;
-      })||[...remaining.values()].some(r=>r.quantity!==0||r.containers!==0))
-        throw new BadRequestException('Количество отмены не совпадает с приходом.');
-      await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${financeOperationId} FOR UPDATE`;
-      const payment=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:financeOperationId}}});
-      if(!payment||payment.sourceType!=='inventory-purchase-order'||payment.sourceId!==orderId||payment.status!=='completed')
-        throw new BadRequestException('Исходная оплата не найдена.');
-      const paymentData=objectValue(payment.data);
-      const checkpoint=objectValue(paymentData.purchaseReceiptCheckpoint);
-      const tracked=checkpoint.receiptMovementId===receiptMovementId?objectValue(checkpoint.prices):{};
-      const laterPrices=Object.keys(tracked).length?await tx.inventoryMovementLine.findMany({
+      // Only explicit provenance can identify somebody's transfer as part of this test.
+      const linked=new Map<string,string>([[receiptMovementId,movement.id]]);
+      let frontier=[receiptMovementId];
+      while(frontier.length){
+        const moves=await tx.inventoryMovement.findMany({where:{tenantId,kind:'TRANSFER',originalMovementId:{in:frontier},
+          lines:{every:{tenantId,inventoryItemId:{in:itemIds}}}},select:{id:true,movementId:true}});
+        frontier=[];
+        for(const row of moves as AnyRecord[])if(!linked.has(row.movementId)){
+          linked.set(row.movementId,row.id);frontier.push(row.movementId);
+        }
+      }
+      const payment=await this.finance.deleteMistakenInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,financeOperationId);
+      const saved=objectValue(objectValue(payment).purchaseReceiptCheckpoint);
+      const prices=saved.receiptMovementId===receiptMovementId?objectValue(saved.prices):{};
+      const later=Object.keys(prices).length?await tx.inventoryMovementLine.findMany({
         where:{tenantId,inventoryItemId:{in:itemIds},inventoryMovementId:{not:movement.id},direction:'IN',costKnown:true,
           movement:{tenantId,kind:'RECEIPT',status:'completed',createdAt:{gte:movement.createdAt}}},
         distinct:['inventoryItemId'],select:{inventoryItemId:true},
       }):[];
-      const newerPrices=new Set(laterPrices.map((row:AnyRecord)=>row.inventoryItemId));
-      const occurredAt=new Date(),reversalMovementId=randomUUID();
-      const reversal=await tx.inventoryMovement.create({data:{
-        tenantId,movementId:reversalMovementId,kind:'CORRECTION',sourceType:'inventory-purchase-receipt-reversal',
-        sourceId:orderId,originalMovementId:receiptMovementId,note:'Отмена получения заказа',occurredAt,
-      }});
-      for(const [position,row] of withdrawals.entries()){
-        const line=await tx.inventoryMovementLine.create({data:{
-          tenantId,inventoryMovementId:reversal.id,inventoryItemId:row.item,storageLocationId:row.location,
-          lineId:randomUUID(),position,direction:'OUT',quantity:row.quantity,containerDelta:row.containers?-row.containers:null,
-          costKnown:false,unitCost:0,amount:0,
-        }});
-        if(row.quantity>0)
-          await this.allocateCurrentConsumptionInTx(tx,tenantId,row.item,line.id,row.quantity,occurredAt);
+      const newer=new Set(later.map((row:AnyRecord)=>row.inventoryItemId));
+      if(lotIds.size)await tx.inventoryMovementAllocation.deleteMany({where:{tenantId,inventoryLotId:{in:[...lotIds]}}});
+      await tx.inventoryMovement.deleteMany({where:{tenantId,id:{in:[...linked.values()]}}});
+      if(lotIds.size)await tx.inventoryLot.deleteMany({where:{tenantId,id:{in:[...lotIds]}}});
+      for(const itemId of itemIds){
+        const item=await tx.inventoryItem.findUnique({where:{id:itemId},select:{containerCount:true,lastPurchasePrice:true}});
+        if(!item)throw new BadRequestException('Складская позиция не найдена.');
+        const actual=item.lastPurchasePrice==null?null:decimalNumber(item.lastPurchasePrice);
+        const price=Object.hasOwn(prices,itemId)?objectValue(prices[itemId]):null;
+        const count=containers.get(itemId)||0;
+        const data={
+          ...(count&&item.containerCount!=null && {containerCount:item.containerCount-count}),
+          ...(price&&!newer.has(itemId)&&actual===price.after ? {lastPurchasePrice:price.before as number|null} : {}),
+        };
+        if(Object.keys(data).length)await tx.inventoryItem.update({where:{id:itemId},data});
+        // Reallocate physical lots only. The actual expense and its stored price stay intact.
+        if(usedItems.has(itemId))await this.rebuildItemCostingInTx(tx,tenantId,itemId,true);
       }
-      for(const item of items){
-        const packages=withdrawals.reduce((sum:number,row:AnyRecord)=>sum+(row.item===item.id?row.containers:0),0);
-        const data:AnyRecord={};
-        if(packages&&item.containerCount!=null)data.containerCount=item.containerCount-packages;
-        if(Object.hasOwn(tracked,item.id)&&!newerPrices.has(item.id)){
-          const {before,after}=tracked[item.id];
-          const currentPrice=item.lastPurchasePrice==null?null:decimalNumber(item.lastPurchasePrice);
-          if(currentPrice===after&&before!==after)data.lastPurchasePrice=before;
-        }
-        // Old receipts without a price checkpoint never guess an older price.
-        if(Object.keys(data).length)await tx.inventoryItem.update({where:{id:item.id},data});
-      }
-      const audit=JSON.parse(JSON.stringify({receiptMovementId,reversalMovementId,receivedAt:order.receivedAt,
-        supplierInvoiceNumber:order.supplierInvoiceNumber,lines:source.lines}));
-      await tx.financeOperation.update({where:{id:payment.id},data:{data:{...paymentData,purchaseReceiptCancellation:audit}}});
-      await this.finance.cancelInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,financeOperationId,false);
-      await tx.inventoryMovement.update({where:{id:movement.id},data:{status:'cancelled'}});
       const updated=await tx.inventoryPurchaseOrder.updateMany({
         where:{tenantId,orderId,status:'received',financeOperationId,receiptMovementId},
         data:{status:'formed',paidAt:null,receivedAt:null,financeOperationId:'',receiptMovementId:'',supplierInvoiceNumber:''},
@@ -2032,10 +1998,7 @@ export class InventoryService {
         include: { lines: { include: { item: { select: { itemId: true } } } } },
       });
       if (!original) throw new NotFoundException('Движение не найдено');
-      if(original.sourceType==='inventory-purchase-receipt-reversal'||
-        original.sourceType==='inventory-purchase-order-cancelled'||
-        (original.sourceType==='inventory-purchase-order'&&original.status==='cancelled'))
-        throw new BadRequestException('Этот приход уже отменён.');
+      if(original.sourceType==='inventory-purchase-order-cancelled')throw new BadRequestException('Этот приход уже отменён.');
       const requestedIds = [...new Set<string>((Array.isArray(source.lines) ? source.lines : [])
         .map((row: AnyRecord) => text(row?.itemId)).filter(Boolean))];
       const touched = [...new Set<string>([...requestedIds, ...original.lines.map((row: AnyRecord) => row.item.itemId)])];
@@ -2296,7 +2259,7 @@ export class InventoryService {
     options: { allowPurchaseOrderReceipt?: boolean; allowRecordSale?: boolean; allowRecordConsumption?: boolean; allowSupplierReturn?: boolean; consumptionDay?: string; explicitMovementPrices?: boolean } = {}) {
     // The generic movement endpoint cannot impersonate a purchase receipt.
     // The Purchase Order owner alone authorizes this source in its transaction.
-    if (['inventory-purchase-order-cancelled','inventory-purchase-receipt-reversal'].includes(text(raw.sourceType)) ||
+    if (text(raw.sourceType)==='inventory-purchase-order-cancelled' ||
       text(raw.sourceType)==='inventory-purchase-order' && !options.allowPurchaseOrderReceipt) {
       throw new BadRequestException('Приход по заказу создаётся только при получении заказа');
     }
