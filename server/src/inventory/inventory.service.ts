@@ -813,7 +813,7 @@ export class InventoryService {
           where:{tenantId,inventoryItemId:{in:itemIds}},_sum:{quantity:true,containerDelta:true}}),
       ]);
       if(items.length!==itemIds.length)throw new BadRequestException('Складские позиции изменились.');
-      const locations=[PRIMARY_STORAGE,...locationRows.map(row=>row.locationId)];
+      const locations=[PRIMARY_STORAGE,...locationRows.map((row:AnyRecord)=>row.locationId)];
       const receipt=source.lines.map((line:AnyRecord)=>({
         item:line.inventoryItemId,location:line.storageLocationId||PRIMARY_STORAGE,
         quantity:decimalNumber(line.quantity),containers:Number(line.containerDelta??0),
@@ -853,7 +853,7 @@ export class InventoryService {
           movement:{tenantId,kind:'RECEIPT',status:'completed',createdAt:{gte:movement.createdAt}}},
         distinct:['inventoryItemId'],select:{inventoryItemId:true},
       }):[];
-      const newerPrices=new Set(laterPrices.map(row=>row.inventoryItemId));
+      const newerPrices=new Set(laterPrices.map((row:AnyRecord)=>row.inventoryItemId));
       const occurredAt=new Date(),reversalMovementId=randomUUID();
       const reversal=await tx.inventoryMovement.create({data:{
         tenantId,movementId:reversalMovementId,kind:'CORRECTION',sourceType:'inventory-purchase-receipt-reversal',
