@@ -767,6 +767,7 @@ export class InventoryService {
         status: order.status,
         supplier: order.supplier,
         note: order.note,
+        supplierInvoiceNumber: order.supplierInvoiceNumber,
         financeOperationId: order.financeOperationId,
         receiptMovementId: order.receiptMovementId,
         paidAt: order.paidAt,
@@ -936,6 +937,25 @@ export class InventoryService {
   }
 
   // A supplier assignment is metadata, not an edit of historical order lines.
+  async updatePurchaseOrderNote(tenantId: string, orderId: string, body: unknown) {
+    const raw=objectValue(body);
+    const expected=new Date(text(raw.expectedUpdatedAt));
+    if(typeof raw.note!=='string'||raw.note.length>4096||!Number.isFinite(expected.getTime()))
+      throw new BadRequestException('Проверьте примечание и обновите заказ.');
+    const note=raw.note.trim();
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+      const order=await tx.inventoryPurchaseOrder.findUnique({
+        where:{tenantId_orderId:{tenantId,orderId}},select:{id:true,note:true,updatedAt:true},
+      });
+      if(!order)throw new NotFoundException('Заказ не найден.');
+      if(order.note===note)return;
+      if(order.updatedAt.getTime()!==expected.getTime())throw new BadRequestException('Заказ изменился. Откройте его заново.');
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{note}});
+    },{timeout:15000});
+    return this.snapshot(tenantId);
+  }
+
   async assignPurchaseOrderCounterparty(tenantId: string, orderId: string, body: unknown) {
     const id = text(objectValue(body).counterpartyId);
     if (!id) throw new BadRequestException('Выберите контрагента');
@@ -968,7 +988,10 @@ export class InventoryService {
   }
 
   async payPurchaseOrder(tenantId: string, orderId: string, body: unknown) {
-    const raw = objectValue(body);
+    const raw=objectValue(body);
+    if(raw.supplierInvoiceNumber!=null&&(typeof raw.supplierInvoiceNumber!=='string'||raw.supplierInvoiceNumber.length>128))
+      throw new BadRequestException('Номер счёта должен быть не длиннее 128 символов.');
+    const supplierInvoiceNumber=text(raw.supplierInvoiceNumber);
     const walletId = text(raw.walletId);
     const walletName = text(raw.walletName);
     if (!walletId) throw new BadRequestException('Выберите кошелёк');
@@ -976,7 +999,7 @@ export class InventoryService {
     if (!Number.isFinite(paidAt.getTime())) throw new BadRequestException('Проверьте дату оплаты');
     await this.prisma.$transaction(async (tx: Tx) => {
       const claimed = await tx.inventoryPurchaseOrder.updateMany({
-        where: { tenantId, orderId, status: 'formed' }, data: { status: 'paid', paidAt },
+        where: { tenantId, orderId, status: 'formed' }, data:{status:'paid',paidAt,supplierInvoiceNumber},
       });
       if (claimed.count !== 1) {
         const existing = await tx.inventoryPurchaseOrder.findUnique({
