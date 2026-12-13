@@ -248,6 +248,11 @@ export class InventoryController {
     response.send(file.bytes);
   }
 
+  @Post('orders/:orderId/cancel-payment')
+  cancelOrderPayment(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.cancelPurchaseOrderPayment(request.auth!.tenantId,orderId,body);
+  }
+
   @Post('orders/:orderId/pay')
   payOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
     return this.inventory.payPurchaseOrder(request.auth!.tenantId, orderId, body);

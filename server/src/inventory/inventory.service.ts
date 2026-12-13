@@ -498,6 +498,7 @@ export class InventoryService {
         note: order.note,
         supplierInvoiceNumber: order.supplierInvoiceNumber,
         paymentAllocationsSupported: true,
+        paymentCancellationSupported: true,
         financeOperationId: order.financeOperationId,
         receiptMovementId: order.receiptMovementId,
         paidAt: order.paidAt,
@@ -719,7 +720,7 @@ export class InventoryService {
       });
       if(plan.noop===true&&order&&['paid','received'].includes(order.status)){
         if(explicit&&(order.supplierInvoiceNumber!==supplierInvoiceNumber||
-          !await this.finance.matchesInventoryPurchasePaymentInTx(tx as Prisma.TransactionClient,tenantId,orderId,raw.paymentAllocations)))
+          !await this.finance.matchesInventoryPurchasePaymentInTx(tx as Prisma.TransactionClient,tenantId,orderId,order.financeOperationId,raw.paymentAllocations)))
           throw new BadRequestException('Заказ уже оплачен с другими реквизитами. Обновите заказ.');
         return;
       }
@@ -739,8 +740,31 @@ export class InventoryService {
         plan.lines.map((l:AnyRecord)=>({name:text(l.name),packages:l.packages,packPrice:l.packPrice})),
         explicit?raw.paymentAllocations:undefined,
       );
-      if(!operation)throw new BadRequestException('Финансы не подтвердили расход');
-      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{financeOperationId:'inventory-purchase-'+orderId}});
+      if(!operation?.operationId)throw new BadRequestException('Финансы не подтвердили расход');
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{financeOperationId:operation.operationId}});
+    },{timeout:60000,maxWait:10000});
+    return this.snapshot(tenantId);
+  }
+
+  async cancelPurchaseOrderPayment(tenantId: string, orderId: string, body: unknown) {
+    const operationId=text(objectValue(body).financeOperationId);
+    if(!operationId)throw new BadRequestException('Обновите заказ перед отменой оплаты.');
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+      const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}}});
+      if(!order)throw new NotFoundException('Заказ не найден.');
+      if(order.status==='received'||order.receivedAt||order.receiptMovementId)
+        throw new BadRequestException('После приёмки оплату нельзя отменить отдельно.');
+      const alreadyFormed=order.status==='formed'&&!order.financeOperationId;
+      if(!alreadyFormed&&(order.status!=='paid'||order.financeOperationId!==operationId))
+        throw new BadRequestException('Оплата изменилась. Обновите заказ.');
+      await this.finance.cancelInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,operationId,alreadyFormed);
+      if(alreadyFormed)return;
+      const updated=await tx.inventoryPurchaseOrder.updateMany({
+        where:{tenantId,orderId,status:'paid',financeOperationId:operationId},
+        data:{status:'formed',paidAt:null,financeOperationId:'',supplierInvoiceNumber:''},
+      });
+      if(updated.count!==1)throw new BadRequestException('Заказ изменился.');
     },{timeout:60000,maxWait:10000});
     return this.snapshot(tenantId);
   }

@@ -15,7 +15,7 @@ const make=id=>({id,orderId:id,tenantId:'tenant',status:'formed',note:'',supplie
 const orders=['paid-with-number','paid-without-number','payment-failed','split'].map(make);
 const get=keys=>orders.find(row=>Object.entries(keys).every(([key,value])=>row[key]===value));
 let expenses=0;
-const receivedAllocations=new Map();
+const receivedAllocations=new Map(), canceledPayments=new Set();
 const owner=new Owner();
 const tx={
   $queryRaw:async()=>[],
@@ -30,11 +30,15 @@ owner.prisma={$transaction:async fn=>{
   try{return await fn(tx);}catch(error){orders.forEach((row,index)=>Object.assign(row,before[index]));throw error;}
 }};
 owner.finance={
-  matchesInventoryPurchasePaymentInTx:async(_tx,_tenant,id,rows)=>JSON.stringify(receivedAllocations.get(id))===JSON.stringify(rows),
+  matchesInventoryPurchasePaymentInTx:async(_tx,_tenant,id,_operationId,rows)=>JSON.stringify(receivedAllocations.get(id))===JSON.stringify(rows),
+  cancelInventoryPurchaseExpenseInTx:async(_tx,_tenant,_id,operationId,retry)=>{
+    if(retry){assert(canceledPayments.has(operationId));return;}
+    assert(!canceledPayments.has(operationId));canceledPayments.add(operationId);
+  },
   recordInventoryPurchaseExpenseInTx:async(_tx,_tenant,id,_wallet,_name,_date,_lines,rows)=>{
     if(id==='payment-failed')throw Error('Payment not recorded');
     if(rows)receivedAllocations.set(id,rows);
-    expenses++;return {id};
+    expenses++;return {operationId:'inventory-purchase-'+id+'-'+expenses};
   },
 };
 owner.snapshot=async()=>({orders:structuredClone(orders)});
@@ -78,15 +82,34 @@ await owner.payPurchaseOrder('tenant',split.id,splitArgs);
 await assert.rejects(()=>owner.payPurchaseOrder('tenant',split.id,{...splitArgs,paymentAllocations:[{...rows[0],amount:200}]}),/другими реквизитами/);
 assert.equal(expenses,afterSplit,'Split retry cannot create a second expense');
 assert.match(source,/paymentAllocationsSupported: true/);
+const priorPayment=split.financeOperationId;
+const priorLines=split.lines;
+await assert.rejects(()=>owner.cancelPurchaseOrderPayment('tenant',split.id,{financeOperationId:'old'}),/изменилась/);
+await owner.cancelPurchaseOrderPayment('tenant',split.id,{financeOperationId:priorPayment});
+assert.equal(split.status,'formed');
+assert.equal(split.financeOperationId,'');
+assert.equal(split.paidAt,null);
+assert.deepEqual(split.lines,priorLines,'Cancelling a payment must not delete or edit the order positions');
+await owner.cancelPurchaseOrderPayment('tenant',split.id,{financeOperationId:priorPayment});
+assert.equal(canceledPayments.size,1);
+await owner.payPurchaseOrder('tenant',split.id,{...args,supplierInvoiceNumber:'0008/Б-26'});
+assert.notEqual(split.financeOperationId,priorPayment);
+assert.equal(split.supplierInvoiceNumber,'0008/Б-26');
+await assert.rejects(()=>owner.cancelPurchaseOrderPayment('tenant',split.id,{financeOperationId:priorPayment}),/изменилась/);
+split.status='received';
+await assert.rejects(()=>owner.cancelPurchaseOrderPayment('tenant',split.id,{financeOperationId:split.financeOperationId}),/После приёмки/);
+assert.match(source,/paymentCancellationSupported: true/);
 
 const financeSource=readFileSync('server/src/finance/finance.service.ts','utf8');
 const from=financeSource.indexOf('  private inventoryPurchaseWallets(');
 const to=financeSource.indexOf('  async inventoryPurchaseCorrectionAppliedInTx(',from);
 const compiledFinance=stripTypeScriptTypes('class PurchaseFinance {'+financeSource.slice(from,to)+'}');
-const Finance=new Function('objectValue','arrayValue','text','money','BadRequestException',compiledFinance+';return PurchaseFinance;')(
-  raw=>raw&&typeof raw==='object'?raw:{},raw=>Array.isArray(raw)?raw:[],raw=>String(raw??'').trim(),n=>Math.round(Number(n)*100)/100,Error);
+const Finance=new Function('objectValue','arrayValue','text','money','BadRequestException','randomUUID',compiledFinance+';return PurchaseFinance;')(
+  raw=>raw&&typeof raw==='object'?raw:{},raw=>Array.isArray(raw)?raw:[],raw=>String(raw??'').trim(),n=>Math.round(Number(n)*100)/100,Error,()=> 'repay-nonce');
 const finance=new Finance();
-const txFinance={financeArticle:{findFirst:async()=>({articleId:'materials',economicType:'MATERIALS'})}};
+let financeRow=null, reversals=0;
+const txFinance={ $queryRaw:async()=>[],financeArticle:{findFirst:async()=>({articleId:'materials',economicType:'MATERIALS'})},
+  financeOperation:{findUnique:async()=>financeRow,findFirst:async()=>null,update:async({data})=>Object.assign(financeRow,data)} };
 finance.ensureDefaultArticles=async()=>{};
 finance.prepareManualDocuments=async(_tx,_tenant,command,direction)=>({
   total:200,
@@ -110,3 +133,16 @@ assert.deepEqual(operations[0].data.purchasePaymentAllocations,rows);
 await post(undefined);
 assert.equal(operations[1].entries[0].amount,200,'Legacy one-wallet request remains compatible');
 console.log('PASS: closed purchase allocation, exact wallet ledger sums, legacy payment, and idempotent retry');
+
+financeRow={id:'finance-row',sourceType:'inventory-purchase-order',sourceId:'split-order',kind:'manual-expense',status:'completed',ledgerEntries:operations[0].entries};
+finance.createReversalFor=async(_tx,_tenant,id)=>{
+  assert.equal(id,'inventory-purchase-split-order');reversals++;
+  return {id:'reversal'};
+};
+await finance.cancelInventoryPurchaseExpenseInTx(txFinance,'tenant','split-order','inventory-purchase-split-order',false);
+await finance.cancelInventoryPurchaseExpenseInTx(txFinance,'tenant','split-order','inventory-purchase-split-order',true);
+assert.equal(financeRow.status,'cancelled');
+assert.equal(reversals,1);
+await post(undefined);
+assert.equal(operations.at(-1).operationId,'inventory-purchase-split-order-repay-nonce');
+console.log('PASS: cancelled payment is reversed once; same order remains payable with a new operation ID');

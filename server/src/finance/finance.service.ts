@@ -997,11 +997,11 @@ export class FinanceService {
     });
   }
 
-  async matchesInventoryPurchasePaymentInTx(tx: Prisma.TransactionClient,tenantId:string,orderId:string,requested:unknown){
+  async matchesInventoryPurchasePaymentInTx(tx: Prisma.TransactionClient,tenantId:string,orderId:string,operationId:string,requested:unknown){
     const current=await tx.financeOperation.findUnique({
-      where:{tenantId_operationId:{tenantId,operationId:'inventory-purchase-'+orderId}},
+      where:{tenantId_operationId:{tenantId,operationId}},
     });
-    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId)return false;
+    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||current.status!=='completed')return false;
     const signature=(rows:ReturnType<FinanceService['inventoryPurchaseWallets']>)=>
       JSON.stringify(rows.map(row=>[row.walletId,row.amount]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
     const stored=arrayValue(objectValue(current.data).purchasePaymentAllocations);
@@ -1073,13 +1073,34 @@ export class FinanceService {
     paidAt: Date, lines: { name: string; packages: number; packPrice: number }[], requested?: unknown,
   ) {
     const document = await this.prepareInventoryPurchaseExpense(tx,tenantId,walletId,walletName,lines,requested);
+    const baseId=`inventory-purchase-${orderId}`;
+    const previous=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:baseId}}});
+    if(previous&&(previous.status!=='cancelled'||previous.sourceType!=='inventory-purchase-order'||previous.sourceId!==orderId))
+      throw new BadRequestException('По заказу уже существует оплата.');
     return this.createOperationWithEntries(tx, tenantId, {
-      operationId: `inventory-purchase-${orderId}`,
+      operationId: previous?`${baseId}-${randomUUID()}`:baseId,
       kind: 'manual-expense',
       source: { type: 'inventory-purchase-order', id: orderId },
       occurredAt: paidAt,
       ...document,
     });
+  }
+
+  async cancelInventoryPurchaseExpenseInTx(tx: Prisma.TransactionClient,tenantId:string,
+    orderId:string,operationId:string,retryOnly:boolean) {
+    await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${operationId} FOR UPDATE`;
+    const current=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}},include:{ledgerEntries:true}});
+    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||current.kind!=='manual-expense')
+      throw new BadRequestException('Оплата заказа не найдена.');
+    if(retryOnly&&current.status==='cancelled')return;
+    if(retryOnly||current.status!=='completed'||!current.ledgerEntries.length||
+      current.ledgerEntries.some(row=>row.direction!=='OUT'||!row.walletId))
+      throw new BadRequestException('Оплата заказа не подлежит отмене.');
+    if(await tx.financeOperation.findFirst({where:{tenantId,originalOperationId:operationId}}))
+      throw new BadRequestException('У оплаты есть связанные операции.');
+    const reversal=await this.createReversalFor(tx,tenantId,operationId,'Ошибочная оплата заказа',new Date());
+    if(!reversal)throw new BadRequestException('Финансы не подтвердили отмену оплаты.');
+    await tx.financeOperation.update({where:{id:current.id},data:{status:'cancelled'}});
   }
 
   async inventoryPurchaseCorrectionAppliedInTx(
@@ -1509,6 +1530,7 @@ export class FinanceService {
       const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
       if (!original) throw new NotFoundException('Операция не найдена');
       if(original.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
+      if(original.sourceType==='inventory-purchase-order')throw new BadRequestException('Отмените оплату в самом заказе.');
       if (objectValue(objectValue(original.data).receiptCredit).recordId) throw new BadRequestException('У операции изменено назначение. Используйте возврат из выбранной программы.');
       const groupId=text(objectValue(original.data).manualGroupId);
       const plan=await planProfessionalOperationChange({ mode:'cancel', source:original.sourceType, status:original.status,
