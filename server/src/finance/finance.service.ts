@@ -980,6 +980,7 @@ export class FinanceService {
     return this.snapshot(tenantId);
   }
 
+  // Reuse Finance's canonical ledger and MATERIALS article for a purchase order.
   // Storage guard: persist exactly the closed allocation supplied by Professional.
   // Never create a second expense or infer the missing wallet.
   private inventoryPurchaseWallets(raw: unknown) {
@@ -1008,7 +1009,6 @@ export class FinanceService {
     return stored.length>0&&signature(this.inventoryPurchaseWallets(stored))===signature(this.inventoryPurchaseWallets(requested));
   }
 
-  // Reuse Finance's canonical ledger and MATERIALS article for a purchase order.
   // This runs in the very same transaction that moves the order to "paid".
   private async prepareInventoryPurchaseExpense(
     tx: Prisma.TransactionClient, tenantId: string, walletId: string, walletName: string,
