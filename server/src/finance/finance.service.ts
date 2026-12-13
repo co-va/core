@@ -1103,6 +1103,23 @@ export class FinanceService {
     await tx.financeOperation.update({where:{id:current.id},data:{status:'cancelled'}});
   }
 
+  async deleteMistakenInventoryPurchaseExpenseInTx(
+    tx: Prisma.TransactionClient,tenantId:string,orderId:string,operationId:string,
+  ) {
+    await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${operationId} FOR UPDATE`;
+    const current=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}},
+      include:{ledgerEntries:true}});
+    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||
+      current.kind!=='manual-expense'||current.status!=='completed'||!current.ledgerEntries.length||
+      current.ledgerEntries.some(row=>row.direction!=='OUT'||!row.walletId))
+      throw new BadRequestException('Оплата заказа изменилась.');
+    if(await tx.financeOperation.findFirst({where:{tenantId,originalOperationId:operationId}}))
+      throw new BadRequestException('У оплаты есть связанные операции.');
+    // Entries cascade with this operation; no new wallet entry is written.
+    await tx.financeOperation.delete({where:{id:current.id}});
+    return current.data;
+  }
+
   async inventoryPurchaseCorrectionAppliedInTx(
     tx: Prisma.TransactionClient,tenantId: string,operationId: string,
     orderId: string,correctionId: string,signature: string,
