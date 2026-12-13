@@ -1098,7 +1098,7 @@ export class FinanceService {
       throw new BadRequestException('Оплата заказа не подлежит отмене.');
     if(await tx.financeOperation.findFirst({where:{tenantId,originalOperationId:operationId}}))
       throw new BadRequestException('У оплаты есть связанные операции.');
-    const reversal=await this.createReversalFor(tx,tenantId,operationId,'Ошибочная оплата заказа',new Date());
+    const reversal=await this.createReversalFor(tx,tenantId,operationId,'Ошибочная оплата заказа',current.occurredAt);
     if(!reversal)throw new BadRequestException('Финансы не подтвердили отмену оплаты.');
     await tx.financeOperation.update({where:{id:current.id},data:{status:'cancelled'}});
   }

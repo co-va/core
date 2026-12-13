@@ -134,9 +134,10 @@ await post(undefined);
 assert.equal(operations[1].entries[0].amount,200,'Legacy one-wallet request remains compatible');
 console.log('PASS: closed purchase allocation, exact wallet ledger sums, legacy payment, and idempotent retry');
 
-financeRow={id:'finance-row',sourceType:'inventory-purchase-order',sourceId:'split-order',kind:'manual-expense',status:'completed',ledgerEntries:operations[0].entries};
-finance.createReversalFor=async(_tx,_tenant,id)=>{
-  assert.equal(id,'inventory-purchase-split-order');reversals++;
+financeRow={id:'finance-row',sourceType:'inventory-purchase-order',sourceId:'split-order',kind:'manual-expense',status:'completed',occurredAt:new Date('2026-01-02T12:00:00Z'),ledgerEntries:operations[0].entries};
+finance.createReversalFor=async(_tx,_tenant,id,_reason,date)=>{
+  assert.equal(id,'inventory-purchase-split-order');
+  assert.equal(date.toISOString(),'2026-01-02T12:00:00.000Z');reversals++;
   return {id:'reversal'};
 };
 await finance.cancelInventoryPurchaseExpenseInTx(txFinance,'tenant','split-order','inventory-purchase-split-order',false);
