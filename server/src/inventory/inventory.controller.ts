@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { InventoryService } from './inventory.service';
@@ -209,6 +209,11 @@ export class InventoryController {
   @Post('orders/:orderId/correct')
   correctOrder(@Req() request: AuthenticatedRequest,@Param('orderId') orderId: string,@Body() body: unknown) {
     return this.inventory.correctPurchaseOrder(request.auth!.tenantId,orderId,body);
+  }
+
+  @Patch('orders/:orderId/note')
+  updateOrderNote(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.updatePurchaseOrderNote(request.auth!.tenantId, orderId, body);
   }
 
   @Post('orders/:orderId/counterparty')

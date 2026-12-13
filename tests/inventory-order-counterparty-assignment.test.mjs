@@ -33,3 +33,4 @@ await assert.rejects(()=>owner.assignPurchaseOrderCounterparty('tenant','existin
 assert.equal(writes,1);
 assert.deepEqual(order.lines,before.lines);
 console.log('PASS: assign only counterparty, preserve historical lines, tenant isolation, duplicate name, paid guard');
+await import('./inventory-order-metadata.test.mjs');
