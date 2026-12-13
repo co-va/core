@@ -981,10 +981,38 @@ export class FinanceService {
   }
 
   // Reuse Finance's canonical ledger and MATERIALS article for a purchase order.
+  // Storage guard: persist exactly the closed allocation supplied by Professional.
+  // Never create a second expense or infer the missing wallet.
+  private inventoryPurchaseWallets(raw: unknown) {
+    if(!Array.isArray(raw)||!raw.length||raw.length>100)
+      throw new BadRequestException('Укажите кошельки и суммы оплаты.');
+    const ids=new Set<string>();
+    return raw.map(value=>{
+      const row=objectValue(value), walletId=text(row.walletId), walletName=text(row.walletName);
+      const cents=Math.round(Number(row.amount)*100);
+      if(!walletId||ids.has(walletId)||typeof row.amount!=='number'||!Number.isSafeInteger(cents)
+        ||cents<=0||Math.abs(row.amount-cents/100)>0.000001)
+        throw new BadRequestException('Проверьте кошельки и суммы оплаты.');
+      ids.add(walletId);
+      return {walletId,walletName,amount:cents/100};
+    });
+  }
+
+  async matchesInventoryPurchasePaymentInTx(tx: Prisma.TransactionClient,tenantId:string,orderId:string,operationId:string,requested:unknown){
+    const current=await tx.financeOperation.findUnique({
+      where:{tenantId_operationId:{tenantId,operationId}},
+    });
+    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||current.status!=='completed')return false;
+    const signature=(rows:ReturnType<FinanceService['inventoryPurchaseWallets']>)=>
+      JSON.stringify(rows.map(row=>[row.walletId,row.amount]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
+    const stored=arrayValue(objectValue(current.data).purchasePaymentAllocations);
+    return stored.length>0&&signature(this.inventoryPurchaseWallets(stored))===signature(this.inventoryPurchaseWallets(requested));
+  }
+
   // This runs in the very same transaction that moves the order to "paid".
   private async prepareInventoryPurchaseExpense(
     tx: Prisma.TransactionClient, tenantId: string, walletId: string, walletName: string,
-    lines: { name: string; packages: number; packPrice: number }[],
+    lines: { name: string; packages: number; packPrice: number }[], requested?: unknown,
   ) {
     if (!text(walletId)) throw new BadRequestException('Выберите кошелёк для оплаты заказа');
     if (!lines.length || lines.some(line =>
@@ -1002,11 +1030,34 @@ export class FinanceService {
       total: money(line.packages * line.packPrice),
     }));
     const total = money(prepared.reduce((sum, line) => sum + line.total, 0));
+    const orderLines=prepared.map(line=>({lineName:line.name,quantity:line.packages,
+      unitPrice:line.packPrice,total:line.total,articleId:article.articleId}));
+    const note='Оплата заказа на материалы';
+    if(requested!==undefined){
+      const allocations=this.inventoryPurchaseWallets(requested);
+      const cents=(value:number)=>Math.round(value*100);
+      if(allocations[0].walletId!==walletId||allocations.reduce((sum,row)=>sum+cents(row.amount),0)!==cents(total))
+        throw new BadRequestException('Суммы по кошелькам должны совпадать с итогом заказа.');
+      // The same Professional allocation planner as ordinary expenses builds the
+      // wallet rows. Core persists them as ONE purchase expense, atomically.
+      const planned=await this.prepareManualDocuments(tx,tenantId,{articleId:article.articleId,
+        lines:orderLines,allocations,note},'OUT');
+      const entries=planned.documents.flatMap(doc=>doc.entries);
+      const saved=new Map<string,number>();
+      for(const row of entries){
+        saved.set(row.walletId,(saved.get(row.walletId)||0)+cents(row.amount));
+      }
+      if(planned.total!==total||saved.size!==allocations.length||
+        allocations.some(row=>saved.get(row.walletId)!==cents(row.amount))||
+        entries.some(row=>row.articleId!==article.articleId||row.direction!=='OUT'))
+        throw new BadRequestException('Финансы не подтвердили суммы по кошелькам.');
+      return {data:{direction:'OUT',articleId:article.articleId,
+        walletId:allocations.length===1?walletId:'',walletName:allocations.length===1?walletName:'',
+        note,total,lines:orderLines,allocations,purchasePaymentAllocations:allocations},entries};
+    }
     return {
       data: { direction: 'OUT', articleId: article.articleId, walletId, walletName,
-        note: 'Оплата заказа на материалы', total,
-        lines: prepared.map(line => ({ lineName: line.name, quantity: line.packages,
-          unitPrice: line.packPrice, total: line.total, articleId: article.articleId })) },
+        note, total, lines: orderLines },
       entries: prepared.map(line => ({
         walletId, walletName, direction: 'OUT', economicType: article.economicType,
         amount: line.total, component: 'manual', articleId: article.articleId,
@@ -1019,16 +1070,37 @@ export class FinanceService {
   async recordInventoryPurchaseExpenseInTx(
     tx: Prisma.TransactionClient, tenantId: string,
     orderId: string, walletId: string, walletName: string,
-    paidAt: Date, lines: { name: string; packages: number; packPrice: number }[],
+    paidAt: Date, lines: { name: string; packages: number; packPrice: number }[], requested?: unknown,
   ) {
-    const document = await this.prepareInventoryPurchaseExpense(tx,tenantId,walletId,walletName,lines);
+    const document = await this.prepareInventoryPurchaseExpense(tx,tenantId,walletId,walletName,lines,requested);
+    const baseId=`inventory-purchase-${orderId}`;
+    const previous=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:baseId}}});
+    if(previous&&(previous.status!=='cancelled'||previous.sourceType!=='inventory-purchase-order'||previous.sourceId!==orderId))
+      throw new BadRequestException('По заказу уже существует оплата.');
     return this.createOperationWithEntries(tx, tenantId, {
-      operationId: `inventory-purchase-${orderId}`,
+      operationId: previous?`${baseId}-${randomUUID()}`:baseId,
       kind: 'manual-expense',
       source: { type: 'inventory-purchase-order', id: orderId },
       occurredAt: paidAt,
       ...document,
     });
+  }
+
+  async cancelInventoryPurchaseExpenseInTx(tx: Prisma.TransactionClient,tenantId:string,
+    orderId:string,operationId:string,retryOnly:boolean) {
+    await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${operationId} FOR UPDATE`;
+    const current=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}},include:{ledgerEntries:true}});
+    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||current.kind!=='manual-expense')
+      throw new BadRequestException('Оплата заказа не найдена.');
+    if(retryOnly&&current.status==='cancelled')return;
+    if(retryOnly||current.status!=='completed'||!current.ledgerEntries.length||
+      current.ledgerEntries.some(row=>row.direction!=='OUT'||!row.walletId))
+      throw new BadRequestException('Оплата заказа не подлежит отмене.');
+    if(await tx.financeOperation.findFirst({where:{tenantId,originalOperationId:operationId}}))
+      throw new BadRequestException('У оплаты есть связанные операции.');
+    const reversal=await this.createReversalFor(tx,tenantId,operationId,'Ошибочная оплата заказа',current.occurredAt);
+    if(!reversal)throw new BadRequestException('Финансы не подтвердили отмену оплаты.');
+    await tx.financeOperation.update({where:{id:current.id},data:{status:'cancelled'}});
   }
 
   async inventoryPurchaseCorrectionAppliedInTx(
@@ -1062,13 +1134,24 @@ export class FinanceService {
     if (await tx.financeOperation.findFirst({where:{tenantId,originalOperationId:operationId}}))
       throw new BadRequestException('У оплаты есть связанные операции.');
     const oldData=objectValue(current.data);
-    const walletId=text(oldData.walletId), walletName=text(oldData.walletName);
+    const stored=arrayValue(oldData.purchasePaymentAllocations);
+    const allocations=stored.length?this.inventoryPurchaseWallets(stored):null;
+    const walletId=allocations?.[0].walletId||text(oldData.walletId);
+    const walletName=allocations?.[0].walletName||text(oldData.walletName);
     const oldTotal=money(oldData.total);
     const ledgerTotal=money(current.ledgerEntries.reduce((sum,row)=>sum+numberValue(row.amount),0));
-    if (!walletId || !current.ledgerEntries.length || ledgerTotal!==oldTotal ||
-        current.ledgerEntries.some(row=>row.walletId!==walletId || row.direction!=='OUT'))
+    const walletTotals=new Map<string,number>();
+    for(const row of current.ledgerEntries)walletTotals.set(row.walletId,
+      (walletTotals.get(row.walletId)||0)+Math.round(numberValue(row.amount)*100));
+    if(!walletId||!current.ledgerEntries.length||ledgerTotal!==oldTotal||
+      current.ledgerEntries.some(row=>row.direction!=='OUT')||
+      (allocations?walletTotals.size!==allocations.length||allocations.some(row=>walletTotals.get(row.walletId)!==Math.round(row.amount*100)):walletTotals.size!==1||!walletTotals.has(walletId)))
       throw new BadRequestException('Оплата не совпадает с зарегистрированными проводками.');
-    const document=await this.prepareInventoryPurchaseExpense(tx,tenantId,walletId,walletName,lines);
+    const revised=money(lines.reduce((sum,line)=>sum+money(line.packages*line.packPrice),0));
+    if(allocations&&allocations.length>1&&revised!==oldTotal)
+      throw new BadRequestException('Сумма заказа оплачена из нескольких кошельков. Нельзя изменить итог без нового распределения.');
+    const document=await this.prepareInventoryPurchaseExpense(tx,tenantId,walletId,walletName,lines,
+      allocations&&allocations.length===1? [{...allocations[0],amount:revised}] : allocations??undefined);
     const nextTotal=document.data.total;
     const confirmed=correction.actualPaidTotal;
     if (nextTotal!==oldTotal &&
@@ -1447,6 +1530,7 @@ export class FinanceService {
       const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
       if (!original) throw new NotFoundException('Операция не найдена');
       if(original.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
+      if(original.sourceType==='inventory-purchase-order')throw new BadRequestException('Отмените оплату в самом заказе.');
       if (objectValue(objectValue(original.data).receiptCredit).recordId) throw new BadRequestException('У операции изменено назначение. Используйте возврат из выбранной программы.');
       const groupId=text(objectValue(original.data).manualGroupId);
       const plan=await planProfessionalOperationChange({ mode:'cancel', source:original.sourceType, status:original.status,
