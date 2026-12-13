@@ -12,7 +12,7 @@ const schema = readFileSync('server/prisma/schema.prisma', 'utf8');
 const migration = readFileSync('server/prisma/migrations/20261115202000_inventory_purchase_orders/migration.sql', 'utf8');
 for (const route of [
   "@Post('orders')", "@Put('orders/:orderId')", "@Delete('orders/:orderId')",
-  "@Post('orders/:orderId/pay')", "@Post('orders/:orderId/receive')",
+  "@Post('orders/:orderId/pay')", "@Post('orders/:orderId/receive')", "@Post('orders/:orderId/cancel-receipt-and-payment')",
 ]) assert.ok(controller.includes(route), `Missing purchase API: ${route}`);
 assert.match(schema, /model InventoryPurchaseOrder \{/);
 assert.match(schema, /model InventoryPurchaseOrderLine \{/);
@@ -31,9 +31,9 @@ assert.ok(start>0&&end>start);
 const text=value=>String(value??'').trim();
 let sequence=0;
 const body=stripTypeScriptTypes('class TestedPurchaseOwner {'+service.slice(start,end)+'}');
-const Purchase=new Function('objectValue','text','optionalText','BadRequestException','NotFoundException','randomUUID','planProfessionalPurchaseOrder',
+const Purchase=new Function('objectValue','text','optionalText','BadRequestException','NotFoundException','randomUUID','planProfessionalPurchaseOrder','Prisma','decimalNumber',
   body+'; return TestedPurchaseOwner;')(
-  value=>value&&typeof value==='object'?value:{},text,text,Error,Error,()=>'order-'+(++sequence),planWithProfessionalFixture);
+  value=>value&&typeof value==='object'?value:{},text,text,Error,Error,()=>'order-'+(++sequence),planWithProfessionalFixture,{join:rows=>rows},Number);
 const catalog = [
   { id: 'db-a', itemId: 'a', name: 'Color', manufacturer: 'CHI',
     unit: 'г', packageQuantity: 60, referencePrice: 500 },
@@ -46,11 +46,15 @@ const catalog = [
   { id: 'db-e', itemId: 'e', name: 'Colour with measured tare', manufacturer: 'CHI',
     unit: 'г', packageQuantity: null, grossWeight: 80, tareWeight: 10, referencePrice: 500 },
 ];
-const orders = [], receipts = [], expenses = [],supplierOffers=[],supplierCatalog=[];
+const orders = [], receipts = [], expenses = [],supplierOffers=[],supplierCatalog=[], paymentFacts=new Map();
 const tx = {
   $queryRaw:async()=>[], inventorySupplierClaim:{create:async()=>{throw Error('Unexpected claim');}},
   inventoryItem: {
     findMany: async ({ where }) => catalog.filter(item => where.itemId.in.includes(item.itemId)),
+  },
+  financeOperation: {
+    findUnique:async({where})=>paymentFacts.get(where.tenantId_operationId.operationId),
+    update:async({where,data})=>Object.assign(paymentFacts.get(where.id),data),
   },
   inventorySupplierOffer: { findMany: async () => supplierOffers },
   inventoryCounterpartyCatalogItem:{findMany:async()=>supplierCatalog},
@@ -101,7 +105,9 @@ owner.prisma = {
 owner.finance = {
   recordInventoryPurchaseExpenseInTx: async (...args) => {
     expenses.push(args);
-    return { id: 'finance-expense', operationId: 'inventory-purchase-'+args[2] };
+    const id='inventory-purchase-'+args[2];
+    paymentFacts.set(id,{id,sourceType:'inventory-purchase-order',sourceId:args[2],status:'completed',data:{}});
+    return { id, operationId:id };
   },
 };
 owner.createMovementInTx = async (db, tenantId, movement, options) => {
@@ -197,3 +203,5 @@ assert.equal(receipts.at(-1).lines.length,2);
 assert.deepEqual(receipts.at(-1).lines.map(line=>line.quantity),[120,180]);
 assert.deepEqual(receipts.at(-1).lines.map(line=>line.unitCost),[500/60,550/60]);
 console.log('PASS: split order, exact offer price and line-specific receipt allocation');
+
+await import('./inventory-received-order-cancellation.test.mjs');

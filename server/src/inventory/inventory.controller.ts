@@ -248,6 +248,11 @@ export class InventoryController {
     response.send(file.bytes);
   }
 
+  @Post('orders/:orderId/cancel-receipt-and-payment')
+  cancelReceivedOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.cancelReceivedPurchaseOrder(request.auth!.tenantId,orderId,body);
+  }
+
   @Post('orders/:orderId/cancel-payment')
   cancelOrderPayment(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
     return this.inventory.cancelPurchaseOrderPayment(request.auth!.tenantId,orderId,body);
