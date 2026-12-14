@@ -1,0 +1,29 @@
+name: Verify live order transfer
+on:
+  push:
+    branches: [verify/live-order-transfer-993]
+permissions:
+  contents: read
+jobs:
+  deployed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Confirm live Core route and staging planner
+        shell: bash
+        run: |
+          set -euo pipefail
+          core='https://api.va-tools.ru'
+          stage='https://professional-volokovykh.msk1.amvera.tech'
+          for i in {1..18}; do
+            h="$(curl -sS -m 8 "$core/health" 2>/dev/null || true)"
+            route="$(curl -sS -m 8 -o /tmp/core-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "$core/inventory/orders/anonymous-deployment-probe/defer" 2>/dev/null || true)"
+            planner="$(curl -sS -m 8 -o /tmp/planner-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "$stage/api/professional/inventory/purchase-order-plan" 2>/dev/null || true)"
+            echo "attempt=$i core_new_route=$route professional_planner=$planner"
+            if [[ "$route" == '401' ]] && [[ "$planner" == '401' || "$planner" == '403' ]] && node -e "const h=JSON.parse(process.argv[1]);process.exit(h.status==='ok'&&h.database==='ok'?0:1)" "$h"; then
+              echo 'Live Core registers the new authenticated route; the database reports ready.'
+              exit 0
+            fi
+            sleep 15
+          done
+          exit 1
