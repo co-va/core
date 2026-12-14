@@ -66,6 +66,7 @@ try{
 
   // Use the real finance service here, not the stub used above to isolate
   // the single-line and concurrency cases. This DB is created for this CI job.
+  await db.tenant.create({data:{id:tenantId,name:'Изолированный тест заказа'}});
   const real=new InventoryService(db,new FinanceService(db,undefined));
   real.snapshot=service.snapshot;
   const mixed=await db.inventoryPurchaseOrder.create({data:{tenantId,orderId:'mixed',displaySequence:4,supplier:'Тестовый поставщик',
