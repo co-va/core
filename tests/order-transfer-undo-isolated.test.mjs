@@ -42,8 +42,13 @@ try{
   const c3=await open('third',3);
   await db.inventoryPurchaseOrder.update({where:{tenantId_orderId:{tenantId,orderId:'third'}},data:{status:'paid',financeOperationId:'test-cancel-payment'}});
   await service.cancelPurchaseOrderPayment(tenantId,'third',{financeOperationId:'test-cancel-payment'});
-  assert.equal((await lookup('third')).status,'formed');
-  assert.equal((await childFor('third')).orderId,c3.orderId,'Undoing payment leaves the linked order visible');
+  const restoredThird=await lookup('third');
+  const retainedChild=await childFor('third');
+  assert.equal(restoredThird.status,'formed');
+  assert.equal(retainedChild.orderId,c3.orderId,'Undoing payment leaves the linked order visible');
+  assert.deepEqual(shape(restoredThird),[['b',1,155,'']],'Every item that remained in the original survives payment cancellation');
+  assert.deepEqual(shape(retainedChild),shape(c3),'Every deferred item stays in the same linked order after payment cancellation');
+  assert.equal(restoredThird.financeOperationId,'');
   assert.equal(await db.inventoryMovement.count({where:{tenantId}}),0);
   assert.equal(await db.inventorySupplierClaim.count({where:{tenantId}}),0);
   assert.equal(await db.financeOperation.count({where:{tenantId}}),0);
