@@ -395,10 +395,10 @@ export class InventoryService {
       }
       return values;
     };
-    const returnDocuments=await this.prisma.inventoryMovement.findMany({
+    const returnDocuments=orders.length?await this.prisma.inventoryMovement.findMany({
       where:{tenantId,sourceType:'inventory-supplier-return',kind:'SUPPLIER_RETURN',orderReturnSequence:{not:null}},
       select:{movementId:true,sourceId:true,orderReturnSequence:true,occurredAt:true},orderBy:{orderReturnSequence:'asc'},
-    });
+    }):[];
     const returnsByRoot=new Map<string,typeof returnDocuments>();
     for(const doc of returnDocuments){
       const group=returnsByRoot.get(doc.sourceId)||[];
