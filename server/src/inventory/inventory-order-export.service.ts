@@ -2,7 +2,7 @@ import { Injectable, NotFoundException, ServiceUnavailableException, Unauthorize
 import { PrismaService } from '../prisma.service';
 
 type SupplierLine = { article: string; name: string; packages: number };
-type SupplierOrder = { orderId: string; createdAt: Date; lines: SupplierLine[] };
+type SupplierOrder = { orderId: string; displayNumber?: string; createdAt: Date; lines: SupplierLine[] };
 const professionalOrigin = 'https://prof.va-tools.ru';
 const contentTypes = { pdf: 'application/pdf', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
 export type OrderFileFormat = keyof typeof contentTypes;
@@ -25,8 +25,13 @@ export class InventoryOrderExportService {
       select: { itemId: true, sku: true },
     }) : [];
     const articles = new Map(items.map(item => [item.itemId, String(item.sku || '').trim()]));
+    const root=order.parentOrderId?await this.prisma.inventoryPurchaseOrder.findUnique({
+      where:{tenantId_orderId:{tenantId,orderId:order.parentOrderId}},select:{displaySequence:true},
+    }):order;
+    const displayNumber=root?.displaySequence?String(root.displaySequence).padStart(3,'0')+(order.parentOrderId?'-01':''):'';
     return {
       orderId: order.orderId,
+      ...(displayNumber?{displayNumber}:{}),
       createdAt: order.createdAt,
       lines: order.lines.map(line => ({
         article: line.sku ?? (articles.get(line.itemId) || ''),
