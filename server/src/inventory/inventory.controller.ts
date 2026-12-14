@@ -208,7 +208,8 @@ export class InventoryController {
 
   @Post('orders/:orderId/defer')
   deferOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
-    return this.inventory.deferPurchaseOrder(request.auth!.tenantId, orderId, body);
+    return this.inventory.deferPurchaseOrder(request.auth!.tenantId, orderId, body,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
   }
 
   @Post('orders/:orderId/correct')
@@ -282,7 +283,8 @@ export class InventoryController {
 
   @Post('orders/:orderId/receive')
   receiveOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
-    return this.inventory.receivePurchaseOrder(request.auth!.tenantId, orderId, body);
+    return this.inventory.receivePurchaseOrder(request.auth!.tenantId, orderId, body,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
   }
 
   @Post('movements')

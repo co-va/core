@@ -702,7 +702,7 @@ export class InventoryService {
     return {orderId:saved.orderId,updatedAt:saved.updatedAt.toISOString(),before};
   }
 
-  async deferPurchaseOrder(tenantId:string,orderId:string,body:unknown) {
+  async deferPurchaseOrder(tenantId:string,orderId:string,body:unknown,preview=false) {
     const command=objectValue(body),expected=new Date(text(command.expectedUpdatedAt));
     if(!Number.isFinite(expected.getTime())||!Array.isArray(command.entries)||command.entries.length>500)
       throw new BadRequestException('Откройте заказ заново перед переносом.');
@@ -715,7 +715,7 @@ export class InventoryService {
       const child=await this.lockLinkedPurchaseOrder(tx,tenantId,orderId);
       const plan=await planProfessionalPurchaseOrder('purchase-order-deferral',{
         stage:'before-payment',order:this.linkedOrderFacts(order),followUp:this.linkedOrderFacts(child),entries:command.entries,
-      });
+      },{preview});
       const remaining=this.purchasePlanRows(plan.remaining,new Set<string>(order.lines.map((line:AnyRecord)=>line.itemId)));
       await this.persistLinkedPurchaseOrder(tx,tenantId,order,child,plan);
       await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
@@ -1017,7 +1017,7 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
-  async receivePurchaseOrder(tenantId: string, orderId: string, body: unknown) {
+  async receivePurchaseOrder(tenantId: string, orderId: string, body: unknown, preview=false) {
     const raw=objectValue(body);
     const reconcile=Array.isArray(raw.discrepancies)&&raw.discrepancies.length>0;
     const expected=reconcile?new Date(text(raw.expectedUpdatedAt)):null;
@@ -1038,7 +1038,7 @@ export class InventoryService {
       const decision=await planProfessionalPurchaseOrder('receipt',{order:this.linkedOrderFacts(order),items,command:{
         receivedAt:raw.receivedAt,allocations:raw.allocations,rejections:raw.rejections,discrepancies:raw.discrepancies,
         storageLocationId:raw.storageLocationId,
-      },followUp:this.linkedOrderFacts(child)});
+      },followUp:this.linkedOrderFacts(child)},{preview:preview&&reconcile});
       if(decision.noop===true&&order?.status==='received')return;
       if(!order||decision.noop!==false||!Array.isArray(decision.lines)||!Array.isArray(decision.claims))
         throw new BadRequestException('Некорректный план приёмки.');
