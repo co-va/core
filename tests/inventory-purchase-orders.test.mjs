@@ -47,7 +47,9 @@ const catalog = [
     unit: 'г', packageQuantity: null, grossWeight: 80, tareWeight: 10, referencePrice: 500 },
 ];
 const orders = [], receipts = [], expenses = [],supplierOffers=[],supplierCatalog=[], paymentFacts=new Map();
+let displaySequence=0;
 const tx = {
+  inventoryPurchaseOrderCounter:{ upsert:async()=>({nextSequence:++displaySequence+1}) },
   $queryRaw:async()=>[], inventorySupplierClaim:{create:async()=>{throw Error('Unexpected claim');}},
   inventoryItem: {
     findMany: async ({ where }) => catalog.filter(item => where.itemId.in.includes(item.itemId)),
@@ -62,7 +64,7 @@ const tx = {
     delete:async({where})=>{const index=orders.findIndex(row=>row.id===where.id);assert.ok(index>=0);return orders.splice(index,1)[0];},
     create: async ({ data }) => {
       const row = { id: data.orderId, orderId: data.orderId, status: 'formed',
-        supplier: data.supplier, note: data.note, financeOperationId: '', lines: data.lines.create.map((line,i)=>({...line,id:data.orderId+'-line-'+i})) };
+        supplier: data.supplier, note: data.note, displaySequence:data.displaySequence, financeOperationId: '', lines: data.lines.create.map((line,i)=>({...line,id:data.orderId+'-line-'+i})) };
       orders.push(row); return row;
     },
     updateMany: async ({ where, data }) => {
@@ -121,6 +123,7 @@ const created = await owner.createPurchaseOrder('tenant', {
 });
 const orderId = created.orders[0].orderId;
 assert.equal(orders.length, 1);
+assert.equal(orders[0].displaySequence,1);
 assert.equal(orders[0].lines[0].packageSize, 60);
 const physicalOrder = await owner.createPurchaseOrder('tenant', {
   supplier: 'Seller', lines: [{itemId:'c',packages:2}],
@@ -132,6 +135,7 @@ const measuredTareOrder = await owner.createPurchaseOrder('tenant', {
   supplier: 'Seller', lines: [{itemId:'e',packages:2}],
 });
 assert.equal(physicalOrder.orders[1].lines[0].packages, 2);
+assert.equal(physicalOrder.orders[1].displaySequence,2);
 assert.equal(physicalOrder.orders[1].lines[0].packageSize, 0,
   'Missing tare must not invent grams for either order or receipt');
 await owner.updatePurchaseOrder('tenant', orderId, {
