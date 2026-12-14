@@ -7,7 +7,7 @@ permissions:
 jobs:
   deployed:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 16
     steps:
       - name: Confirm live Core route and staging planner
         shell: bash
@@ -15,7 +15,9 @@ jobs:
           set -euo pipefail
           core='https://api.va-tools.ru'
           stage='https://professional-volokovykh.msk1.amvera.tech'
-          for i in {1..18}; do
+          old="$(curl -sS -m 8 -o /tmp/core-old -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "$core/inventory/orders/anonymous-deployment-probe/pay" 2>/dev/null || true)"
+          echo "known_core_route=$old"
+          for i in {1..27}; do
             h="$(curl -sS -m 8 "$core/health" 2>/dev/null || true)"
             route="$(curl -sS -m 8 -o /tmp/core-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "$core/inventory/orders/anonymous-deployment-probe/defer" 2>/dev/null || true)"
             planner="$(curl -sS -m 8 -o /tmp/planner-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{"intent":"purchase-order-deferral","revision":"0000000000000000000000000000000000000000000000000000000000000000","facts":{}}' "$stage/api/professional/inventory/purchase-order-plan" 2>/dev/null || true)"
@@ -24,6 +26,10 @@ jobs:
               echo 'Live Core registers the new authenticated route; the database reports ready.'
               exit 0
             fi
-            sleep 15
+            if [[ "$i" == 1 ]]; then
+              echo "Core route response:"; head -c 250 /tmp/core-response; echo
+              echo "Staging planner response:"; head -c 250 /tmp/planner-response; echo
+            fi
+            sleep 25
           done
           exit 1
