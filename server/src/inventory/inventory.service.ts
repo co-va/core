@@ -407,7 +407,7 @@ export class InventoryService {
     const orderById=new Map<string,AnyRecord>((orders as AnyRecord[]).map(order=>[order.orderId,order]));
     const childByRoot=new Map<string,string>((orders as AnyRecord[]).filter(order=>order.parentOrderId)
       .map(order=>[order.parentOrderId,order.orderId]));
-    const shortNumber=(order:AnyRecord|undefined)=>order?.displaySequence?String(order.displaySequence).padStart(3,'0'):'';
+    const shortNumber=(order:AnyRecord|undefined)=>order?.displaySequence?String(order.displaySequence).padStart(6,'0'):'';
     return {
       classificationGroups: (classificationGroups as AnyRecord[]).map(row => ({
         groupId: row.groupId, parentGroupId: row.parentGroupId,
@@ -513,7 +513,13 @@ export class InventoryService {
           displayNumber:shortNumber(order.parentOrderId?orderById.get(order.parentOrderId):order)+'-'+String(doc.orderReturnSequence).padStart(2,'0')})),
         receiptDetails: order.receiptDetails ? {actual:objectValue(order.receiptDetails).actual,
           differences:objectValue(order.receiptDetails).differences} : null,
-        deferredDetails: order.deferredDetails||[],
+        deferredDetails: (Array.isArray(order.deferredDetails)?order.deferredDetails:[]).map((row:AnyRecord)=>({
+          itemId:row.itemId,kind:row.kind,packages:row.packages,amount:row.amount,
+        })),
+        undoTransferLineIds: order.parentOrderId&&order.status==='formed'&&orderById.get(order.parentOrderId)?.status==='formed'
+          ? order.lines.filter((line:AnyRecord)=>(Array.isArray(order.deferredDetails)?order.deferredDetails:[]).some((row:AnyRecord)=>
+            row.kind==='unavailable'&&row.undoSource&&this.purchaseLineIdentity(row.undoSource)===this.purchaseLineIdentity(line)))
+            .map((line:AnyRecord)=>line.id) : [],
         reconciliationSupported: true,
         status: order.status,
         supplier: order.supplier,
@@ -649,6 +655,10 @@ export class InventoryService {
       include:{lines:{orderBy:{position:'asc'}}}});
   }
 
+  private purchaseLineIdentity(line:AnyRecord) {
+    return JSON.stringify([text(line.itemId),text(line.offerId),text(line.sku),text(line.barcode)]);
+  }
+
   private purchasePlanRows(value:unknown,allowed:Set<string>) {
     if(!Array.isArray(value)||value.length>500)throw new BadRequestException('Некорректный состав заказа.');
     const seen=new Set<string>();
@@ -679,10 +689,18 @@ export class InventoryService {
       if(!allowed.has(text(row.itemId))||!['unavailable','shortage'].includes(text(row.kind))||
         !Number.isSafeInteger(row.packages)||row.packages<1||!Number.isFinite(row.amount)||row.amount<0)
         throw new BadRequestException('Некорректная отметка недовоза.');
-      const key=JSON.stringify([row.itemId,row.kind]);
+      const undoSource=row.kind==='unavailable'&&row.undoSource
+        ? this.purchasePlanRows([row.undoSource],allowed)[0] : null;
+      if(undoSource&&(undoSource.itemId!==row.itemId||undoSource.packages!==row.packages))
+        throw new BadRequestException('Некорректные данные для отмены переноса.');
+      const key=JSON.stringify([row.itemId,row.kind,undoSource?this.purchaseLineIdentity(undoSource):null,
+        undoSource?.packPrice,undoSource?.unit,undoSource?.packageSize]);
       const old=packed.get(key);
-      packed.set(key,{itemId:row.itemId,kind:row.kind,packages:(old?.packages||0)+row.packages,
-        amount:Math.round(((old?.amount||0)+row.amount)*100)/100});
+      const packages=(old?.packages||0)+row.packages;
+      packed.set(key,{itemId:row.itemId,kind:row.kind,packages,
+        amount:Math.round(((old?.amount||0)+row.amount)*100)/100,
+        ...(undoSource?{undoSource:{...undoSource,packages,position:old?.undoSource?.position??
+          (Number.isInteger(row.undoSource.position)&&row.undoSource.position>=0?row.undoSource.position:0)}}:{})});
     }
     const before=child?{lines:child.lines.map((line:AnyRecord)=>this.purchaseLineFacts(line)),deferredDetails:previous}:null;
     const deferredDetails=[...packed.values()] as Prisma.InputJsonValue;
@@ -721,6 +739,43 @@ export class InventoryService {
       await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
       if(remaining.length)await tx.inventoryPurchaseOrderLine.createMany({data:remaining.map(row=>({...row,tenantId,purchaseOrderId:order.id}))});
       await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{updatedAt:new Date()}});
+    },{timeout:20000,maxWait:10000});
+    return this.snapshot(tenantId);
+  }
+
+  async undoDeferredPurchaseOrderLine(tenantId:string,orderId:string,body:unknown,preview=false) {
+    const command=objectValue(body),line=text(command.lineId),expected=new Date(text(command.expectedUpdatedAt));
+    if(!line||!Number.isFinite(expected.getTime()))throw new BadRequestException('Откройте допзаказ заново.');
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      const reference=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}},select:{parentOrderId:true}});
+      const parentId=reference?.parentOrderId;
+      if(!parentId)throw new BadRequestException('Допзаказ не найден.');
+      // Lock in the same root-then-child order as receipt cancellation.
+      await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${parentId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+      const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId:parentId}},
+        include:{lines:{orderBy:{position:'asc'}}}});
+      const child=await this.lockLinkedPurchaseOrder(tx,tenantId,parentId);
+      if(!order||order.status!=='formed'||!child||child.orderId!==orderId||child.status!=='formed'||
+        child.updatedAt.getTime()!==expected.getTime())
+        throw new BadRequestException('Исходный заказ или допзаказ изменился. Откройте его заново.');
+      const details=Array.isArray(child.deferredDetails)?child.deferredDetails:[];
+      const plan=await planProfessionalPurchaseOrder('purchase-order-deferral',{
+        stage:'undo',order:this.linkedOrderFacts(order),followUp:this.linkedOrderFacts(child),line,details,
+      },{preview});
+      const allowed=new Set<string>([...order.lines,...child.lines].map((row:AnyRecord)=>row.itemId));
+      const originalRows=this.purchasePlanRows(plan.remaining,allowed);
+      const childRows=this.purchasePlanRows(plan.followUpLines,allowed);
+      if(!Array.isArray(plan.deferredDetails))throw new BadRequestException('Не удалось подтвердить отмену переноса.');
+      await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
+      await tx.inventoryPurchaseOrderLine.createMany({data:originalRows.map(row=>({...row,tenantId,purchaseOrderId:order.id}))});
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{updatedAt:new Date()}});
+      if(!childRows.length)await tx.inventoryPurchaseOrder.delete({where:{id:child.id}});
+      else{
+        await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:child.id}});
+        await tx.inventoryPurchaseOrderLine.createMany({data:childRows.map(row=>({...row,tenantId,purchaseOrderId:child.id}))});
+        await tx.inventoryPurchaseOrder.update({where:{id:child.id},data:{deferredDetails:plan.deferredDetails as Prisma.InputJsonValue}});
+      }
     },{timeout:20000,maxWait:10000});
     return this.snapshot(tenantId);
   }

@@ -212,6 +212,12 @@ export class InventoryController {
       request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
   }
 
+  @Post('orders/:orderId/undo-defer')
+  undoDeferOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.undoDeferredPurchaseOrderLine(request.auth!.tenantId, orderId, body,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
+  }
+
   @Post('orders/:orderId/correct')
   correctOrder(@Req() request: AuthenticatedRequest,@Param('orderId') orderId: string,@Body() body: unknown) {
     return this.inventory.correctPurchaseOrder(request.auth!.tenantId,orderId,body);
