@@ -716,7 +716,7 @@ export class InventoryService {
       const plan=await planProfessionalPurchaseOrder('purchase-order-deferral',{
         stage:'before-payment',order:this.linkedOrderFacts(order),followUp:this.linkedOrderFacts(child),entries:command.entries,
       });
-      const remaining=this.purchasePlanRows(plan.remaining,new Set(order.lines.map(line=>line.itemId)));
+      const remaining=this.purchasePlanRows(plan.remaining,new Set<string>(order.lines.map((line:AnyRecord)=>line.itemId)));
       await this.persistLinkedPurchaseOrder(tx,tenantId,order,child,plan);
       await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
       if(remaining.length)await tx.inventoryPurchaseOrderLine.createMany({data:remaining.map(row=>({...row,tenantId,purchaseOrderId:order.id}))});
@@ -895,7 +895,7 @@ export class InventoryService {
     const details=objectValue(order.receiptDetails), linked=objectValue(details.linked);
     await tx.$queryRaw`SELECT id FROM "InventorySupplierClaim" WHERE "tenantId"=${tenantId} AND "orderId"=${order.orderId} ORDER BY id FOR UPDATE`;
     const claims=await tx.inventorySupplierClaim.findMany({where:{tenantId,orderId:order.orderId}});
-    if(claims.some(claim=>claim.sourceKind!=='receipt-shortage'||decimalNumber(claim.settledAmount)!==0))
+    if(claims.some((claim:AnyRecord)=>claim.sourceKind!=='receipt-shortage'||decimalNumber(claim.settledAmount)!==0))
       throw new BadRequestException('Уже оформлен возврат или использован долг поставщика.');
     const linkedId=text(linked.orderId);
     if(linkedId){
@@ -913,7 +913,7 @@ export class InventoryService {
       }else await tx.inventoryPurchaseOrder.delete({where:{id:child.id}});
     }
     if(claims.length){
-      const ids=claims.map(claim=>claim.claimId);
+      const ids=claims.map((claim:AnyRecord)=>claim.claimId);
       if(await tx.inventorySupplierClaimSettlement.findFirst({where:{tenantId,claimId:{in:ids}}}))
         throw new BadRequestException('Долг поставщика уже использован.');
       await tx.inventorySupplierClaim.deleteMany({where:{tenantId,claimId:{in:ids}}});
@@ -1048,7 +1048,7 @@ export class InventoryService {
         where:{tenantId,operationId:order.financeOperationId,sourceType:'inventory-purchase-order',sourceId:orderId,status:'completed'},
         select:{id:true},
       }))throw new BadRequestException('Оплата заказа не найдена.');
-      if(reconcile&&decision.actual.some((row:AnyRecord)=>!text(row.id)||!items.some(item=>item.itemId===row.itemId)||
+      if(reconcile&&decision.actual.some((row:AnyRecord)=>!text(row.id)||!items.some((item:AnyRecord)=>item.itemId===row.itemId)||
         !Number.isSafeInteger(row.packages)||row.packages<=0||!Number.isFinite(Number(row.packPrice))||Number(row.packPrice)<0))
         throw new BadRequestException('Некорректные данные фактической приёмки.');
       const receivedAt=new Date(String(decision.receivedAt));
