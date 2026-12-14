@@ -21,7 +21,7 @@ jobs:
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-order-undo"
           git init -q "$fixture"
-          git -C "$fixture" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 6c967a60e7de17b628dbcb64f3e0b9ee87ff2361
+          git -C "$fixture" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 5431ab2abcf2e9c6db1e06258caf89137082f8ec
           git -C "$fixture" checkout --detach -q FETCH_HEAD
           npm install --prefix "$fixture" --no-audit --no-fund
           echo "PROFESSIONAL_WAREHOUSE_ROOT=$fixture" >> "$GITHUB_ENV"

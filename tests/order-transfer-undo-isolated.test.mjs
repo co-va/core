@@ -37,8 +37,17 @@ try{
   await db.inventoryPurchaseOrder.update({where:{tenantId_orderId:{tenantId,orderId:'second'}},data:{status:'paid',financeOperationId:'test-payment'}});
   const paid=await lookup('second');
   await undo(c2);
-  assert.deepEqual(await lookup('second'),paid,'Removing an item from the unpaid follow-up must not change the paid order at all');
+  const stillPaid=await lookup('second');
+  assert.deepEqual(shape(stillPaid),shape(paid),'Removing a follow-up item cannot change the paid order lines');
+  assert.equal(stillPaid.status,'paid');
+  assert.equal(stillPaid.financeOperationId,'test-payment');
   assert.equal(await childFor('second'),null);
+  await service.cancelPurchaseOrderPayment(tenantId,'second',{financeOperationId:'test-payment'});
+  const restoredSecond=await lookup('second');
+  assert.equal(restoredSecond.status,'formed');
+  assert.deepEqual(shape(restoredSecond),[['a',2,125.5,'A01'],['b',1,155,'']]);
+  assert.equal(await childFor('second'),null,'The restored item belongs to the original, not a recreated child');
+  assert.equal(restoredSecond.deferredDetails,null,'No pending or historical removal remains after payment cancellation');
   const c3=await open('third',3);
   await db.inventoryPurchaseOrder.update({where:{tenantId_orderId:{tenantId,orderId:'third'}},data:{status:'paid',financeOperationId:'test-cancel-payment'}});
   await service.cancelPurchaseOrderPayment(tenantId,'third',{financeOperationId:'test-cancel-payment'});

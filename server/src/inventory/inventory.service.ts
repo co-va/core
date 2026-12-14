@@ -778,6 +778,18 @@ export class InventoryService {
         await tx.inventoryPurchaseOrderLine.createMany({data:originalRows.map(row=>({...row,tenantId,purchaseOrderId:order.id}))});
         await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{updatedAt:new Date()}});
       }
+      if(order.status==='paid'&&plan.removedForPayment){
+        const open=objectValue(order.deferredDetails),prior=objectValue(open.removedWhilePaid);
+        const row=objectValue(plan.removedForPayment),original=child.lines.find((item:AnyRecord)=>item.id===line);
+        if(!original||this.purchaseLineIdentity(row)!==this.purchaseLineIdentity(original)||row.packages!==original.packages)
+          throw new BadRequestException('Некорректные данные для восстановления позиции.');
+        const [checked]=this.purchasePlanRows([row],allowed);
+        const rows=[...(prior.financeOperationId===order.financeOperationId&&Array.isArray(prior.rows)?prior.rows:[]),
+          {...checked,position:Number.isInteger(row.position)&&row.position>=0?row.position:100000}];
+        await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{deferredDetails:{
+          removedWhilePaid:{financeOperationId:order.financeOperationId,rows},
+        } as Prisma.InputJsonValue}});
+      }
       if(!childRows.length)await tx.inventoryPurchaseOrder.delete({where:{id:child.id}});
       else{
         await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:child.id}});
@@ -929,23 +941,39 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
-  async cancelPurchaseOrderPayment(tenantId: string, orderId: string, body: unknown) {
+  private async restoreUnorderedLinesAfterPayment(tx:Tx,tenantId:string,order:AnyRecord,preview:boolean) {
+    const stash=objectValue(objectValue(order.deferredDetails).removedWhilePaid);
+    if(!Array.isArray(stash.rows)||!stash.rows.length)return false;
+    const plan=await planProfessionalPurchaseOrder('purchase-order-deferral',{
+      stage:'restore-after-payment',order:this.linkedOrderFacts(order),paymentStash:stash,
+    },{preview});
+    const allowed=new Set<string>([...order.lines,...stash.rows].map((row:AnyRecord)=>text(row.itemId)));
+    const remaining=this.purchasePlanRows(plan.remaining,allowed);
+    if(!remaining.length)throw new BadRequestException('Не удалось восстановить позиции исходного заказа.');
+    await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
+    await tx.inventoryPurchaseOrderLine.createMany({data:remaining.map(row=>({...row,tenantId,purchaseOrderId:order.id}))});
+    return true;
+  }
+
+  async cancelPurchaseOrderPayment(tenantId: string, orderId: string, body: unknown, preview=false) {
     const operationId=text(objectValue(body).financeOperationId);
     if(!operationId)throw new BadRequestException('Обновите заказ перед отменой оплаты.');
     await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
-      const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}}});
+      const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}},
+        include:{lines:{orderBy:{position:'asc'}}}});
       if(!order)throw new NotFoundException('Заказ не найден.');
       if(order.status==='received'||order.receivedAt||order.receiptMovementId)
         throw new BadRequestException('После приёмки оплату нельзя отменить отдельно.');
       const alreadyFormed=order.status==='formed'&&!order.financeOperationId;
       if(!alreadyFormed&&(order.status!=='paid'||order.financeOperationId!==operationId))
         throw new BadRequestException('Оплата изменилась. Обновите заказ.');
+      const restored=!alreadyFormed&&await this.restoreUnorderedLinesAfterPayment(tx,tenantId,order,preview);
       await this.finance.cancelInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,operationId,alreadyFormed);
       if(alreadyFormed)return;
       const updated=await tx.inventoryPurchaseOrder.updateMany({
         where:{tenantId,orderId,status:'paid',financeOperationId:operationId},
-        data:{status:'formed',paidAt:null,financeOperationId:'',supplierInvoiceNumber:''},
+        data:{status:'formed',paidAt:null,financeOperationId:'',supplierInvoiceNumber:'',...(restored?{deferredDetails:Prisma.DbNull}:{})},
       });
       if(updated.count!==1)throw new BadRequestException('Заказ изменился.');
     },{timeout:60000,maxWait:10000});

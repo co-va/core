@@ -267,7 +267,8 @@ export class InventoryController {
 
   @Post('orders/:orderId/cancel-payment')
   cancelOrderPayment(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
-    return this.inventory.cancelPurchaseOrderPayment(request.auth!.tenantId,orderId,body);
+    return this.inventory.cancelPurchaseOrderPayment(request.auth!.tenantId,orderId,body,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
   }
 
   @Post('orders/:orderId/pay')
