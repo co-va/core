@@ -4,6 +4,7 @@ import { installProfessionalPlannerFixture } from './warehouse-planner-fixture.m
 const require=createRequire(import.meta.url);
 require('../server/node_modules/reflect-metadata');
 const {PrismaClient}=require('../server/node_modules/@prisma/client');
+const {FinanceService}=require('../server/dist/finance/finance.service.js');
 const {InventoryService}=require('../server/dist/inventory/inventory.service.js');
 const restoreFetch=await installProfessionalPlannerFixture();
 const db=new PrismaClient();
@@ -62,4 +63,38 @@ try{
   assert.equal(await db.inventorySupplierClaim.count({where:{tenantId}}),0);
   assert.equal(await db.financeOperation.count({where:{tenantId}}),0);
   console.log('PASS: database round trip, paid source preserved, no cancelled history, payment cancellation leaves the follow-up');
+
+  // Use the real finance service here, not the stub used above to isolate
+  // the single-line and concurrency cases. This DB is created for this CI job.
+  const real=new InventoryService(db,new FinanceService(db,undefined));
+  real.snapshot=service.snapshot;
+  const mixed=await db.inventoryPurchaseOrder.create({data:{tenantId,orderId:'mixed',displaySequence:4,supplier:'Тестовый поставщик',
+    lines:{create:[...lines,{tenantId,itemId:'c',name:'Перчатки',position:2,unit:'шт',packages:1,packPrice:300,packageSize:1,sku:'C01'}]}},
+    include:{lines:{orderBy:{position:'asc'}}}});
+  await real.deferPurchaseOrder(tenantId,'mixed',{expectedUpdatedAt:mixed.updatedAt.toISOString(),
+    entries:mixed.lines.slice(0,2).map(row=>({lineId:row.id,packages:row.packages}))});
+  const mixedChild=await childFor('mixed');
+  assert.equal(mixedChild.lines.length,2);
+  await real.payPurchaseOrder(tenantId,'mixed',{walletId:'isolated-wallet',walletName:'Тестовый кошелёк'});
+  const mixedPaid=await lookup('mixed');
+  assert.equal(mixedPaid.status,'paid');
+  assert.deepEqual(shape(mixedPaid),[['c',1,300,'C01']]);
+  const financeOperationId=mixedPaid.financeOperationId;
+  const ledger=()=>db.financeLedgerEntry.findMany({where:{tenantId,sourceType:'inventory-purchase-order',sourceId:'mixed'},orderBy:{direction:'asc'}});
+  const shapeLedger=rows=>rows.map(row=>[row.walletId,row.direction,Number(row.amount)]);
+  assert.deepEqual(shapeLedger(await ledger()),[['isolated-wallet','OUT',300]]);
+  await real.undoDeferredPurchaseOrderLine(tenantId,mixedChild.orderId,{lineId:mixedChild.lines.find(row=>row.itemId==='a').id,
+    expectedUpdatedAt:mixedChild.updatedAt.toISOString()});
+  assert.deepEqual(shape(await lookup('mixed')),[['c',1,300,'C01']]);
+  assert.deepEqual(shapeLedger(await ledger()),[['isolated-wallet','OUT',300]]);
+  await real.cancelPurchaseOrderPayment(tenantId,'mixed',{financeOperationId});
+  await real.cancelPurchaseOrderPayment(tenantId,'mixed',{financeOperationId});
+  const finalMixed=await lookup('mixed'), finalChild=await childFor('mixed');
+  assert.equal(finalMixed.status,'formed');
+  assert.equal(finalMixed.deferredDetails,null);
+  assert.deepEqual(shape(finalMixed),[['a',2,125.5,'A01'],['c',1,300,'C01']]);
+  assert.equal(finalChild.orderId,mixedChild.orderId);
+  assert.deepEqual(shape(finalChild),[['b',1,155,'']]);
+  assert.deepEqual(shapeLedger(await ledger()),[['isolated-wallet','IN',300],['isolated-wallet','OUT',300]]);
+  console.log('PASS: mixed transfer and actual wallet cancellation, once, in PostgreSQL');
 }finally{restoreFetch();await db.$disconnect();}
