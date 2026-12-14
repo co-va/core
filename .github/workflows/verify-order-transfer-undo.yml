@@ -1,0 +1,47 @@
+name: Verify order transfer undo without deployment
+on:
+  push:
+    branches: [verify/order-transfer-undo]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      DATABASE_URL: postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Fetch paired Professional checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/professional-order-undo"
+          git init -q "$fixture"
+          git -C "$fixture" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 6c967a60e7de17b628dbcb64f3e0b9ee87ff2361
+          git -C "$fixture" checkout --detach -q FETCH_HEAD
+          npm install --prefix "$fixture" --no-audit --no-fund
+          echo "PROFESSIONAL_WAREHOUSE_ROOT=$fixture" >> "$GITHUB_ENV"
+      - name: Build Core
+        run: |
+          npm install --prefix server --no-audit --no-fund
+          npm run prisma:generate --prefix server
+          npm run build --prefix server
+      - name: Run in isolated PostgreSQL with the paired planner
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml up -d db
+          for i in {1..30}; do
+            if docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          npm run prisma:deploy --prefix server
+          node "$PROFESSIONAL_WAREHOUSE_ROOT/scripts/ci/order-disposition-smoke.mjs"
+          node tests/order-transfer-undo-isolated.test.mjs
+      - name: Remove isolated database
+        if: always()
+        run: docker compose -f docker-compose.staging.yml down -v
