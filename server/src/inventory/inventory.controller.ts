@@ -206,6 +206,11 @@ export class InventoryController {
     return this.inventory.updatePurchaseOrder(request.auth!.tenantId, orderId, body);
   }
 
+  @Post('orders/:orderId/defer')
+  deferOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.deferPurchaseOrder(request.auth!.tenantId, orderId, body);
+  }
+
   @Post('orders/:orderId/correct')
   correctOrder(@Req() request: AuthenticatedRequest,@Param('orderId') orderId: string,@Body() body: unknown) {
     return this.inventory.correctPurchaseOrder(request.auth!.tenantId,orderId,body);

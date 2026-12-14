@@ -947,10 +947,19 @@ model CommercialTariffLimit {
 }
 
 // Procurement owns a planned purchase; InventoryMovement alone owns stock changes.
+model InventoryPurchaseOrderCounter {
+  tenantId String @id
+  nextSequence Int
+}
+
 model InventoryPurchaseOrder {
   id                 String   @id @default(cuid())
   tenantId           String
   orderId            String
+  displaySequence    Int?
+  parentOrderId      String?
+  receiptDetails     Json?
+  deferredDetails    Json?
   status             String   @default("formed")
   supplier           String   @default("")
   note               String   @default("")
@@ -965,6 +974,8 @@ model InventoryPurchaseOrder {
   lines InventoryPurchaseOrderLine[]
 
   @@unique([tenantId, orderId])
+  @@unique([tenantId, displaySequence])
+  @@unique([tenantId, parentOrderId])
   @@index([tenantId, status, createdAt])
 }
 
@@ -1352,6 +1363,7 @@ model InventoryMovement {
   tenantId           String
   movementId         String
   kind               String
+  orderReturnSequence Int?
   status             String   @default("completed")
   sourceType         String   @default("")
   sourceId           String   @default("")
@@ -1369,6 +1381,7 @@ model InventoryMovement {
   lines InventoryMovementLine[]
 
   @@unique([tenantId, movementId])
+  @@unique([tenantId, sourceId, orderReturnSequence])
   @@index([tenantId, occurredAt])
   @@index([tenantId, sourceType, sourceId])
   @@index([tenantId, recordId])
