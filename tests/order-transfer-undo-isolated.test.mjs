@@ -98,4 +98,29 @@ try{
   assert.deepEqual(shape(finalChild),shape(mixedChild).filter(([itemId])=>itemId==='b'));
   assert.deepEqual(shapeLedger(await ledger()),[['isolated-wallet','IN',300],['isolated-wallet','OUT',300]]);
   console.log('PASS: mixed transfer and actual wallet cancellation, once, in PostgreSQL');
+
+  // A supplier sent 8G instead of 8C: persist only what was actually delivered.
+  await db.inventoryItem.createMany({data:[
+    {tenantId,itemId:'8c',name:'8C',sku:'8C',unit:'г',packageQuantity:85,position:1},
+    {tenantId,itemId:'8g',name:'8G',sku:'8G',unit:'г',packageQuantity:85,position:2},
+  ]});
+  await db.inventoryPurchaseOrder.create({data:{tenantId,orderId:'replacement',displaySequence:5,supplier:'Тестовый поставщик',
+    lines:{create:[{tenantId,itemId:'8c',name:'8C',sku:'8C',unit:'г',packageSize:85,packages:1,packPrice:300,position:0}]}}});
+  await real.payPurchaseOrder(tenantId,'replacement',{walletId:'isolated-wallet',walletName:'Тестовый кошелёк'});
+  const replacementPaid=await lookup('replacement');
+  const receivedAt=new Date().toISOString();
+  await real.receivePurchaseOrder(tenantId,'replacement',{receivedAt,storageLocationId:'primary',
+    expectedUpdatedAt:replacementPaid.updatedAt.toISOString(),
+    discrepancies:[{lineId:replacementPaid.lines[0].id,packages:1,replacementItemId:'8g'}]});
+  const replacementReceived=await lookup('replacement'), missing=await childFor('replacement');
+  assert.equal(replacementReceived.status,'received');
+  assert.deepEqual(replacementReceived.receiptDetails.actual.map(row=>[row.itemId,row.packages]),[['8g',1]]);
+  assert.deepEqual(missing.lines.map(row=>[row.itemId,row.packages]),[['8c',1]]);
+  const inbound=await db.inventoryMovement.findMany({where:{tenantId,sourceType:'inventory-purchase-order',sourceId:'replacement'},
+    include:{lines:{include:{item:true}}}});
+  assert.equal(inbound.length,1);
+  assert.deepEqual(inbound[0].lines.map(row=>[row.item.itemId,row.storageLocationId,Number(row.quantity),row.direction]),
+    [['8g','primary',85,'IN']]);
+  assert.equal(await db.inventorySupplierClaim.count({where:{tenantId,orderId:'replacement'}}),0);
+  console.log('PASS: actual 8G on the primary shelf; ordered 8C stays in the linked order');
 }finally{restoreFetch();await db.$disconnect();}
