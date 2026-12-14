@@ -1009,7 +1009,8 @@ export class InventoryService {
       }
       const updated=await tx.inventoryPurchaseOrder.updateMany({
         where:{tenantId,orderId,status:'received',financeOperationId,receiptMovementId},
-        data:{status:'formed',paidAt:null,receivedAt:null,financeOperationId:'',receiptMovementId:'',supplierInvoiceNumber:'',receiptDetails:Prisma.DbNull},
+        data:{status:'formed',paidAt:null,receivedAt:null,financeOperationId:'',receiptMovementId:'',supplierInvoiceNumber:'',
+          ...(order.receiptDetails?{receiptDetails:Prisma.DbNull}:{})},
       });
       if(updated.count!==1)throw new BadRequestException('Заказ изменился.');
     },{timeout:60000,maxWait:10000});
