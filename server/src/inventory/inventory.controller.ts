@@ -281,6 +281,20 @@ export class InventoryController {
     return this.inventory.refundSupplierClaim(request.auth!.tenantId, claimId, body);
   }
 
+  @Get('orders/:orderId/recover-replacement')
+  previewPurchaseReplacement(@Req() request:AuthenticatedRequest,@Param('orderId') orderId:string) {
+    const auth=request.auth!;
+    return this.inventory.recoverPurchaseOrderReplacement(auth.tenantId,orderId,auth.platformAccountId,null,false,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
+  }
+
+  @Post('orders/:orderId/recover-replacement')
+  recoverPurchaseReplacement(@Req() request:AuthenticatedRequest,@Param('orderId') orderId:string,@Body() body:unknown) {
+    const auth=request.auth!;
+    return this.inventory.recoverPurchaseOrderReplacement(auth.tenantId,orderId,auth.platformAccountId,body,true,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
+  }
+
   @Post('orders/:orderId/receive')
   receiveOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
     return this.inventory.receivePurchaseOrder(request.auth!.tenantId, orderId, body,
