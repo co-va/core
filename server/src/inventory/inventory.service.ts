@@ -516,9 +516,14 @@ export class InventoryService {
         deferredDetails: (Array.isArray(order.deferredDetails)?order.deferredDetails:[]).map((row:AnyRecord)=>({
           itemId:row.itemId,kind:row.kind,packages:row.packages,amount:row.amount,
         })),
-        undoTransferLineIds: order.parentOrderId&&order.status==='formed'&&orderById.get(order.parentOrderId)?.status==='formed'
-          ? order.lines.filter((line:AnyRecord)=>(Array.isArray(order.deferredDetails)?order.deferredDetails:[]).some((row:AnyRecord)=>
-            row.kind==='unavailable'&&row.undoSource&&this.purchaseLineIdentity(row.undoSource)===this.purchaseLineIdentity(line)))
+        undoTransferMode: order.parentOrderId&&order.status==='formed'
+          ? orderById.get(order.parentOrderId)?.status==='formed'?'restore':
+            ['paid','received'].includes(orderById.get(order.parentOrderId)?.status)?'remove':'' : '',
+        undoTransferLineIds: order.parentOrderId&&order.status==='formed'
+          ? order.lines.filter((line:AnyRecord)=>['paid','received'].includes(orderById.get(order.parentOrderId)?.status)||
+            orderById.get(order.parentOrderId)?.status==='formed'&&
+            (Array.isArray(order.deferredDetails)?order.deferredDetails:[]).some((row:AnyRecord)=>
+              row.kind==='unavailable'&&row.undoSource&&this.purchaseLineIdentity(row.undoSource)===this.purchaseLineIdentity(line)))
             .map((line:AnyRecord)=>line.id) : [],
         reconciliationSupported: true,
         status: order.status,
@@ -756,7 +761,7 @@ export class InventoryService {
       const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId:parentId}},
         include:{lines:{orderBy:{position:'asc'}}}});
       const child=await this.lockLinkedPurchaseOrder(tx,tenantId,parentId);
-      if(!order||order.status!=='formed'||!child||child.orderId!==orderId||child.status!=='formed'||
+      if(!order||!['formed','paid','received'].includes(order.status)||!child||child.orderId!==orderId||child.status!=='formed'||
         child.updatedAt.getTime()!==expected.getTime())
         throw new BadRequestException('Исходный заказ или допзаказ изменился. Откройте его заново.');
       const details=Array.isArray(child.deferredDetails)?child.deferredDetails:[];
@@ -764,12 +769,15 @@ export class InventoryService {
         stage:'undo',order:this.linkedOrderFacts(order),followUp:this.linkedOrderFacts(child),line,details,
       },{preview});
       const allowed=new Set<string>([...order.lines,...child.lines].map((row:AnyRecord)=>row.itemId));
-      const originalRows=this.purchasePlanRows(plan.remaining,allowed);
       const childRows=this.purchasePlanRows(plan.followUpLines,allowed);
-      if(!Array.isArray(plan.deferredDetails))throw new BadRequestException('Не удалось подтвердить отмену переноса.');
-      await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
-      await tx.inventoryPurchaseOrderLine.createMany({data:originalRows.map(row=>({...row,tenantId,purchaseOrderId:order.id}))});
-      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{updatedAt:new Date()}});
+      if(!Array.isArray(plan.deferredDetails)||plan.restoreOriginal!==(order.status==='formed'))
+        throw new BadRequestException('Не удалось подтвердить отмену переноса.');
+      if(plan.restoreOriginal){
+        const originalRows=this.purchasePlanRows(plan.remaining,allowed);
+        await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
+        await tx.inventoryPurchaseOrderLine.createMany({data:originalRows.map(row=>({...row,tenantId,purchaseOrderId:order.id}))});
+        await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{updatedAt:new Date()}});
+      }
       if(!childRows.length)await tx.inventoryPurchaseOrder.delete({where:{id:child.id}});
       else{
         await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:child.id}});
