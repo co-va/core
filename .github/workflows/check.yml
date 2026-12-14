@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-warehouse-fixture"
-          sha="aa276a5eef636af0b4ccacdbaf9c6e553fa2cd83"
+          sha="a390f2ebbf5a09ffa19db52d62c478ca45ed5364"
           git init -q "$fixture"
           git -C "$fixture" remote add origin https://github.com/co-va/professional.git
           git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
@@ -83,6 +83,8 @@ jobs:
         run: npm run build --prefix server
       - name: Domain regression tests
         run: npm test
+      - name: Verify existing receipt recovery without moving stock or money
+        run: node tests/inventory-receipt-recovery.test.mjs
       - name: Verify independent purchase-order counterparty assignment
         run: node tests/inventory-order-counterparty-assignment.test.mjs
       - name: Verify independent Inventory criteria runtime

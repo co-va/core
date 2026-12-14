@@ -1017,6 +1017,67 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
+  // Backfill the missing linked document for a legacy same-price correction.
+  // Never replay the receipt, change a stock allocation or touch the wallet.
+  async recoverPurchaseOrderReplacement(tenantId:string,orderId:string,actorId:string,body:unknown,apply=false,preview=false) {
+    const membership=await this.prisma.membership.findUnique({where:{tenantId_platformAccountId:{tenantId,platformAccountId:actorId}}});
+    if(membership?.role!=='OWNER')throw new ForbiddenException('Восстановление заказа доступно владельцу.');
+    const saved=await this.prisma.$transaction(async(tx:Tx)=>{
+      await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+      const order=await tx.inventoryPurchaseOrder.findUnique({
+        where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
+      });
+      if(!order||order.status!=='received'||order.parentOrderId||!order.financeOperationId||!order.receiptMovementId||order.receiptDetails||
+        await this.lockLinkedPurchaseOrder(tx,tenantId,orderId)||
+        await tx.inventorySupplierClaim.findFirst({where:{tenantId,orderId},select:{id:true}}))
+        throw new BadRequestException('Нет подходящей приёмки без допзаказа.');
+      const [movement,payment]=await Promise.all([
+        tx.inventoryMovement.findUnique({where:{tenantId_movementId:{tenantId,movementId:order.receiptMovementId}},
+          include:{lines:{select:{direction:true,item:{select:{itemId:true}}}}}}),
+        tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:order.financeOperationId}}}),
+      ]);
+      if(!movement||movement.status!=='completed'||movement.kind!=='RECEIPT'||movement.sourceType!=='inventory-purchase-order'||
+        movement.sourceId!==orderId||!movement.lines.length||movement.lines.some((row:AnyRecord)=>row.direction!=='IN')||
+        !payment||payment.sourceType!=='inventory-purchase-order'||payment.sourceId!==orderId||payment.status!=='completed')
+        throw new BadRequestException('Исходные приход и оплата не подтверждены.');
+      const data=objectValue(payment.data);
+      const log=Array.isArray(data.purchaseCorrections)?data.purchaseCorrections.at(-1):null;
+      const before=objectValue(data.previousPurchaseOrder);
+      if(!log?.id||!Number.isFinite(log.total)||log.total!==log.previousTotal||!text(log.reason)||!Array.isArray(before.lines)||
+        objectValue(data.purchaseReceiptCheckpoint).receiptMovementId!==movement.movementId)
+        throw new BadRequestException('В истории оплаты нет подтверждённой замены без изменения суммы.');
+      const ids=[...new Set<string>([...order.lines,...before.lines].map((row:AnyRecord)=>text(row.itemId)))];
+      const catalog=await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null},
+        select:{itemId:true,name:true,unit:true,manufacturer:true,packageQuantity:true}});
+      const facts={order:this.linkedOrderFacts(order),before:{supplier:before.supplier,lines:before.lines},reason:text(log.reason),
+        stockItems:catalog.map((row:AnyRecord)=>({...row,packageQuantity:decimalNumber(row.packageQuantity)})),
+        receivedItemIds:movement.lines.map((row:AnyRecord)=>row.item.itemId)};
+      const revision=createHash('sha256').update(JSON.stringify([tenantId,orderId,order.updatedAt,movement.movementId,log.id,facts])).digest('hex');
+      if(apply&&text(objectValue(body).revision)!==revision)
+        throw new BadRequestException('Заказ изменился. Откройте восстановление заново.');
+      const plan=await planProfessionalPurchaseOrder('purchase-order-recover-replacement',facts,{preview});
+      const original=objectValue(plan?.original), current=order.lines.find((line:AnyRecord)=>line.id===original.id);
+      if(!current||current.itemId===original.itemId||!ids.includes(original.itemId)||!Array.isArray(plan.actual)||
+        plan.actual.length!==order.lines.length||!Array.isArray(plan.differences)||plan.differences.length!==1||
+        plan.differences[0].itemId!==original.itemId||plan.differences[0].replacementItemId!==current.itemId||
+        plan.followUp?.lines?.length!==1||plan.followUp.lines[0].itemId!==original.itemId)
+        throw new BadRequestException('План восстановления не подтверждён.');
+      const matched={revision,missingName:original.name,receivedName:current.name,packages:original.packages};
+      if(!apply)return matched;
+      const fields=this.purchasePlanRows([original],new Set(ids))[0];
+      const {position:_,...line}=fields;
+      const linked=await this.persistLinkedPurchaseOrder(tx,tenantId,{
+        ...order,lines:order.lines.map((source:AnyRecord)=>source.id===current.id?{...source,...line}:source),
+      },null,plan);
+      await tx.inventoryPurchaseOrderLine.update({where:{id:current.id},data:line});
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{
+        receiptDetails:{actual:plan.actual,differences:plan.differences,linked} as Prisma.InputJsonValue,
+      }});
+      return matched;
+    },{timeout:20000,maxWait:10000});
+    return apply?this.snapshot(tenantId):saved;
+  }
+
   async receivePurchaseOrder(tenantId: string, orderId: string, body: unknown, preview=false) {
     const raw=objectValue(body);
     const reconcile=Array.isArray(raw.discrepancies)&&raw.discrepancies.length>0;
