@@ -17,7 +17,7 @@ jobs:
           stage='https://professional-volokovykh.msk1.amvera.tech'
           old="$(curl -sS -m 8 -o /tmp/core-old -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "$core/inventory/orders/anonymous-deployment-probe/pay" 2>/dev/null || true)"
           echo "known_core_route=$old"
-          for i in {1..27}; do
+          for i in {1..2}; do
             h="$(curl -sS -m 8 "$core/health" 2>/dev/null || true)"
             route="$(curl -sS -m 8 -o /tmp/core-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{}' "$core/inventory/orders/anonymous-deployment-probe/defer" 2>/dev/null || true)"
             planner="$(curl -sS -m 8 -o /tmp/planner-response -w '%{http_code}' -H 'Content-Type: application/json' -d '{"intent":"purchase-order-deferral","revision":"0000000000000000000000000000000000000000000000000000000000000000","facts":{}}' "$stage/api/professional/inventory/purchase-order-plan" 2>/dev/null || true)"
@@ -30,6 +30,6 @@ jobs:
               echo "Core route response:"; head -c 250 /tmp/core-response; echo
               echo "Staging planner response:"; head -c 250 /tmp/planner-response; echo
             fi
-            sleep 25
+            sleep 3
           done
           exit 1
