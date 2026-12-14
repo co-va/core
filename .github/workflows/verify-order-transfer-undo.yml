@@ -7,7 +7,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     env:
       DATABASE_URL: postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public
     steps:
@@ -21,7 +21,7 @@ jobs:
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-order-undo"
           git init -q "$fixture"
-          git -C "$fixture" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 5431ab2abcf2e9c6db1e06258caf89137082f8ec
+          git -C "$fixture" fetch --no-tags --depth=1 https://github.com/co-va/professional.git f3083ddbf3ee79628062b56b2fca80e78357218c
           git -C "$fixture" checkout --detach -q FETCH_HEAD
           npm install --prefix "$fixture" --no-audit --no-fund
           echo "PROFESSIONAL_WAREHOUSE_ROOT=$fixture" >> "$GITHUB_ENV"
@@ -42,6 +42,12 @@ jobs:
           npm run prisma:deploy --prefix server
           node "$PROFESSIONAL_WAREHOUSE_ROOT/scripts/ci/order-disposition-smoke.mjs"
           node tests/order-transfer-undo-isolated.test.mjs
+      - name: Build and verify the actual Professional server image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --progress=plain -t professional-staging-check "$PROFESSIONAL_WAREHOUSE_ROOT"
+          bash "$PROFESSIONAL_WAREHOUSE_ROOT/scripts/verify-image-runtime.sh" professional-staging-check
       - name: Remove isolated database
         if: always()
         run: docker compose -f docker-compose.staging.yml down -v
