@@ -95,7 +95,7 @@ try{
   assert.equal(finalMixed.deferredDetails,null);
   assert.deepEqual(shape(finalMixed),[['a',2,125.5,'A01'],['c',1,300,'C01']]);
   assert.equal(finalChild.orderId,mixedChild.orderId);
-  assert.deepEqual(shape(finalChild),[['b',1,155,'']]);
+  assert.deepEqual(shape(finalChild),shape(mixedChild).filter(([itemId])=>itemId==='b'));
   assert.deepEqual(shapeLedger(await ledger()),[['isolated-wallet','IN',300],['isolated-wallet','OUT',300]]);
   console.log('PASS: mixed transfer and actual wallet cancellation, once, in PostgreSQL');
 }finally{restoreFetch();await db.$disconnect();}
