@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: 17e3be49f5745920c1a2900ca121b9dd8fa3fdbe
+      PROFESSIONAL_CANDIDATE_SHA: ec6a6a8dab5115bf4b3b0579809b35c0db87294c
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -80,3 +80,13 @@ jobs:
             tests/inventory-position-order.test.mjs \
             tests/inventory-counterparty-catalog.test.mjs \
             tests/inventory-counterparty-runtime.test.mjs
+
+      - name: Verify the Professional formation screen in an isolated browser
+        if: github.ref_name == 'candidate/single-order-formation-storage'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROFESSIONAL_PAYMENT_TEST_ROOT"
+          docker build --progress=plain -t professional-release .
+          bash scripts/verify-image-runtime.sh professional-release
+          bash scripts/verify-preview-routing.sh
