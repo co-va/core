@@ -1,7 +1,7 @@
 name: Professional warehouse acceptance
 on:
   push:
-    branches: [candidate/professional-purchase-orders, fix/linked-purchase-order-selection]
+    branches: [candidate/professional-purchase-orders, fix/linked-purchase-order-selection, candidate/single-order-formation-storage]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: 264fe57298ec8015d35f5ab42df6759d1195ed8b
+      PROFESSIONAL_CANDIDATE_SHA: 17e3be49f5745920c1a2900ca121b9dd8fa3fdbe
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

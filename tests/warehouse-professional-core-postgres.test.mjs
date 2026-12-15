@@ -145,6 +145,23 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.equal(order.note,'Проверка');assert.equal(order.lines[0].packages,3);
     await call('POST',orderPath+'/receive',{receivedAt:new Date().toISOString(),allocations:[]},/только оплаченный заказ/i);
     const readOrderRows=async()=> (await call('GET','')).orders;
+    const initialList=(await readOrderRows()).find(row=>row.orderId===order.orderId);
+    assert.equal(initialList.draftListSupported,true);
+    const frozenLine=initialList.lines[0],availabilityPath=orderPath+'/line-availability';
+    await call('PATCH',availabilityPath,{expectedUpdatedAt:initialList.updatedAt,changes:[
+      {lineId:frozenLine.lineId,availability:'deferred'},{lineId:'unrelated-line',availability:'active'},
+    ]},/изменился/);
+    assert.equal((await readOrderRows()).find(row=>row.orderId===order.orderId).lines[0].availability,'active');
+    await call('PATCH',availabilityPath,{expectedUpdatedAt:initialList.updatedAt,changes:[{lineId:frozenLine.lineId,availability:'deferred'}]});
+    const postponed=(await readOrderRows()).find(row=>row.orderId===order.orderId);
+    assert.equal(postponed.orderId,initialList.orderId);
+    assert.equal(postponed.followUpOrderId,'');
+    assert.deepEqual(postponed.lines,[{...frozenLine,availability:'deferred'}]);
+    await call('POST',orderPath+'/pay',{walletId:'isolated-wallet'},/отложенными/);
+    await call('PATCH',availabilityPath,{expectedUpdatedAt:postponed.updatedAt,changes:[{lineId:frozenLine.lineId,availability:'active'}]});
+    assert.deepEqual((await readOrderRows()).find(row=>row.orderId===order.orderId).lines,[frozenLine]);
+    assert.equal(await db.financeOperation.count({where:{tenantId}}),0);
+    assert.equal(await db.inventoryMovement.count({where:{tenantId}}),0);
     const plannedParent=(await readOrderRows()).find(row=>row.orderId===order.orderId);
     await call('POST',orderPath+'/defer',{entries:[{lineId:plannedParent.lines[0].lineId,packages:1}],expectedUpdatedAt:plannedParent.updatedAt});
     let child=(await readOrderRows()).find(row=>row.parentOrderId===order.orderId);

@@ -1033,6 +1033,7 @@ model InventoryPurchaseOrderLine {
   sku              String?
   barcode          String?
   position         Int      @default(0)
+  availability     String   @default("active")
 
   order InventoryPurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
 
