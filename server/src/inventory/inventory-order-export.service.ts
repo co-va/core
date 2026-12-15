@@ -33,7 +33,7 @@ export class InventoryOrderExportService {
       orderId: order.orderId,
       ...(displayNumber?{displayNumber}:{}),
       createdAt: order.createdAt,
-      lines: order.lines.map(line => ({
+      lines: order.lines.filter(line=>line.availability==='active').map(line => ({
         article: line.sku ?? (articles.get(line.itemId) || ''),
         name: String(line.name || ''),
         packages: Number(line.packages),

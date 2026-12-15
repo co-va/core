@@ -145,6 +145,39 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.equal(order.note,'Проверка');assert.equal(order.lines[0].packages,3);
     await call('POST',orderPath+'/receive',{receivedAt:new Date().toISOString(),allocations:[]},/только оплаченный заказ/i);
     const readOrderRows=async()=> (await call('GET','')).orders;
+    const initialList=(await readOrderRows()).find(row=>row.orderId===order.orderId);
+    assert.equal(initialList.draftListSupported,true);
+    const frozenLine=initialList.lines[0],availabilityPath=orderPath+'/line-availability';
+    await call('PATCH',availabilityPath,{expectedUpdatedAt:initialList.updatedAt,changes:[
+      {lineId:frozenLine.lineId,availability:'deferred'},{lineId:'unrelated-line',availability:'active'},
+    ]},/изменился/);
+    assert.equal((await readOrderRows()).find(row=>row.orderId===order.orderId).lines[0].availability,'active');
+    await call('PATCH',availabilityPath,{expectedUpdatedAt:initialList.updatedAt,changes:[{lineId:frozenLine.lineId,availability:'deferred'}]});
+    const postponed=(await readOrderRows()).find(row=>row.orderId===order.orderId);
+    assert.equal(postponed.orderId,initialList.orderId);
+    assert.equal(postponed.followUpOrderId,'');
+    assert.deepEqual(postponed.lines,[{...frozenLine,availability:'deferred'}]);
+    await call('POST',orderPath+'/pay',{walletId:'isolated-wallet'},/отложенными/);
+    const transfer=async(expected,availability)=> {
+      await call('PATCH',availabilityPath,{expectedUpdatedAt:expected.updatedAt,changes:[{lineId:frozenLine.lineId,availability}]});
+      const rows=await readOrderRows(),updated=rows.find(row=>row.orderId===order.orderId);
+      assert.equal(rows.length,1);
+      assert.equal(updated.followUpOrderId,'');
+      assert.deepEqual(updated.lines,[{...frozenLine,availability}]);
+      return updated;
+    };
+    await call('PATCH',availabilityPath,{expectedUpdatedAt:postponed.updatedAt,changes:[
+      {lineId:frozenLine.lineId,availability:'deferred:3'},
+    ]},/изменился/);
+    const second=await transfer(postponed,'deferred:2');
+    const third=await transfer(second,'deferred:3');
+    const backSecond=await transfer(third,'deferred:2');
+    const backFirst=await transfer(backSecond,'deferred');
+    await transfer(backFirst,'active');
+    assert.equal(await db.financeOperation.count({where:{tenantId}}),0);
+    assert.equal(await db.inventoryMovement.count({where:{tenantId}}),0);
+    // Reset the quote for the other assertions in this existing acceptance test.
+    await call('PUT',orderPath,{supplier:'Поставка',note:'Проверка',lines:products(3)});
     const plannedParent=(await readOrderRows()).find(row=>row.orderId===order.orderId);
     await call('POST',orderPath+'/defer',{entries:[{lineId:plannedParent.lines[0].lineId,packages:1}],expectedUpdatedAt:plannedParent.updatedAt});
     let child=(await readOrderRows()).find(row=>row.parentOrderId===order.orderId);

@@ -228,6 +228,11 @@ export class InventoryController {
     return this.inventory.updatePurchaseOrderNote(request.auth!.tenantId, orderId, body);
   }
 
+  @Patch('orders/:orderId/line-availability')
+  updateOrderLineAvailability(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.updateOrderLineAvailability(request.auth!.tenantId, orderId, body);
+  }
+
   @Post('orders/:orderId/counterparty')
   assignOrderCounterparty(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
     return this.inventory.assignPurchaseOrderCounterparty(request.auth!.tenantId, orderId, body);
