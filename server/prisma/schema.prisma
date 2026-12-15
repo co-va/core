@@ -947,6 +947,16 @@ model CommercialTariffLimit {
 }
 
 // Procurement owns a planned purchase; InventoryMovement alone owns stock changes.
+model InventoryDraftListMigrationCheckpoint {
+  tenantId      String
+  formerOrderId String
+  orderId       String
+  document      Json
+  lines         Json
+
+  @@id([tenantId, formerOrderId])
+}
+
 model InventoryPurchaseOrderCounter {
   tenantId String @id
   nextSequence Int

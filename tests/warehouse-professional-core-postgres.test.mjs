@@ -162,6 +162,22 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.deepEqual((await readOrderRows()).find(row=>row.orderId===order.orderId).lines,[frozenLine]);
     assert.equal(await db.financeOperation.count({where:{tenantId}}),0);
     assert.equal(await db.inventoryMovement.count({where:{tenantId}}),0);
+    // Exercise the data migration on an initialized, isolated database.
+    const toFold=(await readOrderRows()).find(row=>row.orderId===order.orderId);
+    await call('POST',orderPath+'/defer',{entries:[{lineId:toFold.lines[0].lineId,packages:toFold.lines[0].packages}],expectedUpdatedAt:toFold.updatedAt});
+    const formedPair=(await readOrderRows()).find(row=>row.parentOrderId===order.orderId);
+    assert.ok(formedPair);
+    const childLine=formedPair.lines[0];
+    const migration=readFileSync(join(root,'server/prisma/migrations/20261215115000_fold_linked_unpaid_draft_rows/migration.sql'),'utf8');
+    const statements=migration.split(';').map(x=>x.trim()).filter(x=>x&&!['BEGIN','COMMIT'].includes(x));
+    await db.$transaction(async tx=>{for(const statement of statements)await tx.$executeRawUnsafe(statement);});
+    const foldedRows=await readOrderRows(),folded=foldedRows.find(row=>row.orderId===order.orderId);
+    assert.ok(!foldedRows.some(row=>row.orderId===formedPair.orderId));
+    assert.deepEqual(folded.lines,[{...childLine,availability:'deferred'}]);
+    assert.ok(await db.inventoryDraftListMigrationCheckpoint.findUnique({where:{tenantId_formerOrderId:{tenantId,formerOrderId:formedPair.orderId}}}));
+    await call('PATCH',availabilityPath,{expectedUpdatedAt:folded.updatedAt,changes:[{lineId:childLine.lineId,availability:'active'}]});
+    // Reset the quote for the other assertions in this existing acceptance test.
+    await call('PUT',orderPath,{supplier:'Поставка',note:'Проверка',lines:products(3)});
     const plannedParent=(await readOrderRows()).find(row=>row.orderId===order.orderId);
     await call('POST',orderPath+'/defer',{entries:[{lineId:plannedParent.lines[0].lineId,packages:1}],expectedUpdatedAt:plannedParent.updatedAt});
     let child=(await readOrderRows()).find(row=>row.parentOrderId===order.orderId);
