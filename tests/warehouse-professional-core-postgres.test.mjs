@@ -174,7 +174,9 @@ test('warehouse moves through the published Core HTTP contract using only the pa
       reviewed:[{lineId:child.lines[0].lineId,packages:1,packPrice:765}]};
     await call('POST',legacyPath,{...reviewed,expectedParentUpdatedAt:'2000-01-01T00:00:00Z'},/изменился/);
     await call('POST',legacyPath,{...reviewed,reviewed:[{...reviewed.reviewed[0],packages:2}]},/состав|цена|professional/i);
-    assert.equal((await find()).lines[0].packages,2);
+    currentRows=await readOrderRows();
+    assert.equal(currentRows.find(row=>row.orderId===order.orderId).lines[0].packages,2);
+    assert.equal(currentRows.find(row=>row.orderId===child.orderId).lines[0].packages,1);
     await call('POST',legacyPath,reviewed);
     assert.equal((await readOrderRows()).some(row=>row.parentOrderId===order.orderId),false);
     assert.deepEqual((await find()).lines.map(line=>[line.packages,Number(line.packPrice),line.offerId]),[[3,765,offerId]]);
