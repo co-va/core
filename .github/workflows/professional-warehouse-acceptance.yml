@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: 396bb1402740e046b54654597b125ab10215a563
+      PROFESSIONAL_CANDIDATE_SHA: c1fda7e19669176e530ce77120ec668b7bb45d81
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

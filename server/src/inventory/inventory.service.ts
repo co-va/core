@@ -770,7 +770,7 @@ export class InventoryService {
         throw new BadRequestException('Подтвердите состав и цены позиций.');
       for(const row of raw.reviewed){
         const {lineId,packPrice,packages}=objectValue(row);
-        if(!selected.has(text(lineId))||reviewed.has(text(lineId))||!Number.isFinite(packPrice)||packPrice<=0||packPrice>100000000||
+        if(!selected.has(text(lineId))||reviewed.has(text(lineId))||!Number.isFinite(packPrice)||packPrice<0||packPrice>100000000||
           Math.abs(packPrice*100-Math.round(packPrice*100))>1e-6||!Number.isSafeInteger(packages)||packages<1||packages>100000)
           throw new BadRequestException('Подтвердите состав и цены позиций.');
         reviewed.set(text(lineId),{packPrice,packages});

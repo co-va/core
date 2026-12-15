@@ -171,7 +171,7 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.deepEqual(child.legacyUndoTransferLineIds,[child.lines[0].lineId]);
     const reviewed={parentOrderId:order.orderId,lineIds:[child.lines[0].lineId],mode:'restore-reviewed',
       expectedUpdatedAt:child.updatedAt,expectedParentUpdatedAt:currentRows.find(row=>row.orderId===order.orderId).updatedAt,
-      reviewed:[{lineId:child.lines[0].lineId,packages:1,packPrice:765}]};
+      reviewed:[{lineId:child.lines[0].lineId,packages:1,packPrice:0}]};
     await call('POST',legacyPath,{...reviewed,expectedParentUpdatedAt:'2000-01-01T00:00:00Z'},/изменился/);
     await call('POST',legacyPath,{...reviewed,reviewed:[{...reviewed.reviewed[0],packages:2}]},/состав|цена|professional/i);
     currentRows=await readOrderRows();
