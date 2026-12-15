@@ -121,10 +121,10 @@ button,input,select,textarea{font:inherit}
   }
   #admin-app:has(.admin-mobile-app){position:fixed;inset:0;overflow:hidden;background:var(--surface-dark)}
   .admin-mobile-app{
-    --app-max-width:390px;
+    --app-max-width:100%;
     --v2-base:var(--surface-dark);--v2-ink:var(--text);--v2-white:var(--white);
     --v2-z-radius:34px;
-    min-width:0;max-width:min(100%,390px);margin:0 auto
+    min-width:0;max-width:100%;margin:0 auto
   }
   .admin-mobile-app .v2-header{
     grid-template-columns:minmax(0,1fr) 46px;
@@ -1223,29 +1223,6 @@ html:has(.admin-shell){background:var(--surface-dark)}
 .admin-tool-register-footer{display:flex;align-items:center;flex-wrap:wrap;gap:14px;color:var(--admin-pearl);font-size:12px}
 .admin-tool-register-footer [data-commercial-publish]{min-height:28px;padding:5px 11px}
 @media(max-width:760px){
-  .admin-mobile-app .admin-tool-register-card{padding:0;overflow:hidden}
-  .admin-mobile-app .admin-tool-register-table{display:table;min-width:860px;table-layout:fixed}
-  .admin-mobile-app .admin-tool-register-table thead{display:table-header-group}
-  .admin-mobile-app .admin-tool-register-table tbody{display:table-row-group}
-  .admin-mobile-app .admin-tool-register-table tbody tr{display:table-row;height:44px}
-  .admin-mobile-app .admin-tool-register-table th,
-  .admin-mobile-app .admin-tool-register-table td{
-    display:table-cell;grid-column:auto;grid-row:auto;padding:4px 12px!important;
-    height:44px;white-space:nowrap;line-height:1.2
-  }
-  .admin-mobile-app .admin-tool-register-table :is(th,td):first-child,
-  .admin-mobile-app .admin-tool-register-table :is(th,td):nth-child(3){
-    padding:4px 0!important
-  }
-  .admin-mobile-app .admin-tool-register-table :is(th,td):nth-child(2){
-    padding:4px 12px!important
-  }
-  .admin-mobile-app .admin-tool-register-table :is(th,td):nth-child(3){
-    padding-left:22px!important
-  }
-  .admin-mobile-app .admin-tool-register-table :is(th,td):nth-child(n+4){
-    padding-inline:8px!important
-  }
   .admin-mobile-app .admin-registry-section .admin-registry-history-table tbody tr,
   .admin-mobile-app .admin-registry-section .admin-registry-history-table tbody td{height:44px;min-height:44px}
 }
@@ -1552,3 +1529,77 @@ html:has(.admin-shell){background:var(--surface-dark)}
 .development-detail-table p{margin:0;color:var(--text);font-size:12px;line-height:1.25}
 .development-detail-link{padding:2px 0;border:0;background:transparent;color:var(--text);text-decoration:underline;font:inherit;cursor:pointer}
 @media(max-width:900px){.development-control-row{gap:3px}.development-nav-step{font-size:12px;padding-inline:3px}.development-control-row nav{gap:2px}.development-control-actions{gap:2px}}
+
+/* Responsive Admin navigation, account lists and tariff matrix. */
+@media(min-width:761px){
+  .admin-shell .admin-nav button{min-height:44px;padding:10px 12px}
+  .admin-shell .admin-nav button.is-active{background:var(--active);color:var(--text)}
+  .admin-shell .admin-sidebar{min-height:0;overflow-y:auto}
+  .admin-shell .admin-main{padding:20px 24px 36px}
+  .admin-shell .admin-toolbar{padding-inline:24px}
+  .admin-shell .admin-toolbar-user{min-width:0}
+  .admin-shell .admin-toolbar-user>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .admin-shell .admin-tool-register-table col.admin-tool-col-expand{width:52px}
+  .admin-shell .admin-tool-register-table col.admin-tool-col-name{width:auto}
+  .admin-shell .admin-tool-register-table col.admin-tool-col-kind{width:64px}
+  .admin-shell .admin-tool-register-table col.admin-tool-col-tier{width:76px}
+  .admin-shell .admin-tool-register-table col.admin-tool-col-status{width:144px}
+  .admin-shell .admin-tool-register-table{min-width:680px}
+  .admin-shell .admin-tool-register-table :is(th,td):nth-child(2){width:auto}
+  .admin-shell .admin-tool-register-table .admin-tool-registry-expand{width:36px;height:36px;margin:auto}
+}
+.admin-content .admin-button:not(.danger){min-height:36px;padding:7px 12px;border-radius:10px;background:var(--active);border-color:var(--active);color:var(--text)}
+.admin-content .admin-button.secondary:not(.danger){background:var(--white);border-color:var(--border)}
+@media(max-width:760px){
+  .admin-auth-screen{width:100%;max-width:100%}
+  .admin-mobile-app .v2-z{padding-inline:12px}
+  .admin-mobile-app .admin-users-section-title,.admin-mobile-app .admin-registry-app,.admin-mobile-app .admin-tool-register-footer{color:var(--text)}
+  .admin-mobile-app .admin-overview{padding:12px 0 24px}
+  .admin-mobile-app .admin-overview-metric{background:var(--white);padding:12px}
+  .admin-mobile-app .admin-overview-metric-label{font-size:14px}
+  .admin-mobile-app .admin-overview-metric-hint{font-size:12px;color:var(--text)}
+  .admin-mobile-app .admin-users-section .admin-accounts-table tbody tr{gap:8px;padding:12px 0}
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:nth-child(4){grid-column:1/-1}
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:not(:first-child)::before{font-size:12px;margin-bottom:2px}
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:first-child{font-size:16px;font-weight:650}
+  .admin-mobile-app .admin-users-section .admin-tool-register-card{padding:0 8px}
+  .admin-mobile-app .admin-tool-register-table thead{display:block;position:static;width:auto;height:auto;clip-path:none}
+  .admin-mobile-app .admin-tool-register-table thead tr{display:flex;align-items:center;background:var(--active)}
+  .admin-mobile-app .admin-tool-register-table thead tr th:nth-child(1){width:36px;padding:0;background:transparent}
+  .admin-mobile-app .admin-tool-register-table thead tr th:nth-child(2){width:auto;padding:0;background:transparent;text-transform:none;letter-spacing:0}
+  .admin-mobile-app .admin-tool-register-table thead tr th:nth-child(n+3){display:none}
+  .admin-mobile-app .admin-tool-register-table thead tr th{display:flex;align-items:center}
+  .admin-mobile-app .admin-tool-register-table colgroup{display:none}
+  .admin-mobile-app .admin-tool-register-table tbody tr{grid-template-columns:30px 38px 44px 38px minmax(0,1fr);gap:0;align-items:center;padding:4px 0}
+  .admin-mobile-app .admin-tool-register-table tbody tr td:nth-child(n){display:block;width:auto;height:auto;grid-column:auto;padding:0;white-space:normal;text-align:center;color:var(--text)}
+  .admin-mobile-app .admin-tool-register-table tbody tr td:nth-child(2){grid-column:2/-1;text-align:left;font-size:14px}
+  .admin-mobile-app .admin-tool-register-table tbody tr td:nth-child(3){grid-column:1;grid-row:2}
+  .admin-mobile-app .admin-tool-register-table tbody tr td:nth-child(4){grid-column:2;grid-row:2}
+  .admin-mobile-app .admin-tool-register-table tbody tr td:nth-child(5){grid-column:3;grid-row:2}
+  .admin-mobile-app .admin-tool-register-table tbody tr td:nth-child(6){grid-column:4;grid-row:2}
+  .admin-mobile-app .admin-tool-register-table tbody tr td:nth-child(7){grid-column:5;grid-row:2;justify-self:stretch}
+  .admin-mobile-app .admin-tool-register-table .admin-tool-registry-expand{width:30px;height:36px;margin:0}
+  .admin-mobile-app .admin-tool-register-table tbody tr:has(.admin-tool-limit-control){grid-template-columns:36px 1fr 1fr 1fr}
+  .admin-mobile-app .admin-tool-register-table tbody tr:has(.admin-tool-limit-control) td:nth-child(7){grid-column:2/-1;grid-row:3;justify-self:end}
+  .admin-mobile-app .admin-tool-registry-name{padding-left:calc(var(--tool-depth) * 8px);min-height:36px}
+  .admin-mobile-app .admin-tool-registry-name[data-tool-depth]:before{display:none}
+  .admin-mobile-app .admin-tool-registry-label{font-size:14px;overflow-wrap:anywhere}
+  .admin-mobile-app .admin-tool-tier-cell:before{display:block;font-size:11px;font-weight:600}
+  .admin-mobile-app .admin-tool-tier-cell:nth-child(4):before{content:"Start"}
+  .admin-mobile-app .admin-tool-tier-cell:nth-child(5):before{content:"Start+"}
+  .admin-mobile-app .admin-tool-tier-cell:nth-child(6):before{content:"Pro"}
+  .admin-mobile-app .admin-tool-register-table .admin-tool-tier-check{width:36px;height:30px}
+  .admin-mobile-app .admin-tool-register-table .admin-tool-readiness-editor{min-width:0;width:100%}
+  .admin-mobile-app .admin-tool-register-table .admin-tool-readiness-editor .admin-tool-readiness-select{height:36px;border-radius:10px}
+}
+@media(max-width:360px){
+  .admin-mobile-app .admin-tool-register-table tbody tr{grid-template-columns:36px 1fr 1fr 1fr}
+  .admin-mobile-app .admin-tool-register-table tbody tr td:nth-child(7){grid-column:2/-1;grid-row:3;justify-self:end}
+}
+@media(min-width:761px) and (max-width:960px){
+  .admin-shell{grid-template-columns:76px minmax(0,1fr)}
+  .admin-shell .admin-sidebar{width:76px;padding-inline:10px}
+  .admin-shell .admin-nav button{justify-content:center}
+  .admin-shell .admin-nav button>span:not(.v2-nav-icon),.admin-shell .admin-sidebar-foot,.admin-shell .admin-brand{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%)}
+  .admin-shell .admin-main{padding-inline:12px}
+}
