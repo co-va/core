@@ -13,6 +13,13 @@ import { assertStockBarcodeAvailable, stockIdentifierPairs } from './inventory-i
 type AnyRecord = Record<string, any>;
 type Tx = AnyRecord;
 const PRIMARY_STORAGE = 'primary';
+function purchaseListStage(availability: string): number | undefined {
+  if(availability==='active')return 0;
+  if(availability==='deferred')return 1;
+  if(!/^deferred:[1-9]\d{0,9}$/.test(availability))return undefined;
+  const stage=Number(availability.slice(9));
+  return stage>=2&&stage<=2147483647?stage:undefined;
+}
 
 type PreparedLine = {
   itemId: string;
@@ -518,6 +525,7 @@ export class InventoryService {
         displayNumber: order.parentOrderId?shortNumber(orderById.get(order.parentOrderId))+'-01':shortNumber(order),
         parentOrderId: order.parentOrderId||'',
         followUpOrderId: childByRoot.get(order.orderId)||'',
+        draftListSupported: !order.parentOrderId&&order.status==='formed'&&!childByRoot.has(order.orderId),
         returnDocuments: (returnsByRoot.get(order.orderId)||[]).map(doc=>({movementId:doc.movementId,occurredAt:doc.occurredAt,
           displayNumber:shortNumber(order.parentOrderId?orderById.get(order.parentOrderId):order)+'-'+String(doc.orderReturnSequence).padStart(2,'0')})),
         receiptDetails: order.receiptDetails ? {actual:objectValue(order.receiptDetails).actual,
@@ -543,6 +551,7 @@ export class InventoryService {
           sum + Number(line.packages) * decimalNumber(line.packPrice), 0) * 100) / 100,
         lines: (order.lines || []).map((line: AnyRecord) => ({
           lineId: line.id,
+          availability: line.availability,
           sku: line.sku,
           barcode: line.barcode,
           itemId: line.itemId,
@@ -728,7 +737,8 @@ export class InventoryService {
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
       const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}},
         include:{lines:{orderBy:{position:'asc'}}}});
-      if(!order||order.status!=='formed'||order.updatedAt.getTime()!==expected.getTime())
+      if(!order||order.status!=='formed'||order.updatedAt.getTime()!==expected.getTime()||
+        order.lines.some((line:AnyRecord)=>line.availability&&line.availability!=='active'))
         throw new BadRequestException('Заказ изменился. Откройте его заново.');
       const child=await this.lockLinkedPurchaseOrder(tx,tenantId,orderId);
       const plan=await planProfessionalPurchaseOrder('purchase-order-deferral',{
@@ -825,13 +835,74 @@ export class InventoryService {
       if(raw.expectedUpdatedAt!=null&&(!current||current.updatedAt.getTime()!==Date.parse(text(raw.expectedUpdatedAt))))
         throw new ConflictException('Заказ изменился. Откройте его заново.');
       const order = await this.approvePurchaseOrderChange('edit', current);
+      const before=await tx.inventoryPurchaseOrderLine.findMany({where:{tenantId,purchaseOrderId:order.id}});
+      const ids=new Map<string,AnyRecord>(before.map((row:AnyRecord)=>[text(row.id),row]));
+      const hasDeferred=before.some((row:AnyRecord)=>row.availability&&row.availability!=='active');
       const lines = await this.planPurchaseOrderStorageRows(tx, tenantId, raw.lines, optionalText(raw.supplier));
+      const requested=Array.isArray(raw.lines)?raw.lines:[];
+      const used=new Set<string>();
+      const planned=lines.map((line,index)=>{
+        const requestedId=text(objectValue(requested[index]).lineId);
+        const stored=requestedId?ids.get(requestedId):undefined;
+        if(requestedId&&(!stored||used.has(requestedId)))
+          throw new ConflictException('Список заказа изменился. Откройте его заново.');
+        if(stored)used.add(requestedId);
+        const requestedAvailability=text(objectValue(requested[index]).availability);
+        if(!stored&&requestedAvailability&&purchaseListStage(requestedAvailability)==null)
+          throw new BadRequestException('Некорректное состояние позиции.');
+        const availability=stored?.availability||(requestedAvailability||'active');
+        return {...line,availability,...(stored?{id:requestedId}:{})};
+      });
+      if(hasDeferred&&!requested.some((row:unknown)=>text(objectValue(row).lineId)))
+        throw new ConflictException('Обновите Professional перед редактированием списка.');
       await tx.inventoryPurchaseOrder.update({
         where: { id: order.id }, data: { supplier: optionalText(raw.supplier), note: optionalText(raw.note) },
       });
       await tx.inventoryPurchaseOrderLine.deleteMany({ where: { tenantId, purchaseOrderId: order.id } });
-      await tx.inventoryPurchaseOrderLine.createMany({ data: lines.map(line => ({ ...line, purchaseOrderId: order.id })) });
+      await tx.inventoryPurchaseOrderLine.createMany({ data: planned.map(line => ({ ...line, purchaseOrderId: order.id })) });
     }, { timeout: 20000 });
+    return this.snapshot(tenantId);
+  }
+
+  async updateOrderLineAvailability(tenantId:string,orderId:string,body:unknown) {
+    const raw=objectValue(body),expected=new Date(text(raw.expectedUpdatedAt));
+    if(!Number.isFinite(expected.getTime())||!Array.isArray(raw.changes)||!raw.changes.length||raw.changes.length>500)
+      throw new BadRequestException('Обновите список заказа.');
+    const selected=new Map<string,string>();
+    for(const value of raw.changes){
+      const row=objectValue(value),id=text(row.lineId),availability=text(row.availability);
+      if(!id||selected.has(id)||purchaseListStage(availability)==null)
+        throw new BadRequestException('Некорректное состояние позиции.');
+      selected.set(id,availability);
+    }
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      const order=await this.lockPurchaseOrder(tx,tenantId,orderId);
+      if(!order||order.status!=='formed'||order.updatedAt.getTime()!==expected.getTime()||
+        await this.lockLinkedPurchaseOrder(tx,tenantId,orderId))
+        throw new ConflictException('Заказ изменился. Откройте его заново.');
+      const record=await tx.inventoryPurchaseOrder.findUniqueOrThrow({where:{id:order.id},select:{parentOrderId:true}});
+      if(record.parentOrderId)throw new ConflictException('Откройте исходный заказ.');
+      const before=await tx.inventoryPurchaseOrderLine.findMany({
+        where:{tenantId,purchaseOrderId:order.id,id:{in:[...selected.keys()]}},
+        select:{id:true,availability:true},
+      });
+      if(before.length!==selected.size)throw new ConflictException('Список заказа изменился.');
+      const batches=new Map<string,string[]>();
+      for(const line of before){
+        const target=selected.get(line.id)!;
+        const fromStage=purchaseListStage(line.availability),toStage=purchaseListStage(target);
+        if(fromStage==null||toStage==null||Math.abs(toStage-fromStage)!==1)
+          throw new ConflictException('Список заказа изменился. Откройте его заново.');
+        batches.set(target,[...(batches.get(target)||[]),line.id]);
+      }
+      for(const [availability,ids] of batches){
+        const changed=await tx.inventoryPurchaseOrderLine.updateMany({
+          where:{tenantId,purchaseOrderId:order.id,id:{in:ids}},data:{availability},
+        });
+        if(changed.count!==ids.length)throw new ConflictException('Список заказа изменился.');
+      }
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
+    },{timeout:12000});
     return this.snapshot(tenantId);
   }
 
@@ -892,6 +963,9 @@ export class InventoryService {
       const order=await tx.inventoryPurchaseOrder.findUnique({
         where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
       });
+      // The single-list formation phase must never send deferred rows to the older payment path.
+      if(order?.status==='formed'&&order.lines.some((line:AnyRecord)=>line.availability&&line.availability!=='active'))
+        throw new BadRequestException('Оплата для заказа с отложенными позициями пока недоступна.');
       const plan=await planProfessionalPurchaseOrder('pay',{
         command:{walletId:raw.walletId,walletName:raw.walletName,paidAt:raw.paidAt},clock,
         order:order?{status:order.status,lines:order.lines.map((l:AnyRecord)=>({name:l.name,packages:l.packages,packPrice:l.packPrice}))}:null,
