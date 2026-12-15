@@ -159,6 +159,28 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     order=await find();
     assert.deepEqual(order.lines.map(line=>[line.packages,Number(line.packPrice),line.offerId]),[[3,765,offerId]]);
 
+    const legacyParent=(await readOrderRows()).find(row=>row.orderId===order.orderId);
+    await call('POST',orderPath+'/defer',{entries:[{lineId:legacyParent.lines[0].lineId,packages:1}],expectedUpdatedAt:legacyParent.updatedAt});
+    child=(await readOrderRows()).find(row=>row.parentOrderId===order.orderId);
+    const legacyPath='/orders/'+child.orderId+'/adjust-follow-up';
+    await db.inventoryPurchaseOrder.update({where:{tenantId_orderId:{tenantId,orderId:child.orderId}},
+      data:{deferredDetails:[{itemId:child.lines[0].itemId,kind:'unavailable',packages:1,amount:0}]}});
+    let currentRows=await readOrderRows();
+    child=currentRows.find(row=>row.parentOrderId===order.orderId);
+    assert.deepEqual(child.undoTransferLineIds,[]);
+    assert.deepEqual(child.legacyUndoTransferLineIds,[child.lines[0].lineId]);
+    const reviewed={parentOrderId:order.orderId,lineIds:[child.lines[0].lineId],mode:'restore-reviewed',
+      expectedUpdatedAt:child.updatedAt,expectedParentUpdatedAt:currentRows.find(row=>row.orderId===order.orderId).updatedAt,
+      reviewed:[{lineId:child.lines[0].lineId,packages:1,packPrice:0}]};
+    await call('POST',legacyPath,{...reviewed,expectedParentUpdatedAt:'2000-01-01T00:00:00Z'},/изменился/);
+    await call('POST',legacyPath,{...reviewed,reviewed:[{...reviewed.reviewed[0],packages:2}]},/состав|цена|professional/i);
+    currentRows=await readOrderRows();
+    assert.equal(currentRows.find(row=>row.orderId===order.orderId).lines[0].packages,2);
+    assert.equal(currentRows.find(row=>row.orderId===child.orderId).lines[0].packages,1);
+    await call('POST',legacyPath,reviewed);
+    assert.equal((await readOrderRows()).some(row=>row.parentOrderId===order.orderId),false);
+    assert.deepEqual((await find()).lines.map(line=>[line.packages,Number(line.packPrice),line.offerId]),[[3,765,offerId]]);
+
     const redo=(await readOrderRows()).find(row=>row.orderId===order.orderId);
     await call('POST',orderPath+'/defer',{entries:[{lineId:redo.lines[0].lineId,packages:1}],expectedUpdatedAt:redo.updatedAt});
     child=(await readOrderRows()).find(row=>row.parentOrderId===order.orderId);

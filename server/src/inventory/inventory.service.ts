@@ -417,6 +417,17 @@ export class InventoryService {
         .map((row:AnyRecord)=>lineKey(row.undoSource)));
       return order.lines.filter((line:AnyRecord)=>recorded.has(lineKey(line))).map((line:AnyRecord)=>line.id);
     };
+    const legacyUndoIds=(order:AnyRecord)=>{
+      const parent=orderById.get(order.parentOrderId);
+      if(order.status!=='formed'||parent?.status!=='formed'||parent.supplier!==order.supplier)return [];
+      const details=Array.isArray(order.deferredDetails)?order.deferredDetails:[];
+      return order.lines.filter((line:AnyRecord)=>{
+        const evidence=details.filter((row:AnyRecord)=>row.itemId===line.itemId);
+        return evidence.length===1&&evidence[0].kind==='unavailable'&&!evidence[0].undoSource&&
+          Number(evidence[0].amount)===0&&evidence[0].packages===line.packages&&
+          order.lines.filter((row:AnyRecord)=>row.itemId===line.itemId).length===1;
+      }).map((line:AnyRecord)=>line.id);
+    };
     return {
       classificationGroups: (classificationGroups as AnyRecord[]).map(row => ({
         groupId: row.groupId, parentGroupId: row.parentGroupId,
@@ -525,6 +536,7 @@ export class InventoryService {
         deferredDetails: (Array.isArray(order.deferredDetails)?order.deferredDetails:[]).map(({undoSource:_,...row}:AnyRecord)=>row),
         linkedOrderActionsSupported: Boolean(order.parentOrderId&&order.status==='formed'&&orderById.has(order.parentOrderId)),
         undoTransferLineIds: undoIds(order),
+        legacyUndoTransferLineIds: legacyUndoIds(order),
         reconciliationSupported: true,
         status: order.status,
         supplier: order.supplier,
@@ -745,9 +757,25 @@ export class InventoryService {
 
   async adjustLinkedPurchaseOrder(tenantId:string,orderId:string,body:unknown,preview=false) {
     const raw=objectValue(body), parentId=text(raw.parentOrderId), expected=new Date(text(raw.expectedUpdatedAt));
+    const mode=text(raw.mode), restoring=mode!=='remove', usesReview=mode==='restore-reviewed';
+    const expectedParent=new Date(text(raw.expectedParentUpdatedAt));
     if(!parentId||orderId===parentId||!Number.isFinite(expected.getTime())||!Array.isArray(raw.lineIds)||
-      !raw.lineIds.length||raw.lineIds.length>500||!['restore','remove'].includes(text(raw.mode)))
+      !raw.lineIds.length||raw.lineIds.length>500||!['restore','restore-reviewed','remove'].includes(mode))
       throw new BadRequestException('Откройте допзаказ заново.');
+    const entries=raw.lineIds.map((lineId:unknown)=>({lineId:text(lineId)}));
+    const selected=new Set<string>(entries.map((entry:{lineId:string})=>entry.lineId));
+    const reviewed=new Map<string,{packPrice:number,packages:number}>();
+    if(usesReview){
+      if(!Number.isFinite(expectedParent.getTime())||!Array.isArray(raw.reviewed)||!raw.reviewed.length||raw.reviewed.length>selected.size)
+        throw new BadRequestException('Подтвердите состав и цены позиций.');
+      for(const row of raw.reviewed){
+        const {lineId,packPrice,packages}=objectValue(row);
+        if(!selected.has(text(lineId))||reviewed.has(text(lineId))||!Number.isFinite(packPrice)||packPrice<0||packPrice>100000000||
+          Math.abs(packPrice*100-Math.round(packPrice*100))>1e-6||!Number.isSafeInteger(packages)||packages<1||packages>100000)
+          throw new BadRequestException('Подтвердите состав и цены позиций.');
+        reviewed.set(text(lineId),{packPrice,packages});
+      }
+    }
     await this.prisma.$transaction(async(tx:Tx)=>{
       // Same parent-then-child lock order as receipt cancellation.
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${parentId} FOR UPDATE`;
@@ -757,13 +785,15 @@ export class InventoryService {
       const child=await this.lockLinkedPurchaseOrder(tx,tenantId,parentId);
       if(!root||root.parentOrderId||!child||child.orderId!==orderId||child.status!=='formed'||
         child.updatedAt.getTime()!==expected.getTime()||child.financeOperationId||child.receiptMovementId||
-        (raw.mode==='restore'&&(root.status!=='formed'||root.financeOperationId||root.receiptMovementId)))
+        (restoring&&(root.status!=='formed'||root.financeOperationId||root.receiptMovementId))||
+        (usesReview&&root.updatedAt.getTime()!==expectedParent.getTime()))
         throw new ConflictException('Допзаказ изменился. Откройте его заново.');
       const plan=await planProfessionalPurchaseOrder('purchase-order-deferral',{
-        stage:'adjust-follow-up',mode:raw.mode,order:this.linkedOrderFacts(root),followUp:this.linkedOrderFacts(child),
-        entries:raw.lineIds.map((lineId:unknown)=>({lineId:text(lineId)})),details:child.deferredDetails||[],
+        stage:'adjust-follow-up',mode,order:this.linkedOrderFacts(root),followUp:this.linkedOrderFacts(child),
+        entries:entries.map((entry:{lineId:string})=>({...entry,...(reviewed.has(entry.lineId)?{reviewed:reviewed.get(entry.lineId)}:{})})),
+        details:child.deferredDetails||[],
       },{preview});
-      if(!plan||plan.restoreOriginal!==(raw.mode==='restore')||!Array.isArray(plan.deferredDetails))
+      if(!plan||plan.restoreOriginal!==restoring||!Array.isArray(plan.deferredDetails))
         throw new BadRequestException('Некорректный план изменения допзаказа.');
       type PurchaseRow={itemId:string};
       const childFacts=child.lines as PurchaseRow[], rootFacts=root.lines as PurchaseRow[];
