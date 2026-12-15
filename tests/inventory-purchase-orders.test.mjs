@@ -83,11 +83,12 @@ const tx = {
     },
   },
   inventoryPurchaseOrderLine: {
+    findMany: async ({where})=>orders.find(order=>order.id===where.purchaseOrderId)?.lines??[],
     deleteMany: async ({ where }) => {
       orders.find(order => order.id === where.purchaseOrderId).lines = [];
     },
     createMany: async ({ data }) => {
-      orders.find(order => order.id === data[0].purchaseOrderId).lines = data.map((line,i)=>({...line,id:data[0].purchaseOrderId+'-line-'+i}));
+      orders.find(order => order.id === data[0].purchaseOrderId).lines = data.map((line,i)=>({...line,id:line.id??data[0].purchaseOrderId+'-line-'+i}));
     },
   },
   inventoryMovement: {
