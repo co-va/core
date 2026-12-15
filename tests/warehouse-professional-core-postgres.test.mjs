@@ -169,7 +169,7 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.ok(formedPair);
     const childLine=formedPair.lines[0];
     const migration=readFileSync(join(root,'server/prisma/migrations/20261215115000_fold_linked_unpaid_draft_rows/migration.sql'),'utf8');
-    const statements=migration.split(';').map(x=>x.trim()).filter(x=>x&&!['BEGIN','COMMIT'].includes(x));
+    const statements=migration.replace(/^\s*--[^\n]*$/gm,'').split(';').map(x=>x.trim()).filter(x=>x&&!['BEGIN','COMMIT'].includes(x));
     await db.$transaction(async tx=>{for(const statement of statements)await tx.$executeRawUnsafe(statement);});
     const foldedRows=await readOrderRows(),folded=foldedRows.find(row=>row.orderId===order.orderId);
     assert.ok(!foldedRows.some(row=>row.orderId===formedPair.orderId));
