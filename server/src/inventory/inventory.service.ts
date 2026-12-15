@@ -829,7 +829,7 @@ export class InventoryService {
         throw new ConflictException('Заказ изменился. Откройте его заново.');
       const order = await this.approvePurchaseOrderChange('edit', current);
       const before=await tx.inventoryPurchaseOrderLine.findMany({where:{tenantId,purchaseOrderId:order.id}});
-      const ids=new Map(before.map((row:AnyRecord)=>[text(row.id),row] as const));
+      const ids=new Map<string,AnyRecord>(before.map((row:AnyRecord)=>[text(row.id),row]));
       const hasDeferred=before.some((row:AnyRecord)=>row.availability==='deferred');
       const lines = await this.planPurchaseOrderStorageRows(tx, tenantId, raw.lines, optionalText(raw.supplier));
       const requested=Array.isArray(raw.lines)?raw.lines:[];
