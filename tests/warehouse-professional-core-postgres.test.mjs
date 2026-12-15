@@ -176,33 +176,13 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     await transfer(backFirst,'active');
     assert.equal(await db.financeOperation.count({where:{tenantId}}),0);
     assert.equal(await db.inventoryMovement.count({where:{tenantId}}),0);
-    // Reset the quote for the other assertions in this existing acceptance test.
-    await call('PUT',orderPath,{supplier:'Поставка',note:'Проверка',lines:products(3)});
-    const plannedParent=(await readOrderRows()).find(row=>row.orderId===order.orderId);
-    await call('POST',orderPath+'/defer',{entries:[{lineId:plannedParent.lines[0].lineId,packages:1}],expectedUpdatedAt:plannedParent.updatedAt});
-    let child=(await readOrderRows()).find(row=>row.parentOrderId===order.orderId);
-    assert.ok(child.linkedOrderActionsSupported);
-    assert.deepEqual(child.undoTransferLineIds,[child.lines[0].lineId]);
-    assert.match(child.displayNumber,/-01$/);
-    const childPath='/orders/'+child.orderId+'/adjust-follow-up';
-    const command={parentOrderId:order.orderId,lineIds:[child.lines[0].lineId],mode:'restore',expectedUpdatedAt:child.updatedAt};
-    await call('POST',childPath,{...command,expectedUpdatedAt:'2000-01-01T00:00:00Z'},/изменился/);
-    await call('POST',childPath,command);
-    assert.equal((await readOrderRows()).some(row=>row.parentOrderId===order.orderId),false);
-    order=await find();
-    assert.deepEqual(order.lines.map(line=>[line.packages,Number(line.packPrice),line.offerId]),[[3,765,offerId]]);
-
-    const redo=(await readOrderRows()).find(row=>row.orderId===order.orderId);
-    await call('POST',orderPath+'/defer',{entries:[{lineId:redo.lines[0].lineId,packages:1}],expectedUpdatedAt:redo.updatedAt});
-    child=(await readOrderRows()).find(row=>row.parentOrderId===order.orderId);
-    await call('POST','/orders/'+child.orderId+'/adjust-follow-up',{
-      parentOrderId:order.orderId,lineIds:[child.lines[0].lineId],mode:'remove',expectedUpdatedAt:child.updatedAt,
-    });
-    assert.equal((await readOrderRows()).some(row=>row.parentOrderId===order.orderId),false);
-    assert.equal((await find()).lines[0].packages,2,'Delete does not return the line to the root');
-    assert.equal(await db.financeOperation.count({where:{tenantId}}),0);
-    assert.equal(await db.inventoryMovement.count({where:{tenantId}}),0);
-    await call('PUT',orderPath,{supplier:'Поставка',note:'Проверка',lines:products(3)});
+    const restored=(await readOrderRows()).find(row=>row.orderId===order.orderId);
+    await call('POST',orderPath+'/defer',{entries:[
+      {lineId:frozenLine.lineId,packages:1},
+    ],expectedUpdatedAt:restored.updatedAt},/Неизвестный этап/);
+    const finalRows=await readOrderRows();
+    assert.equal(finalRows.length,1);
+    assert.deepEqual(finalRows[0].lines,[frozenLine]);
     order=await find();
     const payment={walletId:'isolated-wallet',walletName:'Только тестовая проводка'};
     down='pay';

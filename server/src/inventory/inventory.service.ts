@@ -738,7 +738,7 @@ export class InventoryService {
       const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}},
         include:{lines:{orderBy:{position:'asc'}}}});
       if(!order||order.status!=='formed'||order.updatedAt.getTime()!==expected.getTime()||
-        order.lines.some((line:AnyRecord)=>(purchaseListStage(line.availability)??0)>0))
+        order.lines.some((line:AnyRecord)=>line.availability&&line.availability!=='active'))
         throw new BadRequestException('Заказ изменился. Откройте его заново.');
       const child=await this.lockLinkedPurchaseOrder(tx,tenantId,orderId);
       const plan=await planProfessionalPurchaseOrder('purchase-order-deferral',{
@@ -837,7 +837,7 @@ export class InventoryService {
       const order = await this.approvePurchaseOrderChange('edit', current);
       const before=await tx.inventoryPurchaseOrderLine.findMany({where:{tenantId,purchaseOrderId:order.id}});
       const ids=new Map<string,AnyRecord>(before.map((row:AnyRecord)=>[text(row.id),row]));
-      const hasDeferred=before.some((row:AnyRecord)=>(purchaseListStage(row.availability)??0)>0);
+      const hasDeferred=before.some((row:AnyRecord)=>row.availability&&row.availability!=='active');
       const lines = await this.planPurchaseOrderStorageRows(tx, tenantId, raw.lines, optionalText(raw.supplier));
       const requested=Array.isArray(raw.lines)?raw.lines:[];
       const used=new Set<string>();
@@ -964,7 +964,7 @@ export class InventoryService {
         where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
       });
       // The single-list formation phase must never send deferred rows to the older payment path.
-      if(order?.status==='formed'&&order.lines.some((line:AnyRecord)=>(purchaseListStage(line.availability)??0)>0))
+      if(order?.status==='formed'&&order.lines.some((line:AnyRecord)=>line.availability&&line.availability!=='active'))
         throw new BadRequestException('Оплата для заказа с отложенными позициями пока недоступна.');
       const plan=await planProfessionalPurchaseOrder('pay',{
         command:{walletId:raw.walletId,walletName:raw.walletName,paidAt:raw.paidAt},clock,
