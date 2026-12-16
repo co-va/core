@@ -903,8 +903,9 @@ export class InventoryService {
         const target=selected.get(line.id)!;
         const fromStage=purchaseListStage(line.availability),toStage=purchaseListStage(target);
         const stages=objectValue(objectValue(order.stageLifecycle).stages);
-        if(fromStage==null||toStage==null||Math.abs(toStage-fromStage)!==1||
-          stages[String(fromStage)]||stages[String(toStage)])
+        if(fromStage==null||toStage==null||Math.abs(toStage-fromStage)!==1)
+          throw new ConflictException('Список заказа изменился. Откройте его заново.');
+        if(stages[String(fromStage)]||stages[String(toStage)])
           throw new ConflictException('Перенос возможен только между неоплаченными списками.');
         batches.set(target,[...(batches.get(target)||[]),line.id]);
       }
@@ -1167,8 +1168,9 @@ export class InventoryService {
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
       const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}}});
       if(!order)throw new NotFoundException('Заказ не найден.');
-      if(order.stageLifecycle||order.status==='received'||order.receivedAt||order.receiptMovementId)
-        throw new BadRequestException('Откройте нужный список, чтобы отменить оплату.');
+      if(order.stageLifecycle)throw new BadRequestException('Откройте нужный список, чтобы отменить оплату.');
+      if(order.status==='received'||order.receivedAt||order.receiptMovementId)
+        throw new BadRequestException('После приёмки оплату нельзя отменить отдельно.');
       const alreadyFormed=order.status==='formed'&&!order.financeOperationId;
       if(!alreadyFormed&&(order.status!=='paid'||order.financeOperationId!==operationId))
         throw new BadRequestException('Оплата изменилась. Обновите заказ.');

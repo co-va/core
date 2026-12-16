@@ -246,7 +246,8 @@ export class InventoryController {
   // Download/share only a saved, tenant-owned supplier document.
   @Get('orders/:orderId/export-data')
   orderExportData(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Query('stage') stage?:string) {
-    return this.documents.supplierDocument(request.auth!.tenantId, orderId, stage);
+    return stage===undefined?this.documents.supplierDocument(request.auth!.tenantId, orderId):
+      this.documents.supplierDocument(request.auth!.tenantId, orderId, stage);
   }
 
   @Get('orders/:orderId/export/:format')
