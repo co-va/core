@@ -831,8 +831,9 @@ export class InventoryService {
           if(!supplier||!Array.isArray(row.lines)||!row.lines.length||invoice.length>128||note.length>1000||
             (paidAt&&(!invoice||!walletId||!walletName||paidAt<orderAt))||(!paidAt&&(walletId||walletName)))
             throw new BadRequestException(prefix+'проверьте поставщика, позиции, номер счёта и оплату.');
-          if(row.lines.some((line:AnyRecord)=>typeof line?.packPrice!=='number'||!Number.isFinite(line.packPrice)||
-            line.packPrice<=0||line.packPrice>100000000||Math.abs(line.packPrice*100-Math.round(line.packPrice*100))>0.00001||!Number.isSafeInteger(line.packages)||line.packages<1||line.packages>100000))
+          if(row.lines.some((line:AnyRecord)=>!line||!Number.isSafeInteger(line.packages)||line.packages<1||line.packages>100000||
+            (line.packPrice===null?Boolean(paidAt):typeof line.packPrice!=='number'||!Number.isFinite(line.packPrice)||
+              line.packPrice<0||paidAt&&line.packPrice===0||line.packPrice>100000000||Math.abs(line.packPrice*100-Math.round(line.packPrice*100))>0.00001)))
             throw new BadRequestException(prefix+'проверьте количество и цены.');
           const lineKeys=row.lines.map((l:AnyRecord)=>JSON.stringify([text(l.itemId),text(l.sku),l.packages,l.packPrice])).sort();
           const sourceKey=JSON.stringify([row.supplierId,invoice||row.date,invoice?null:lineKeys]);
@@ -840,7 +841,10 @@ export class InventoryService {
           fingerprints.add(sourceKey);
           const hex=createHash('sha256').update(sourceKey).digest('hex');
           const orderId=hex.slice(0,8)+'-'+hex.slice(8,12)+'-4'+hex.slice(13,16)+'-8'+hex.slice(17,20)+'-'+hex.slice(20,32);
-          const lines=await this.planPurchaseOrderStorageRows(tx,tenantId,row.lines,supplier);
+          const planned=await this.planPurchaseOrderStorageRows(tx,tenantId,row.lines,supplier);
+          // The existing purchase order storage/UI uses 0 to represent an unspecified price.
+          // Never substitute today's catalogue price for an empty historical cell.
+          const lines=planned.map((line:AnyRecord,i:number)=>row.lines[i].packPrice===null?{...line,packPrice:0}:line);
           const plannedKeys=lines.map((l:AnyRecord)=>JSON.stringify([l.itemId,l.sku,l.packages,l.packPrice])).sort();
           const existing=await tx.inventoryPurchaseOrder.findUnique({
             where:{tenantId_orderId:{tenantId,orderId}},include:{lines:true},
@@ -858,7 +862,7 @@ export class InventoryService {
           }
           if(invoice&&await tx.inventoryPurchaseOrder.findFirst({where:{tenantId,supplier,supplierInvoiceNumber:invoice},select:{id:true}}))
             throw new ConflictException(prefix+'такой счёт уже есть у поставщика. Повторно он не загружен.');
-          if(lines.some((line:AnyRecord,i:number)=>line.packPrice!==row.lines[i].packPrice))
+          if(lines.some((line:AnyRecord,i:number)=>row.lines[i].packPrice!==null&&line.packPrice!==row.lines[i].packPrice))
             throw new ConflictException(prefix+'цена из файла не подтверждена.');
           const total=lines.reduce((sum:number,l:AnyRecord)=>sum+Math.round(l.packages*l.packPrice*100),0)/100;
           if(paidAt){
