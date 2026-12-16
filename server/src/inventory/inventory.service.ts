@@ -526,6 +526,11 @@ export class InventoryService {
         parentOrderId: order.parentOrderId||'',
         followUpOrderId: childByRoot.get(order.orderId)||'',
         draftListSupported: !order.parentOrderId&&order.status==='formed'&&!childByRoot.has(order.orderId),
+        stageLifecycle: Object.entries(objectValue(objectValue(order.stageLifecycle).stages)).map(([key,value])=>{
+          const stage=objectValue(value);
+          return {stage:Number(key),status:stage.status,paidAt:stage.paidAt,financeOperationId:stage.financeOperationId,
+            supplierInvoiceNumber:stage.supplierInvoiceNumber,receivedAt:stage.receivedAt,receiptMovementId:stage.receiptMovementId};
+        }),
         returnDocuments: (returnsByRoot.get(order.orderId)||[]).map(doc=>({movementId:doc.movementId,occurredAt:doc.occurredAt,
           displayNumber:shortNumber(order.parentOrderId?orderById.get(order.parentOrderId):order)+'-'+String(doc.orderReturnSequence).padStart(2,'0')})),
         receiptDetails: order.receiptDetails ? {actual:objectValue(order.receiptDetails).actual,
@@ -737,7 +742,7 @@ export class InventoryService {
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
       const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}},
         include:{lines:{orderBy:{position:'asc'}}}});
-      if(!order||order.status!=='formed'||order.updatedAt.getTime()!==expected.getTime()||
+      if(!order||order.status!=='formed'||order.stageLifecycle||order.updatedAt.getTime()!==expected.getTime()||
         order.lines.some((line:AnyRecord)=>line.availability&&line.availability!=='active'))
         throw new BadRequestException('Заказ изменился. Откройте его заново.');
       const child=await this.lockLinkedPurchaseOrder(tx,tenantId,orderId);
@@ -814,11 +819,13 @@ export class InventoryService {
     await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
     return tx.inventoryPurchaseOrder.findUnique({
       where: { tenantId_orderId: { tenantId, orderId } },
-      select: { id: true, status: true, updatedAt: true },
+      select: { id: true, status: true, updatedAt: true, stageLifecycle:true },
     });
   }
 
   private async approvePurchaseOrderChange(action: string, order: AnyRecord | null, expected?: Date) {
+    if(Object.keys(objectValue(objectValue(order?.stageLifecycle).stages)).length)
+      throw new ConflictException('Откройте нужный неоплаченный список заказа.');
     const plan = await planProfessionalPurchaseOrder('purchase-order-change', {
       action, status: order?.status ?? null,
       ...(expected ? { expectedAt: expected, updatedAt: order?.updatedAt, received: Boolean(order?.receiptMovementId) } : {}),
@@ -830,6 +837,7 @@ export class InventoryService {
 
   async updatePurchaseOrder(tenantId: string, orderId: string, body: unknown) {
     const raw = objectValue(body);
+    if(Object.hasOwn(raw,'stage'))return this.updatePurchaseOrderStage(tenantId,orderId,raw);
     await this.prisma.$transaction(async (tx: Tx) => {
       const current = await this.lockPurchaseOrder(tx, tenantId, orderId);
       if(raw.expectedUpdatedAt!=null&&(!current||current.updatedAt.getTime()!==Date.parse(text(raw.expectedUpdatedAt))))
@@ -891,8 +899,10 @@ export class InventoryService {
       for(const line of before){
         const target=selected.get(line.id)!;
         const fromStage=purchaseListStage(line.availability),toStage=purchaseListStage(target);
-        if(fromStage==null||toStage==null||Math.abs(toStage-fromStage)!==1)
-          throw new ConflictException('Список заказа изменился. Откройте его заново.');
+        const stages=objectValue(objectValue(order.stageLifecycle).stages);
+        if(fromStage==null||toStage==null||Math.abs(toStage-fromStage)!==1||
+          stages[String(fromStage)]||stages[String(toStage)])
+          throw new ConflictException('Перенос возможен только между неоплаченными списками.');
         batches.set(target,[...(batches.get(target)||[]),line.id]);
       }
       for(const [availability,ids] of batches){
@@ -946,8 +956,127 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
+  private async updatePurchaseOrderStage(tenantId:string,orderId:string,raw:AnyRecord){
+    const stage=this.purchaseStageIndex(raw.stage),expected=Date.parse(text(raw.expectedUpdatedAt));
+    if(!Number.isFinite(expected)||!Array.isArray(raw.lines)||raw.lines.length>500)
+      throw new BadRequestException('Откройте список заново.');
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      const order=await this.lockPurchaseOrderStage(tx,tenantId,orderId);
+      const lifecycle=objectValue(order.stageLifecycle), stages=objectValue(lifecycle.stages);
+      if(order.updatedAt.getTime()!==expected||stages[String(stage)])
+        throw new ConflictException('Изменять можно только актуальный неоплаченный список.');
+      const current=order.lines.filter(row=>purchaseListStage(row.availability)===stage);
+      if(stage!==0&&!current.length)throw new ConflictException('Список больше не существует.');
+      if(raw.supplier!=null&&optionalText(raw.supplier)!==order.supplier)
+        throw new ConflictException('Поставщик меняется только для заказа в целом.');
+      const byId=new Map(current.map(row=>[row.id,row]));
+      const seen=new Set<string>();
+      const lines=raw.lines.length?await this.planPurchaseOrderStorageRows(tx,tenantId,raw.lines,order.supplier):[];
+      const allocation=stage===0?'active':stage===1?'deferred':'deferred:'+stage;
+      const at=Math.max(-1,...order.lines.map(row=>row.position))+1;
+      const upsert=lines.map((row,index)=>{
+        const id=text(objectValue(raw.lines[index]).lineId);
+        if(id&&(!byId.has(id)||seen.has(id)))throw new ConflictException('Позиция не принадлежит выбранному списку.');
+        if(id)seen.add(id);
+        return {...row,availability:allocation,position:id?byId.get(id)!.position:at+index,...(id?{id}:{})};
+      });
+      const incoming=Object.values(stages).flatMap(value=>{
+        const receipt=objectValue(objectValue(value).receipt), ids=receipt.carryIds;
+        return Array.isArray(ids)?ids:[];
+      });
+      if(current.some(row=>incoming.includes(row.id)&&!seen.has(row.id)))
+        throw new ConflictException('Недовоз нужно отменить на этапе приёмки.');
+      if(current.length)await tx.inventoryPurchaseOrderLine.deleteMany({
+        where:{tenantId,purchaseOrderId:order.id,id:{in:current.map(row=>row.id)}},
+      });
+      if(upsert.length)await tx.inventoryPurchaseOrderLine.createMany({data:upsert.map(row=>({...row,purchaseOrderId:order.id}))});
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
+    },{timeout:20000,maxWait:10000});
+    return this.snapshot(tenantId);
+  }
+
+  private purchaseStageIndex(value:unknown){
+    if(typeof value!=='number'||!Number.isSafeInteger(value)||value<0||value>2147483647)
+      throw new BadRequestException('Некорректный этап заказа.');
+    return value;
+  }
+
+  private async lockPurchaseOrderStage(tx:Tx, tenantId:string, orderId:string){
+    await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
+    const order=await tx.inventoryPurchaseOrder.findUnique({
+      where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
+    });
+    if(!order||order.status!=='formed'||order.parentOrderId||order.financeOperationId||order.receiptMovementId||
+      await this.lockLinkedPurchaseOrder(tx,tenantId,orderId))
+      throw new ConflictException('Откройте актуальный список заказа.');
+    return order;
+  }
+
+  private async payPurchaseOrderStage(tenantId:string,orderId:string,raw:AnyRecord){
+    const stage=this.purchaseStageIndex(raw.stage);
+    const expected=Date.parse(text(raw.expectedUpdatedAt)),supplierInvoiceNumber=text(raw.supplierInvoiceNumber);
+    if(!Number.isFinite(expected)||!Array.isArray(raw.paymentAllocations)||!raw.paymentAllocations.length||
+      raw.supplierInvoiceNumber!=null&&(typeof raw.supplierInvoiceNumber!=='string'||raw.supplierInvoiceNumber.length>128))
+      throw new BadRequestException('Проверьте реквизиты оплаты и откройте заказ заново.');
+    const clock=new Date().toISOString();
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      const order=await this.lockPurchaseOrderStage(tx,tenantId,orderId);
+      const lifecycle=objectValue(order.stageLifecycle);
+      const stages=objectValue(lifecycle.stages),current=objectValue(stages[String(stage)]);
+      const lines=order.lines.filter(row=>purchaseListStage(row.availability)===stage);
+      if(!lines.length||!text(order.supplier))throw new BadRequestException('В выбранном списке нет позиций или поставщика.');
+      const planned=await planProfessionalPurchaseOrder('pay',{
+        command:{walletId:raw.walletId,walletName:raw.walletName,paidAt:raw.paidAt},clock,
+        order:{status:current.status||'formed',lines:lines.map(row=>({name:row.name,packages:row.packages,packPrice:row.packPrice}))},
+      });
+      if(planned.noop===true&&current.financeOperationId){
+        if(current.supplierInvoiceNumber!==supplierInvoiceNumber||
+           !await this.finance.matchesInventoryPurchasePaymentInTx(tx as Prisma.TransactionClient,tenantId,orderId,current.financeOperationId,raw.paymentAllocations))
+          throw new ConflictException('Список уже оплачен с другими реквизитами.');
+        return;
+      }
+      if(order.updatedAt.getTime()!==expected)throw new ConflictException('Заказ изменился. Откройте оплату заново.');
+      const paidAt=new Date(String(planned.paidAt));
+      if(planned.noop!==false||!Number.isFinite(paidAt.getTime())||!Array.isArray(planned.lines)||
+        planned.lines.length!==lines.length||!text(planned.walletId))
+        throw new BadRequestException('Некорректный план оплаты списка заказа.');
+      const operation=await this.finance.recordInventoryPurchaseExpenseInTx(
+        tx as Prisma.TransactionClient,tenantId,orderId,text(planned.walletId),text(planned.walletName),paidAt,
+        planned.lines.map((l:AnyRecord)=>({name:text(l.name),packages:l.packages,packPrice:l.packPrice})),raw.paymentAllocations,stage,
+      );
+      if(!operation?.operationId)throw new BadRequestException('Финансы не подтвердили расход.');
+      stages[String(stage)]={status:'paid',financeOperationId:operation.operationId,supplierInvoiceNumber,
+        paidAt:paidAt.toISOString(),lineIds:lines.map(row=>row.id)};
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{stageLifecycle:{...lifecycle,stages} as Prisma.InputJsonValue}});
+    },{timeout:60000,maxWait:10000});
+    return this.snapshot(tenantId);
+  }
+
+  private async cancelPurchaseOrderStagePayment(tenantId:string,orderId:string,raw:AnyRecord){
+    const stage=this.purchaseStageIndex(raw.stage);
+    const expected=Date.parse(text(raw.expectedUpdatedAt)),operationId=text(raw.financeOperationId);
+    if(!operationId||!Number.isFinite(expected))throw new BadRequestException('Обновите список перед отменой оплаты.');
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      const order=await this.lockPurchaseOrderStage(tx,tenantId,orderId);
+      const lifecycle=objectValue(order.stageLifecycle),stages=objectValue(lifecycle.stages);
+      const current=objectValue(stages[String(stage)]);
+      if(!current.financeOperationId){
+        if(objectValue(objectValue(lifecycle.undone)[String(stage)]).financeOperationId===operationId)return;
+        throw new ConflictException('Оплата списка изменилась.');
+      }
+      if(current.financeOperationId!==operationId||order.updatedAt.getTime()!==expected||current.status!=='paid')
+        throw new ConflictException('Оплата или приёмка списка изменилась. Откройте заказ заново.');
+      await this.finance.deleteMistakenInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,operationId);
+      delete stages[String(stage)];
+      const undone={...objectValue(lifecycle.undone),[String(stage)]:{financeOperationId:operationId}};
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{stageLifecycle:{...lifecycle,stages,undone} as Prisma.InputJsonValue}});
+    },{timeout:60000,maxWait:10000});
+    return this.snapshot(tenantId);
+  }
+
   async payPurchaseOrder(tenantId: string, orderId: string, body: unknown) {
     const raw=objectValue(body);
+    if(Object.hasOwn(raw,'stage'))return this.payPurchaseOrderStage(tenantId,orderId,raw);
     if(raw.supplierInvoiceNumber!=null&&(typeof raw.supplierInvoiceNumber!=='string'||raw.supplierInvoiceNumber.length>128))
       throw new BadRequestException('Номер счёта должен быть не длиннее 128 символов.');
     const supplierInvoiceNumber=text(raw.supplierInvoiceNumber);
@@ -964,7 +1093,7 @@ export class InventoryService {
         where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
       });
       // The single-list formation phase must never send deferred rows to the older payment path.
-      if(order?.status==='formed'&&order.lines.some((line:AnyRecord)=>line.availability&&line.availability!=='active'))
+      if(order?.stageLifecycle||order?.status==='formed'&&order.lines.some((line:AnyRecord)=>line.availability&&line.availability!=='active'))
         throw new BadRequestException('Оплата для заказа с отложенными позициями пока недоступна.');
       const plan=await planProfessionalPurchaseOrder('pay',{
         command:{walletId:raw.walletId,walletName:raw.walletName,paidAt:raw.paidAt},clock,
@@ -999,14 +1128,16 @@ export class InventoryService {
   }
 
   async cancelPurchaseOrderPayment(tenantId: string, orderId: string, body: unknown) {
-    const operationId=text(objectValue(body).financeOperationId);
+    const raw=objectValue(body);
+    if(Object.hasOwn(raw,'stage'))return this.cancelPurchaseOrderStagePayment(tenantId,orderId,raw);
+    const operationId=text(raw.financeOperationId);
     if(!operationId)throw new BadRequestException('Обновите заказ перед отменой оплаты.');
     await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
       const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}}});
       if(!order)throw new NotFoundException('Заказ не найден.');
-      if(order.status==='received'||order.receivedAt||order.receiptMovementId)
-        throw new BadRequestException('После приёмки оплату нельзя отменить отдельно.');
+      if(order.stageLifecycle||order.status==='received'||order.receivedAt||order.receiptMovementId)
+        throw new BadRequestException('Откройте нужный список, чтобы отменить оплату.');
       const alreadyFormed=order.status==='formed'&&!order.financeOperationId;
       if(!alreadyFormed&&(order.status!=='paid'||order.financeOperationId!==operationId))
         throw new BadRequestException('Оплата изменилась. Обновите заказ.');
@@ -1059,6 +1190,7 @@ export class InventoryService {
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
       const order=await tx.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId}}});
       if(!order)throw new NotFoundException('Заказ не найден.');
+      if(order.stageLifecycle)throw new ConflictException('Для отмены приёмки откройте нужный полученный список.');
       if(order.status==='formed'&&!order.financeOperationId&&!order.receiptMovementId)return;
       if(order.status!=='received'||order.financeOperationId!==financeOperationId||order.receiptMovementId!==receiptMovementId)
         throw new BadRequestException('Получение или оплата изменились. Обновите заказ.');
@@ -1162,6 +1294,7 @@ export class InventoryService {
       });
       if(expected&&order?.status!=='received'&&order?.updatedAt.getTime()!==expected.getTime())
         throw new BadRequestException('Заказ изменился. Откройте его заново.');
+      if(order?.stageLifecycle)throw new ConflictException('Для приёмки откройте нужный оплаченный список.');
       const child=reconcile?await this.lockLinkedPurchaseOrder(tx,tenantId,orderId):null;
       const requestedItems=reconcile?raw.discrepancies.map((row:AnyRecord)=>text(row?.replacementItemId)).filter(Boolean):[];
       const ids=[...new Set<string>([...(order?.lines||[]).map((line:AnyRecord)=>line.itemId),...requestedItems])];

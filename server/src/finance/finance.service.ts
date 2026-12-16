@@ -1071,9 +1071,12 @@ export class FinanceService {
     tx: Prisma.TransactionClient, tenantId: string,
     orderId: string, walletId: string, walletName: string,
     paidAt: Date, lines: { name: string; packages: number; packPrice: number }[], requested?: unknown,
+    purchaseStage?: number,
   ) {
+    if(purchaseStage!==undefined&&(!Number.isSafeInteger(purchaseStage)||purchaseStage<0||purchaseStage>2147483647))
+      throw new BadRequestException('Некорректный этап оплаты.');
     const document = await this.prepareInventoryPurchaseExpense(tx,tenantId,walletId,walletName,lines,requested);
-    const baseId=`inventory-purchase-${orderId}`;
+    const baseId=`inventory-purchase-${orderId}`+(purchaseStage===undefined?'':`-stage-${purchaseStage}`);
     const previous=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:baseId}}});
     if(previous&&(previous.status!=='cancelled'||previous.sourceType!=='inventory-purchase-order'||previous.sourceId!==orderId))
       throw new BadRequestException('По заказу уже существует оплата.');
@@ -1083,6 +1086,7 @@ export class FinanceService {
       source: { type: 'inventory-purchase-order', id: orderId },
       occurredAt: paidAt,
       ...document,
+      ...(purchaseStage===undefined?{}:{data:{...document.data,purchaseStage}}),
     });
   }
 
