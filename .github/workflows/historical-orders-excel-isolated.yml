@@ -1,0 +1,45 @@
+name: Historical orders / isolated verification
+on:
+  push:
+    branches: [verify/historical-orders-excel]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: book
+          POSTGRES_PASSWORD: local_fixture_password
+          POSTGRES_DB: book_staging
+        ports: ['54329:5432']
+        options: >-
+          --health-cmd 'pg_isready -U book -d book_staging'
+          --health-interval 5s
+          --health-timeout 4s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://book:local_fixture_password@127.0.0.1:54329/book_staging?schema=public
+      PROFESSIONAL_CANDIDATE_SHA: a4eca9145b4ec1a3101f3b0f9d0ae61dd45ce7ba
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Fetch candidate Professional with no credentials
+        run: |
+          echo "CORE_RECIPE_TEST_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$RUNNER_TEMP/professional-warehouse" >> "$GITHUB_ENV"
+          git init -q "$RUNNER_TEMP/professional-warehouse"
+          git -C "$RUNNER_TEMP/professional-warehouse" fetch --no-tags --depth=1 https://github.com/co-va/professional.git "$PROFESSIONAL_CANDIDATE_SHA"
+          git -C "$RUNNER_TEMP/professional-warehouse" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/professional-warehouse" rev-parse HEAD)" = "$PROFESSIONAL_CANDIDATE_SHA"
+      - name: Build candidates and migrate the disposable database
+        run: |
+          (cd server && npm install --no-audit --no-fund && npm run prisma:generate && npm run build && npx prisma migrate deploy)
+          npm install --prefix "$PROFESSIONAL_PAYMENT_TEST_ROOT" --no-audit --no-fund
+      - name: Exercise historical import via the paired HTTP contract
+        run: node --test tests/historical-orders-excel-postgres.test.mjs
