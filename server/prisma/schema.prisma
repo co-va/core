@@ -960,6 +960,7 @@ model InventoryPurchaseOrder {
   parentOrderId      String?
   receiptDetails     Json?
   deferredDetails    Json?
+  stageLifecycle     Json?
   status             String   @default("formed")
   supplier           String   @default("")
   note               String   @default("")
