@@ -23,7 +23,7 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgresql://book:local_fixture_password@127.0.0.1:54329/book_staging?schema=public
-      PROFESSIONAL_CANDIDATE_SHA: a4eca9145b4ec1a3101f3b0f9d0ae61dd45ce7ba
+      PROFESSIONAL_CANDIDATE_SHA: ab84a702fc6784607e7f420601a50efee96e90b8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

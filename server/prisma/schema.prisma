@@ -1030,6 +1030,8 @@ model InventoryPurchaseOrderLine {
   packageSize      Decimal  @db.Decimal(14, 3)
   packages         Int
   packPrice        Decimal  @db.Decimal(14, 4)
+  invoicePriceExplicitZero Boolean @default(false)
+  invoicePriceLocked Boolean @default(false)
   offerId          String   @default("")
   sku              String?
   barcode          String?

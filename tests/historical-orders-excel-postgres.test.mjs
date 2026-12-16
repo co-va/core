@@ -114,11 +114,12 @@ test('historical order review rolls back and apply preserves dates, numbers, pay
     const prefix='/orders/history-import';
     assert.deepEqual(await call('GET',prefix),{version:1});
     const {planHistoricalOrderRows}=await import(pathToFileURL(join(pro,'core/inventory/order-history-plan.js')));
+    await db.inventoryItem.create({data:{tenantId,itemId:'promo',name:'Промопозиция',sku:'PROMO1',unit:'шт.',position:2}});
     const fileOrders=[{group:'1',date:'2024-11-02',paid:'2024-11-06',invoice:'00081',wallet:'Тестовая касса',
-      supplier:'Поставка',note:'Из старого счёта',lines:[{article:'OLD',packages:2,price:139.75}]},
+      supplier:'Поставка',note:'Из старого счёта',lines:[{article:'OLD',packages:2,price:139.75},{article:'OLD',packages:1,price:0},{article:'PROMO1',packages:1,price:1}]},
       {group:'2',date:'2024-11-03',supplier:'Поставка',invoice:'00082',lines:[{name:'Краситель',packages:1,price:null}]}];
     const input=planHistoricalOrderRows(fileOrders,{companies:[{id:party,name:'Поставка'}],
-      items:[{itemId:'colour',name:'Краситель',supplierOffers:[{offerId,supplier:'Поставка',supplierSku:'OLD'}]}],
+      items:[{itemId:'colour',name:'Краситель',supplierOffers:[{offerId,supplier:'Поставка',supplierSku:'OLD'}]},{itemId:'promo',name:'Промопозиция',sku:'PROMO1'}],
       wallets:[{id:'cash',name:'Тестовая касса'}],existing:[]});
     assert.deepEqual(input.issues,[]);
     const checkDb=async (orders,payments)=>{
@@ -132,14 +133,16 @@ test('historical order review rolls back and apply preserves dates, numbers, pay
     await checkDb(0,0);
     assert.deepEqual(await call('POST',prefix+'/apply',plan),{created:2,existing:0,paid:1});
     await checkDb(2,1);
-    const orders=await db.inventoryPurchaseOrder.findMany({where:{tenantId},orderBy:{displaySequence:'asc'},include:{lines:true}});
+    const orders=await db.inventoryPurchaseOrder.findMany({where:{tenantId},orderBy:{displaySequence:'asc'},include:{lines:{orderBy:{position:'asc'}}}});
     assert.deepEqual(orders.map(o=>[o.displaySequence,o.supplierInvoiceNumber,o.status,o.createdAt.toISOString().slice(0,10)]),
       [[1,'00081','paid','2024-11-02'],[2,'00082','formed','2024-11-03']]);
-    assert.deepEqual(orders.map(o=>[o.lines[0].packages,Number(o.lines[0].packPrice)]),[[2,139.75],[1,0]]);
+    assert.deepEqual(orders.map(o=>o.lines.map(l=>[l.packages,Number(l.packPrice),l.invoicePriceExplicitZero,l.invoicePriceLocked])),[[[2,139.75,false,true],[1,0,true,true],[1,1,false,true]],[[1,0,false,true]]]);
+    const after=(await call('GET','')).items.find(row=>row.itemId==='colour');
+    assert.deepEqual(after.supplierOffers,stockBefore.supplierOffers,'invoice does not change current catalogue prices');
     assert.equal(orders[0].paidAt.toISOString().slice(0,10),'2024-11-06');
     assert.equal(orders[1].paidAt,null);
     const financeSaved=await db.financeOperation.findFirst({where:{tenantId,sourceId:orders[0].orderId},include:{ledgerEntries:true}});
-    assert.deepEqual(financeSaved.ledgerEntries.map(entry=>[entry.walletId,entry.direction,Number(entry.amount)]),[['cash','OUT',279.50]]);
+    assert.deepEqual(financeSaved.ledgerEntries.map(entry=>[entry.walletId,entry.direction,Number(entry.amount)]).sort((a,b)=>a[2]-b[2]),[['cash','OUT',1],['cash','OUT',279.50]]);
     assert.deepEqual(await call('POST',prefix+'/apply',plan),{created:0,existing:2,paid:0});
     await checkDb(2,1);
     const more={orders:[{...input.plan[1],invoice:'00083'},{...input.plan[1],invoice:'00084',lines:[{itemId:foreign.itemId,packages:1,packPrice:100}]}]};

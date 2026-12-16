@@ -569,6 +569,8 @@ export class InventoryService {
           packageSize: decimalNumber(line.packageSize),
           packages: line.packages,
           packPrice: decimalNumber(line.packPrice),
+          invoicePriceExplicitZero:line.invoicePriceExplicitZero===true,
+          invoicePriceLocked:line.invoicePriceLocked===true,
           offerId: line.offerId,
         })),
       })),
@@ -615,7 +617,7 @@ export class InventoryService {
     const input=Array.isArray(body)?body.map(row=>{
       const value=objectValue(row);
       return {itemId:text(value.itemId),offerId:value.offerId,sku:value.sku,barcode:value.barcode,
-        packages:value.packages,packPrice:value.packPrice,...(currentLines&&text(value.lineId)?{lineId:text(value.lineId)}:{})};
+        packages:value.packages,packPrice:value.packPrice,invoicePriceExplicitZero:value.invoicePriceExplicitZero===true&&value.packPrice===0,invoicePriceLocked:value.invoicePriceLocked===true,...(currentLines&&text(value.lineId)?{lineId:text(value.lineId)}:{})};
     }):[];
     if(input.length>500)throw new BadRequestException('Слишком много позиций заказа.');
     const ids=[...new Set(input.map(row=>row.itemId).filter(Boolean))].sort();
@@ -647,7 +649,9 @@ export class InventoryService {
         !Number.isFinite(row.packageSize)||row.packageSize<0)
         throw new BadRequestException('Некорректный план позиции заказа.');
       const {itemId,name,manufacturer,unit,packageSize,packages,packPrice,offerId,sku,barcode}=row;
-      return {tenantId,itemId,name,manufacturer,unit,packageSize,packages,packPrice,offerId,sku,barcode,position};
+      const {invoicePriceExplicitZero,invoicePriceLocked}=input[position];
+      const invoicePriceMissing=invoicePriceLocked&&!invoicePriceExplicitZero&&Number(input[position].packPrice)===0;
+      return {tenantId,itemId,name,manufacturer,unit,packageSize,packages,packPrice:invoicePriceExplicitZero||invoicePriceMissing?0:packPrice,invoicePriceExplicitZero,invoicePriceLocked,offerId,sku,barcode,position};
     });
   }
 
@@ -663,7 +667,7 @@ export class InventoryService {
   // Data-only adapter for the Professional transfer/receipt plan.
   private purchaseLineFacts(line: AnyRecord) {
     return {id:line.id,itemId:line.itemId,name:line.name,manufacturer:line.manufacturer,
-      unit:line.unit,packages:line.packages,packPrice:decimalNumber(line.packPrice),
+      unit:line.unit,packages:line.packages,packPrice:decimalNumber(line.packPrice),invoicePriceExplicitZero:line.invoicePriceExplicitZero===true,invoicePriceLocked:line.invoicePriceLocked===true,
       packageSize:decimalNumber(line.packageSize),offerId:line.offerId,sku:line.sku,barcode:line.barcode};
   }
 
@@ -682,14 +686,15 @@ export class InventoryService {
     const seen=new Set<string>();
     return value.map((row:AnyRecord,position:number)=>{
       const itemId=text(row?.itemId),offerId=text(row?.offerId);
-      const identity=JSON.stringify([itemId,offerId,text(row?.sku),text(row?.barcode)]);
+      const identity=JSON.stringify([itemId,offerId,text(row?.sku),text(row?.barcode),row?.invoicePriceExplicitZero===true]);
       if(!allowed.has(itemId)||seen.has(identity)||!Number.isSafeInteger(row?.packages)||row.packages<1||row.packages>100000||
         !Number.isFinite(row.packPrice)||row.packPrice<0||row.packPrice>100000000||
         !Number.isFinite(row.packageSize)||row.packageSize<0||!text(row.unit)||!text(row.name))
         throw new BadRequestException('Некорректная строка заказа.');
       seen.add(identity);
       return {itemId,offerId,name:text(row.name),manufacturer:text(row.manufacturer),unit:text(row.unit),
-        sku:text(row.sku),barcode:text(row.barcode),packages:row.packages,packPrice:row.packPrice,packageSize:row.packageSize,position};
+        sku:text(row.sku),barcode:text(row.barcode),packages:row.packages,packPrice:row.packPrice,packageSize:row.packageSize,position,
+        invoicePriceExplicitZero:row.invoicePriceExplicitZero===true&&row.packPrice===0,invoicePriceLocked:row.invoicePriceLocked===true};
     });
   }
 
@@ -833,7 +838,7 @@ export class InventoryService {
             throw new BadRequestException(prefix+'проверьте поставщика, позиции, номер счёта и оплату.');
           if(row.lines.some((line:AnyRecord)=>!line||!Number.isSafeInteger(line.packages)||line.packages<1||line.packages>100000||
             (line.packPrice===null?Boolean(paidAt):typeof line.packPrice!=='number'||!Number.isFinite(line.packPrice)||
-              line.packPrice<0||paidAt&&line.packPrice===0||line.packPrice>100000000||Math.abs(line.packPrice*100-Math.round(line.packPrice*100))>0.00001)))
+              line.packPrice<0||line.packPrice>100000000||Math.abs(line.packPrice*100-Math.round(line.packPrice*100))>0.00001)))
             throw new BadRequestException(prefix+'проверьте количество и цены.');
           const lineKeys=row.lines.map((l:AnyRecord)=>JSON.stringify([text(l.itemId),text(l.sku),l.packages,l.packPrice])).sort();
           const sourceKey=JSON.stringify([row.supplierId,invoice||row.date,invoice?null:lineKeys]);
@@ -841,16 +846,16 @@ export class InventoryService {
           fingerprints.add(sourceKey);
           const hex=createHash('sha256').update(sourceKey).digest('hex');
           const orderId=hex.slice(0,8)+'-'+hex.slice(8,12)+'-4'+hex.slice(13,16)+'-8'+hex.slice(17,20)+'-'+hex.slice(20,32);
-          const planned=await this.planPurchaseOrderStorageRows(tx,tenantId,row.lines,supplier);
+          const planned=await this.planPurchaseOrderStorageRows(tx,tenantId,row.lines.map((l:AnyRecord)=>({...l,invoicePriceExplicitZero:l.packPrice===0,invoicePriceLocked:true})),supplier);
           // The existing purchase order storage/UI uses 0 to represent an unspecified price.
           // Never substitute today's catalogue price for an empty historical cell.
           const lines=planned.map((line:AnyRecord,i:number)=>row.lines[i].packPrice===null?{...line,packPrice:0}:line);
-          const plannedKeys=lines.map((l:AnyRecord)=>JSON.stringify([l.itemId,l.sku,l.packages,l.packPrice])).sort();
+          const plannedKeys=lines.map((l:AnyRecord)=>JSON.stringify([l.itemId,l.sku,l.packages,l.packPrice,l.invoicePriceExplicitZero===true])).sort();
           const existing=await tx.inventoryPurchaseOrder.findUnique({
             where:{tenantId_orderId:{tenantId,orderId}},include:{lines:true},
           });
           if(existing){
-            const saved=existing.lines.map((l:AnyRecord)=>JSON.stringify([l.itemId,l.sku,l.packages,decimalNumber(l.packPrice)])).sort();
+            const saved=existing.lines.map((l:AnyRecord)=>JSON.stringify([l.itemId,l.sku,l.packages,decimalNumber(l.packPrice),l.invoicePriceExplicitZero===true])).sort();
             if(existing.supplier!==supplier||existing.supplierInvoiceNumber!==invoice||existing.note!==note||
               existing.createdAt.getTime()!==orderAt.getTime()||(existing.paidAt?.getTime()??null)!==(paidAt?.getTime()??null)||
               JSON.stringify(saved)!==JSON.stringify(plannedKeys)||
@@ -865,6 +870,7 @@ export class InventoryService {
           if(lines.some((line:AnyRecord,i:number)=>row.lines[i].packPrice!==null&&line.packPrice!==row.lines[i].packPrice))
             throw new ConflictException(prefix+'цена из файла не подтверждена.');
           const total=lines.reduce((sum:number,l:AnyRecord)=>sum+Math.round(l.packages*l.packPrice*100),0)/100;
+          if(paidAt&&total===0)throw new BadRequestException(prefix+'в счёте нет суммы для оплаты. Сохраните заказ без оплаты.');
           if(paidAt){
             const end=new Date(paidAt);end.setUTCHours(24,0,0,0);
             const start=new Date(paidAt);start.setUTCHours(0,0,0,0);
@@ -882,7 +888,7 @@ export class InventoryService {
           if(paidAt){
             const op=await this.finance.recordInventoryPurchaseExpenseInTx(
               tx as Prisma.TransactionClient,tenantId,orderId,walletId,walletName,paidAt,
-              lines.map((line:AnyRecord)=>({name:text(line.name),packages:Number(line.packages),packPrice:Number(line.packPrice)})),
+              lines.filter((line:AnyRecord)=>!line.invoicePriceExplicitZero).map((line:AnyRecord)=>({name:text(line.name),packages:Number(line.packages),packPrice:Number(line.packPrice)})),
               [{walletId,walletName,amount:total}],
             );
             if(!op?.operationId)throw new BadRequestException(prefix+'оплата не подтверждена.');
@@ -1081,6 +1087,7 @@ export class InventoryService {
           seen.add(id);
           if(text(input.itemId)===old.itemId&&Number(input.packages)===old.packages&&
             decimalNumber(input.packPrice)===decimalNumber(old.packPrice)&&
+            (input.invoicePriceExplicitZero===true)===Boolean(old.invoicePriceExplicitZero)&&
             ['offerId','sku','barcode'].every(key=>text(input[key])===text(objectValue(old)[key])))
             unchanged.add(id);
         }
@@ -1150,7 +1157,7 @@ export class InventoryService {
         throw new BadRequestException('Некорректный план оплаты списка заказа.');
       const operation=await this.finance.recordInventoryPurchaseExpenseInTx(
         tx as Prisma.TransactionClient,tenantId,orderId,text(planned.walletId),text(planned.walletName),paidAt,
-        planned.lines.map((l:AnyRecord)=>({name:text(l.name),packages:l.packages,packPrice:l.packPrice})),raw.paymentAllocations,stage,
+        planned.lines.filter((l:AnyRecord,index:number)=>!lines[index].invoicePriceExplicitZero).map((l:AnyRecord)=>({name:text(l.name),packages:l.packages,packPrice:l.packPrice})),raw.paymentAllocations,stage,
       );
       if(!operation?.operationId)throw new BadRequestException('Финансы не подтвердили расход.');
       stages[String(stage)]={status:'paid',financeOperationId:operation.operationId,supplierInvoiceNumber,
@@ -1254,7 +1261,7 @@ export class InventoryService {
       // Existing finance contract; its accounting migration is separate.
       const operation=await this.finance.recordInventoryPurchaseExpenseInTx(
         tx as Prisma.TransactionClient,tenantId,orderId,text(plan.walletId),text(plan.walletName),paidAt,
-        plan.lines.map((l:AnyRecord)=>({name:text(l.name),packages:l.packages,packPrice:l.packPrice})),
+        plan.lines.filter((l:AnyRecord,index:number)=>!order.lines[index].invoicePriceExplicitZero).map((l:AnyRecord)=>({name:text(l.name),packages:l.packages,packPrice:l.packPrice})),
         explicit?raw.paymentAllocations:undefined,
       );
       if(!operation?.operationId)throw new BadRequestException('Финансы не подтвердили расход');
@@ -2136,11 +2143,11 @@ export class InventoryService {
       const lines=await this.planPurchaseOrderStorageRows(tx,tenantId,raw.lines,supplier);
       const note=raw.note==null?order.note:optionalText(raw.note);
       await this.finance.correctInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,order.financeOperationId,orderId,
-        lines.map(line=>({name:line.name,packages:line.packages,packPrice:line.packPrice})),
+        lines.filter(line=>!line.invoicePriceExplicitZero).map(line=>({name:line.name,packages:line.packages,packPrice:line.packPrice})),
         {id:correctionId,signature,actualPaidTotal:raw.actualPaidTotal,reason:text(raw.reason),
           beforeOrder:{supplier:order.supplier,note:order.note,lines:order.lines.map((line:AnyRecord)=>({
             itemId:line.itemId,name:line.name,offerId:line.offerId,sku:line.sku,barcode:line.barcode,
-            packages:line.packages,packPrice:decimalNumber(line.packPrice),packageSize:decimalNumber(line.packageSize),
+            packages:line.packages,packPrice:decimalNumber(line.packPrice),packageSize:decimalNumber(line.packageSize),invoicePriceLocked:line.invoicePriceLocked===true,invoicePriceExplicitZero:line.invoicePriceExplicitZero===true,
           }))}},
       );
       await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id}});
