@@ -12,6 +12,7 @@ type Row = {
   brand: string; category: string; supplierNote: string; sourceSheet: string; sourceRow: number | null;
   supplierAvailable: boolean | null; barcode: string; unit: string; packageQuantity: number | null;
   listPrice: number | null; retailPrice: number | null; suggestedOrderQuantity: number | null;
+  grossWeight?: number; tareWeight?: number; netWeight?: number;
   actualPrice: number | null; discountPercent: number | null;
 };
 type Parsed = { format: 'xlsx' | 'pdf'; status: 'READY' | 'NEEDS_TEMPLATE'; rows: Row[]; errors: string[]; terms?: string; supplierName?: string };
@@ -223,11 +224,12 @@ export class InventoryCounterpartyService {
     // are decided by Professional; the original is stored by this service.
     if(!file?.buffer||!file.size||file.size>MAX_FILE||file.buffer.length!==file.size)
       throw new BadRequestException('Выберите файл Excel или PDF размером до 8 МБ');
-    const plan=await planProfessionalPurchaseOrder('catalog-file',{base64:file.buffer.toString('base64'),filename:file.originalname});
+    const plan=await planProfessionalPurchaseOrder('catalog-file',{base64:file.buffer.toString('base64'),filename:file.originalname,catalogWeights:true});
     if(!plan||!['xlsx','pdf'].includes(plan.format)||!['READY','NEEDS_TEMPLATE'].includes(plan.status)||
       !Array.isArray(plan.rows)||plan.rows.length>10000||!Array.isArray(plan.errors)||
       !plan.errors.every((value:unknown)=>typeof value==='string')||
-      !plan.rows.every((row:Row)=>typeof row?.name==='string'&&Number.isSafeInteger(row?.position)))
+      !plan.rows.every((row:Row)=>typeof row?.name==='string'&&Number.isSafeInteger(row?.position)&&
+        [row.grossWeight,row.tareWeight,row.netWeight].every(value=>value==null||(Number.isFinite(value)&&value>=0&&value<=1e9))))
       throw new BadRequestException('Некорректный результат разбора каталога.');
     return {format:plan.format,status:plan.status,rows:plan.rows,errors:plan.errors,
       terms:typeof plan.terms==='string'?plan.terms:undefined,
@@ -553,7 +555,7 @@ export class InventoryCounterpartyService {
   // Shared validation for individual and selected supplier catalog updates.
   private catalogPatch(raw: any) {
     const textKeys = new Set(['name','shortName','manufacturer','brand','category','supplierNote','supplierSku','barcode','unit']);
-    const numberKeys = new Set(['listPrice','retailPrice','discountPercent','packageQuantity']);
+    const numberKeys = new Set(['listPrice','retailPrice','discountPercent','packageQuantity','grossWeight','tareWeight','netWeight']);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !Object.keys(raw).length ||
       Object.entries(raw).some(([key,value]) => textKeys.has(key) ? typeof value !== 'string'
         : numberKeys.has(key) ? value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
