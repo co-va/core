@@ -196,6 +196,21 @@ export class InventoryController {
     return this.inventory.setPrimarySupplierOffer(request.auth!.tenantId, itemId, body);
   }
 
+  @Get('orders/history-import')
+  orderHistoryImportAvailable() {
+    return { version: 1 };
+  }
+
+  @Post('orders/history-import/preview')
+  previewOrderHistoryImport(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
+    return this.inventory.importPurchaseOrderHistory(request.auth!.tenantId, body, true);
+  }
+
+  @Post('orders/history-import/apply')
+  applyOrderHistoryImport(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
+    return this.inventory.importPurchaseOrderHistory(request.auth!.tenantId, body, false);
+  }
+
   @Post('orders')
   createOrder(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     return this.inventory.createPurchaseOrder(request.auth!.tenantId, body);

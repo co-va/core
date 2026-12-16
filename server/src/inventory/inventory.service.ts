@@ -801,6 +801,97 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
+  async importPurchaseOrderHistory(tenantId:string, body:unknown, preview:boolean) {
+    const input=objectValue(body);
+    if(!Array.isArray(input.orders)||!input.orders.length||input.orders.length>25||
+      input.orders.reduce((sum:number,row:AnyRecord)=>sum+(Array.isArray(row?.lines)?row.lines.length:501),0)>500)
+      throw new BadRequestException('За одну загрузку: до 25 заказов и 500 позиций.');
+    const historicalDate=(value:unknown):Date=>{
+      const raw=text(value), day=new Date(raw);
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(raw)||!Number.isFinite(day.getTime())||day.toISOString().slice(0,10)!==raw||day.getTime()>Date.now())
+        throw new BadRequestException('Укажите фактическую дату заказа или оплаты.');
+      day.setUTCHours(12);
+      return day;
+    };
+    const inspectOnly=Symbol('purchase-history-preview');
+    const result={created:0,existing:0,paid:0};
+    try {
+      await this.prisma.$transaction(async(tx:Tx)=>{
+        // One owner for a batch and its financial entries, regardless of retries.
+        await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId}))::text`;
+        const supplierIds=[...new Set<string>(input.orders.map((o:AnyRecord)=>text(o?.supplierId)))];
+        const suppliers=await tx.inventoryCounterparty.findMany({where:{tenantId,id:{in:supplierIds},archivedAt:null},select:{id:true,name:true}});
+        const supplierNames=new Map<string,string>(suppliers.map((s:AnyRecord)=>[s.id,s.name]));
+        const fingerprints=new Set<string>();
+        for(const [index,value] of input.orders.entries()){
+          const row=objectValue(value), prefix='Заказ '+(index+1)+': ';
+          const supplier=supplierNames.get(text(row.supplierId));
+          const orderAt=historicalDate(row.date), paidAt=row.paid?historicalDate(row.paid):null;
+          const invoice=text(row.invoice), note=text(row.note), walletId=text(row.walletId), walletName=text(row.walletName);
+          if(!supplier||!Array.isArray(row.lines)||!row.lines.length||invoice.length>128||note.length>1000||
+            (paidAt&&(!invoice||!walletId||!walletName||paidAt<orderAt))||(!paidAt&&(walletId||walletName)))
+            throw new BadRequestException(prefix+'проверьте поставщика, позиции, номер счёта и оплату.');
+          if(row.lines.some((line:AnyRecord)=>typeof line?.packPrice!=='number'||!Number.isFinite(line.packPrice)||
+            line.packPrice<=0||line.packPrice>100000000||Math.abs(line.packPrice*100-Math.round(line.packPrice*100))>0.00001||!Number.isSafeInteger(line.packages)||line.packages<1||line.packages>100000))
+            throw new BadRequestException(prefix+'проверьте количество и цены.');
+          const lineKeys=row.lines.map((l:AnyRecord)=>JSON.stringify([text(l.itemId),text(l.sku),l.packages,l.packPrice])).sort();
+          const sourceKey=JSON.stringify([row.supplierId,invoice||row.date,invoice?null:lineKeys]);
+          if(fingerprints.has(sourceKey))throw new BadRequestException(prefix+'такой заказ повторяется в файле.');
+          fingerprints.add(sourceKey);
+          const hex=createHash('sha256').update(sourceKey).digest('hex');
+          const orderId=hex.slice(0,8)+'-'+hex.slice(8,12)+'-4'+hex.slice(13,16)+'-8'+hex.slice(17,20)+'-'+hex.slice(20,32);
+          const lines=await this.planPurchaseOrderStorageRows(tx,tenantId,row.lines,supplier);
+          const plannedKeys=lines.map((l:AnyRecord)=>JSON.stringify([l.itemId,l.sku,l.packages,l.packPrice])).sort();
+          const existing=await tx.inventoryPurchaseOrder.findUnique({
+            where:{tenantId_orderId:{tenantId,orderId}},include:{lines:true},
+          });
+          if(existing){
+            const saved=existing.lines.map((l:AnyRecord)=>JSON.stringify([l.itemId,l.sku,l.packages,decimalNumber(l.packPrice)])).sort();
+            if(existing.supplier!==supplier||existing.supplierInvoiceNumber!==invoice||existing.note!==note||
+              existing.createdAt.getTime()!==orderAt.getTime()||(existing.paidAt?.getTime()??null)!==(paidAt?.getTime()??null)||
+              JSON.stringify(saved)!==JSON.stringify(plannedKeys)||
+              paidAt&&!await this.finance.matchesInventoryPurchasePaymentInTx(tx as Prisma.TransactionClient,tenantId,orderId,
+                existing.financeOperationId,[{walletId,walletName,amount:row.lines.reduce((sum:number,l:AnyRecord)=>sum+Math.round(l.packages*l.packPrice*100),0)/100}]))
+              throw new ConflictException(prefix+'заказ уже загружен, но отличается. Проверьте его в списке.');
+            result.existing++;
+            continue;
+          }
+          if(invoice&&await tx.inventoryPurchaseOrder.findFirst({where:{tenantId,supplier,supplierInvoiceNumber:invoice},select:{id:true}}))
+            throw new ConflictException(prefix+'такой счёт уже есть у поставщика. Повторно он не загружен.');
+          if(lines.some((line:AnyRecord,i:number)=>line.packPrice!==row.lines[i].packPrice))
+            throw new ConflictException(prefix+'цена из файла не подтверждена.');
+          const total=lines.reduce((sum:number,l:AnyRecord)=>sum+Math.round(l.packages*l.packPrice*100),0)/100;
+          if(paidAt){
+            const end=new Date(paidAt);end.setUTCHours(24,0,0,0);
+            const start=new Date(paidAt);start.setUTCHours(0,0,0,0);
+            const payments=await tx.financeOperation.findMany({where:{tenantId,status:'completed',kind:'manual-expense',
+              occurredAt:{gte:start,lt:end},ledgerEntries:{some:{walletId,direction:'OUT'}}},select:{data:true}});
+            if(payments.some((p:AnyRecord)=>Math.round(Number(objectValue(p.data).total)*100)===Math.round(total*100)))
+              throw new ConflictException(prefix+'в этом кошельке уже есть расход на такую сумму за эту дату. Проверьте, не записана ли оплата.');
+          }
+          const seq=await tx.inventoryPurchaseOrderCounter.upsert({where:{tenantId},
+            create:{tenantId,nextSequence:2},update:{nextSequence:{increment:1}}});
+          const stored=await tx.inventoryPurchaseOrder.create({data:{
+            tenantId,orderId,displaySequence:seq.nextSequence-1,supplier,note,supplierInvoiceNumber:invoice,
+            createdAt:orderAt,paidAt,status:paidAt?'paid':'formed',lines:{create:lines},
+          }});
+          if(paidAt){
+            const op=await this.finance.recordInventoryPurchaseExpenseInTx(
+              tx as Prisma.TransactionClient,tenantId,orderId,walletId,walletName,paidAt,lines,
+              [{walletId,walletName,amount:total}],
+            );
+            if(!op?.operationId)throw new BadRequestException(prefix+'оплата не подтверждена.');
+            await tx.inventoryPurchaseOrder.update({where:{id:stored.id},data:{financeOperationId:op.operationId}});
+            result.paid++;
+          }
+          result.created++;
+        }
+        if(preview)throw inspectOnly;
+      },{timeout:55000,maxWait:10000,isolationLevel:Prisma.TransactionIsolationLevel.Serializable});
+    }catch(error){if(error!==inspectOnly)throw error;}
+    return result;
+  }
+
   async createPurchaseOrder(tenantId: string, body: unknown) {
     const raw = objectValue(body);
     const orderId = randomUUID();
