@@ -17,7 +17,7 @@ jobs:
           POSTGRES_DB: book_staging
         ports: ['54329:5432']
         options: >-
-          --health-cmd 'pg_isready -U book -d book_staging'
+          --health-cmd=pg_isready
           --health-interval 5s
           --health-timeout 4s
           --health-retries 10
