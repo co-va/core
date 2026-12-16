@@ -974,15 +974,21 @@ export class InventoryService {
       if(raw.supplier!=null&&optionalText(raw.supplier)!==order.supplier)
         throw new ConflictException('Поставщик меняется только для заказа в целом.');
       const byId=new Map(current.map(row=>[row.id,row]));
-      const seen=new Set<string>();
+      const seen=new Set<string>(),unchanged=new Set<string>();
       const lines=raw.lines.length?await this.planPurchaseOrderStorageRows(tx,tenantId,raw.lines,order.supplier,current):[];
       const allocation=stage===0?'active':stage===1?'deferred':'deferred:'+stage;
       const at=Math.max(-1,...order.lines.map(row=>row.position))+1;
       const upsert=lines.map((row,index)=>{
-        const id=text(objectValue(raw.lines[index]).lineId);
-        if(id&&(!byId.has(id)||seen.has(id)))throw new ConflictException('Позиция не принадлежит выбранному списку.');
-        if(id)seen.add(id);
-        return {...row,availability:allocation,position:id?byId.get(id)!.position:at+index,...(id?{id}:{})};
+        const input=objectValue(raw.lines[index]), id=text(input.lineId),old=byId.get(id);
+        if(id&&(!old||seen.has(id)))throw new ConflictException('Позиция не принадлежит выбранному списку.');
+        if(old){
+          seen.add(id);
+          if(text(input.itemId)===old.itemId&&Number(input.packages)===old.packages&&
+            decimalNumber(input.packPrice)===decimalNumber(old.packPrice)&&
+            ['offerId','sku','barcode'].every(key=>text(input[key])===text(objectValue(old)[key])))
+            unchanged.add(id);
+        }
+        return {...row,availability:allocation,position:old?old.position:at+index,...(id?{id}:{})};
       });
       const incoming=Object.values(stages).flatMap(value=>{
         const receipt=objectValue(objectValue(value).receipt);
@@ -990,10 +996,12 @@ export class InventoryService {
       });
       if(current.some(row=>incoming.includes(row.id)&&!seen.has(row.id)))
         throw new ConflictException('Недовоз нужно отменить на этапе приёмки.');
-      if(current.length)await tx.inventoryPurchaseOrderLine.deleteMany({
-        where:{tenantId,purchaseOrderId:order.id,id:{in:current.map(row=>row.id)}},
+      const replaceIds=current.filter(row=>!unchanged.has(row.id)).map(row=>row.id);
+      if(replaceIds.length)await tx.inventoryPurchaseOrderLine.deleteMany({
+        where:{tenantId,purchaseOrderId:order.id,id:{in:replaceIds}},
       });
-      if(upsert.length)await tx.inventoryPurchaseOrderLine.createMany({data:upsert.map(row=>({...row,purchaseOrderId:order.id}))});
+      const written=upsert.filter(row=>!row.id||!unchanged.has(row.id));
+      if(written.length)await tx.inventoryPurchaseOrderLine.createMany({data:written.map(row=>({...row,purchaseOrderId:order.id}))});
       await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{...(typeof raw.note==='string'?{note:raw.note.trim()}:{}),updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
     },{timeout:20000,maxWait:10000});
     return this.snapshot(tenantId);
