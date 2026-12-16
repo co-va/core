@@ -1,0 +1,27 @@
+name: Observe live API after deployment
+on:
+  push:
+    branches: [verify/public-health-20261216-post-rollout]
+permissions:
+  contents: read
+jobs:
+  public-health:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check both public hosts and Core's read-only health
+        shell: bash
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 24); do
+            direct="$(curl -sS --max-time 10 -o direct.json -w '%{http_code}' https://api.va-tools.ru/health || true)"
+            phone="$(curl -sS --max-time 10 -o phone.json -w '%{http_code}' https://prof.va-tools.ru/api/health || true)"
+            preview="$(curl -sS --max-time 10 -o preview.json -w '%{http_code}' https://professional-volokovykh.msk1.amvera.tech/api/auth/me || true)"
+            echo "attempt=$i api/health=$direct Professional/api/health=$phone Preview/auth/me=$preview"
+            if [ "$direct" = 200 ] && jq -e '.status == "ok" and .database == "ok"' direct.json >/dev/null &&
+               [ "$phone" = 200 ] && jq -e '.status == "ok"' phone.json >/dev/null && [[ "$preview" =~ ^(401|403)$ ]]; then
+              echo 'PASS public Core health and Professional gateways'; exit 0
+            fi
+            sleep 7
+          done
+          exit 1
