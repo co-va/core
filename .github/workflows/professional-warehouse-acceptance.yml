@@ -1,7 +1,7 @@
 name: Professional warehouse acceptance
 on:
   push:
-    branches: [candidate/professional-purchase-orders, fix/linked-purchase-order-selection, candidate/same-order-line-stages]
+    branches: [candidate/professional-purchase-orders, fix/linked-purchase-order-selection, candidate/same-order-line-stages, verify/order-stage-lifecycle]
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: aa5629ef12581d1169d60f7c9b24fd5f5b57b82a
+      PROFESSIONAL_CANDIDATE_SHA: 8af63e7b19646362c63953c4cef5c1e5eabf0e9d
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -82,7 +82,7 @@ jobs:
             tests/inventory-counterparty-runtime.test.mjs
 
       - name: Verify the Professional formation screen in an isolated browser
-        if: github.ref_name == 'candidate/same-order-line-stages'
+        if: github.ref_name == 'candidate/same-order-line-stages' || github.ref_name == 'verify/order-stage-lifecycle'
         shell: bash
         run: |
           set -euo pipefail

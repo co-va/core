@@ -526,10 +526,12 @@ export class InventoryService {
         parentOrderId: order.parentOrderId||'',
         followUpOrderId: childByRoot.get(order.orderId)||'',
         draftListSupported: !order.parentOrderId&&order.status==='formed'&&!childByRoot.has(order.orderId),
+        stageLifecycleSupported: !order.parentOrderId&&order.status==='formed'&&!childByRoot.has(order.orderId),
         stageLifecycle: Object.entries(objectValue(objectValue(order.stageLifecycle).stages)).map(([key,value])=>{
-          const stage=objectValue(value);
+          const stage=objectValue(value),receipt=objectValue(stage.receipt);
           return {stage:Number(key),status:stage.status,paidAt:stage.paidAt,financeOperationId:stage.financeOperationId,
-            supplierInvoiceNumber:stage.supplierInvoiceNumber,receivedAt:stage.receivedAt,receiptMovementId:stage.receiptMovementId};
+            supplierInvoiceNumber:stage.supplierInvoiceNumber,receivedAt:receipt.receivedAt,receiptMovementId:receipt.receiptMovementId,
+            receiptTargetStage:receipt.targetStage,receiptDetails:stage.status==='received'?{actual:receipt.actual,differences:receipt.differences}:null};
         }),
         returnDocuments: (returnsByRoot.get(order.orderId)||[]).map(doc=>({movementId:doc.movementId,occurredAt:doc.occurredAt,
           displayNumber:shortNumber(order.parentOrderId?orderById.get(order.parentOrderId):order)+'-'+String(doc.orderReturnSequence).padStart(2,'0')})),
@@ -958,7 +960,7 @@ export class InventoryService {
 
   private async updatePurchaseOrderStage(tenantId:string,orderId:string,raw:AnyRecord){
     const stage=this.purchaseStageIndex(raw.stage),expected=Date.parse(text(raw.expectedUpdatedAt));
-    if(!Number.isFinite(expected)||!Array.isArray(raw.lines)||raw.lines.length>500)
+    if(!Number.isFinite(expected)||!Array.isArray(raw.lines)||raw.lines.length>500||raw.note!=null&&(typeof raw.note!=='string'||raw.note.length>4096))
       throw new BadRequestException('Откройте список заново.');
     await this.prisma.$transaction(async(tx:Tx)=>{
       const order=await this.lockPurchaseOrderStage(tx,tenantId,orderId);
@@ -981,8 +983,8 @@ export class InventoryService {
         return {...row,availability:allocation,position:id?byId.get(id)!.position:at+index,...(id?{id}:{})};
       });
       const incoming=Object.values(stages).flatMap(value=>{
-        const receipt=objectValue(objectValue(value).receipt), ids=receipt.carryIds;
-        return Array.isArray(ids)?ids:[];
+        const receipt=objectValue(objectValue(value).receipt);
+        return Array.isArray(receipt.carry)?receipt.carry.map((row:AnyRecord)=>row.id):[];
       });
       if(current.some(row=>incoming.includes(row.id)&&!seen.has(row.id)))
         throw new ConflictException('Недовоз нужно отменить на этапе приёмки.');
@@ -990,7 +992,7 @@ export class InventoryService {
         where:{tenantId,purchaseOrderId:order.id,id:{in:current.map(row=>row.id)}},
       });
       if(upsert.length)await tx.inventoryPurchaseOrderLine.createMany({data:upsert.map(row=>({...row,purchaseOrderId:order.id}))});
-      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{...(typeof raw.note==='string'?{note:raw.note.trim()}:{}),updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
     },{timeout:20000,maxWait:10000});
     return this.snapshot(tenantId);
   }
@@ -1047,7 +1049,7 @@ export class InventoryService {
       if(!operation?.operationId)throw new BadRequestException('Финансы не подтвердили расход.');
       stages[String(stage)]={status:'paid',financeOperationId:operation.operationId,supplierInvoiceNumber,
         paidAt:paidAt.toISOString(),lineIds:lines.map(row=>row.id)};
-      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{stageLifecycle:{...lifecycle,stages} as Prisma.InputJsonValue}});
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{stageLifecycle:{...lifecycle,stages} as Prisma.InputJsonValue,updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
     },{timeout:60000,maxWait:10000});
     return this.snapshot(tenantId);
   }
@@ -1064,12 +1066,38 @@ export class InventoryService {
         if(objectValue(objectValue(lifecycle.undone)[String(stage)]).financeOperationId===operationId)return;
         throw new ConflictException('Оплата списка изменилась.');
       }
-      if(current.financeOperationId!==operationId||order.updatedAt.getTime()!==expected||current.status!=='paid')
+      if(current.financeOperationId!==operationId||order.updatedAt.getTime()!==expected||!['paid','received'].includes(current.status))
         throw new ConflictException('Оплата или приёмка списка изменилась. Откройте заказ заново.');
-      await this.finance.deleteMistakenInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,operationId);
+      if(current.status==='received'){
+        const receipt=objectValue(current.receipt);
+        const carry=Array.isArray(receipt.carry)?receipt.carry:[];
+        if(carry.length){
+          if(stages[String(receipt.targetStage)])throw new ConflictException('Сначала отмените оплату следующего списка.');
+          const currentById=new Map(order.lines.map(row=>[row.id,row]));
+          if(carry.some((row:AnyRecord)=>{
+            const stored=currentById.get(row.id);
+            return !stored||JSON.stringify(this.purchaseLineFacts(stored))!==JSON.stringify(this.purchaseLineFacts(objectValue(row.facts)))||
+              purchaseListStage(stored.availability)!==receipt.targetStage;
+          }))throw new ConflictException('Сначала отмените дальнейшие изменения позиций недовоза.');
+          await tx.inventoryPurchaseOrderLine.deleteMany({where:{tenantId,purchaseOrderId:order.id,id:{in:carry.map((row:AnyRecord)=>row.id)}}});
+        }
+        const claims=Array.isArray(receipt.claimIds)?receipt.claimIds:[];
+        if(claims.length){
+          const stored=await tx.inventorySupplierClaim.findMany({where:{tenantId,orderId,claimId:{in:claims}}});
+          if(stored.length!==claims.length||stored.some(row=>decimalNumber(row.settledAmount)!==0)||
+            await tx.inventorySupplierClaimSettlement.findFirst({where:{tenantId,claimId:{in:claims}}}))
+            throw new ConflictException('Сначала отмените расчёты по недовозу.');
+          await tx.inventorySupplierClaim.deleteMany({where:{tenantId,orderId,claimId:{in:claims}}});
+        }
+        const receiptMovementId=text(receipt.receiptMovementId);
+        if(receiptMovementId)await this.reversePurchaseReceiptMovement(tx,tenantId,orderId,operationId,receiptMovementId,false);
+        else if(Array.isArray(receipt.actual)&&!receipt.actual.length)
+          await this.finance.deleteMistakenInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,operationId);
+        else throw new ConflictException('Приход по списку не найден.');
+      }else await this.finance.deleteMistakenInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,operationId);
       delete stages[String(stage)];
       const undone={...objectValue(lifecycle.undone),[String(stage)]:{financeOperationId:operationId}};
-      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{stageLifecycle:{...lifecycle,stages,undone} as Prisma.InputJsonValue}});
+      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{stageLifecycle:{...lifecycle,stages,undone} as Prisma.InputJsonValue,updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
     },{timeout:60000,maxWait:10000});
     return this.snapshot(tenantId);
   }
@@ -1202,75 +1230,7 @@ export class InventoryService {
         }});
         return;
       }
-      await tx.$queryRaw`SELECT id FROM "InventoryMovement" WHERE "tenantId"=${tenantId} AND "movementId"=${receiptMovementId} FOR UPDATE`;
-      const movementKey={tenantId_movementId:{tenantId,movementId:receiptMovementId}};
-      const movement=await tx.inventoryMovement.findUnique({where:movementKey,
-        include:{lines:{select:{inventoryItemId:true}}}});
-      if(!movement||movement.sourceId!==orderId||movement.sourceType!=='inventory-purchase-order'||
-        movement.kind!=='RECEIPT'||movement.status!=='completed'||!movement.lines.length)
-        throw new BadRequestException('Приход по заказу не найден.');
-      if(await tx.inventorySupplierClaim.findFirst({where:{tenantId,orderId},select:{id:true}}))
-        throw new BadRequestException('По заказу уже оформлен возврат или расхождение.');
-      const itemIds=[...new Set<string>(movement.lines.map((line:AnyRecord)=>line.inventoryItemId))];
-      await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId}
-        AND id IN (${Prisma.join(itemIds)}) ORDER BY id FOR UPDATE`;
-      const source=await tx.inventoryMovement.findUnique({where:movementKey,
-        include:{lines:{include:{allocations:{include:{lot:true}}}}}});
-      if(!source||source.lines.length!==movement.lines.length||
-        source.lines.some((line:AnyRecord)=>!itemIds.includes(line.inventoryItemId)))
-        throw new BadRequestException('Изменились исходные строки прихода.');
-      const lotIds=new Set<string>(),containers=new Map<string,number>(),usedItems=new Set<string>();
-      for(const line of source.lines as AnyRecord[]){
-        const quantity=decimalNumber(line.quantity),count=line.containerDelta??0;
-        if(line.tenantId!==tenantId||line.direction!=='IN'||quantity<0||!Number.isSafeInteger(count)||count<0||
-          line.allocations.length!==(quantity>0?1:0))
-          throw new BadRequestException('Изменились исходные строки прихода.');
-        for(const row of line.allocations){
-          if(row.tenantId!==tenantId||row.lot?.tenantId!==tenantId||row.lot.inventoryItemId!==line.inventoryItemId||
-            lotIds.has(row.inventoryLotId)||decimalNumber(row.quantity)!==quantity)
-            throw new BadRequestException('Не удалось однозначно определить партии прихода.');
-          lotIds.add(row.inventoryLotId);
-          if(decimalNumber(row.lot.quantityRemaining)<quantity)usedItems.add(line.inventoryItemId);
-        }
-        containers.set(line.inventoryItemId,(containers.get(line.inventoryItemId)||0)+count);
-      }
-      // Only explicit provenance can identify somebody's transfer as part of this test.
-      const linked=new Map<string,string>([[receiptMovementId,movement.id]]);
-      let frontier=[receiptMovementId];
-      while(frontier.length){
-        const moves=await tx.inventoryMovement.findMany({where:{tenantId,kind:'TRANSFER',originalMovementId:{in:frontier},
-          lines:{every:{tenantId,inventoryItemId:{in:itemIds}}}},select:{id:true,movementId:true}});
-        frontier=[];
-        for(const row of moves as AnyRecord[])if(!linked.has(row.movementId)){
-          linked.set(row.movementId,row.id);frontier.push(row.movementId);
-        }
-      }
-      const payment=await this.finance.deleteMistakenInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,financeOperationId);
-      const saved=objectValue(objectValue(payment).purchaseReceiptCheckpoint);
-      const prices=saved.receiptMovementId===receiptMovementId?objectValue(saved.prices):{};
-      const later=Object.keys(prices).length?await tx.inventoryMovementLine.findMany({
-        where:{tenantId,inventoryItemId:{in:itemIds},inventoryMovementId:{not:movement.id},direction:'IN',costKnown:true,
-          movement:{tenantId,kind:'RECEIPT',status:'completed',createdAt:{gte:movement.createdAt}}},
-        distinct:['inventoryItemId'],select:{inventoryItemId:true},
-      }):[];
-      const newer=new Set(later.map((row:AnyRecord)=>row.inventoryItemId));
-      if(lotIds.size)await tx.inventoryMovementAllocation.deleteMany({where:{tenantId,inventoryLotId:{in:[...lotIds]}}});
-      await tx.inventoryMovement.deleteMany({where:{tenantId,id:{in:[...linked.values()]}}});
-      if(lotIds.size)await tx.inventoryLot.deleteMany({where:{tenantId,id:{in:[...lotIds]}}});
-      for(const itemId of itemIds){
-        const item=await tx.inventoryItem.findUnique({where:{id:itemId},select:{containerCount:true,lastPurchasePrice:true}});
-        if(!item)throw new BadRequestException('Складская позиция не найдена.');
-        const actual=item.lastPurchasePrice==null?null:decimalNumber(item.lastPurchasePrice);
-        const price=Object.hasOwn(prices,itemId)?objectValue(prices[itemId]):null;
-        const count=containers.get(itemId)||0;
-        const data={
-          ...(count&&item.containerCount!=null && {containerCount:item.containerCount-count}),
-          ...(price&&!newer.has(itemId)&&actual===price.after ? {lastPurchasePrice:price.before as number|null} : {}),
-        };
-        if(Object.keys(data).length)await tx.inventoryItem.update({where:{id:itemId},data});
-        // Reallocate physical lots only. The actual expense and its stored price stay intact.
-        if(usedItems.has(itemId))await this.rebuildItemCostingInTx(tx,tenantId,itemId,true);
-      }
+      await this.reversePurchaseReceiptMovement(tx,tenantId,orderId,financeOperationId,receiptMovementId,true);
       const updated=await tx.inventoryPurchaseOrder.updateMany({
         where:{tenantId,orderId,status:'received',financeOperationId,receiptMovementId},
         data:{status:'formed',paidAt:null,receivedAt:null,financeOperationId:'',receiptMovementId:'',supplierInvoiceNumber:'',
@@ -1281,21 +1241,107 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
+  private async reversePurchaseReceiptMovement(tx:Tx,tenantId:string,orderId:string,financeOperationId:string,receiptMovementId:string,checkWholeOrderClaims:boolean){
+    await tx.$queryRaw`SELECT id FROM "InventoryMovement" WHERE "tenantId"=${tenantId} AND "movementId"=${receiptMovementId} FOR UPDATE`;
+    const movementKey={tenantId_movementId:{tenantId,movementId:receiptMovementId}};
+    const movement=await tx.inventoryMovement.findUnique({where:movementKey,
+      include:{lines:{select:{inventoryItemId:true}}}});
+    if(!movement||movement.sourceId!==orderId||movement.sourceType!=='inventory-purchase-order'||
+      movement.kind!=='RECEIPT'||movement.status!=='completed'||!movement.lines.length)
+      throw new BadRequestException('Приход по заказу не найден.');
+    if(checkWholeOrderClaims&&await tx.inventorySupplierClaim.findFirst({where:{tenantId,orderId},select:{id:true}}))
+      throw new BadRequestException('По заказу уже оформлен возврат или расхождение.');
+    const itemIds=[...new Set<string>(movement.lines.map((line:AnyRecord)=>line.inventoryItemId))];
+    await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId}
+      AND id IN (${Prisma.join(itemIds)}) ORDER BY id FOR UPDATE`;
+    const source=await tx.inventoryMovement.findUnique({where:movementKey,
+      include:{lines:{include:{allocations:{include:{lot:true}}}}}});
+    if(!source||source.lines.length!==movement.lines.length||
+      source.lines.some((line:AnyRecord)=>!itemIds.includes(line.inventoryItemId)))
+      throw new BadRequestException('Изменились исходные строки прихода.');
+    const lotIds=new Set<string>(),containers=new Map<string,number>(),usedItems=new Set<string>();
+    for(const line of source.lines as AnyRecord[]){
+      const quantity=decimalNumber(line.quantity),count=line.containerDelta??0;
+      if(line.tenantId!==tenantId||line.direction!=='IN'||quantity<0||!Number.isSafeInteger(count)||count<0||
+        line.allocations.length!==(quantity>0?1:0))
+        throw new BadRequestException('Изменились исходные строки прихода.');
+      for(const row of line.allocations){
+        if(row.tenantId!==tenantId||row.lot?.tenantId!==tenantId||row.lot.inventoryItemId!==line.inventoryItemId||
+          lotIds.has(row.inventoryLotId)||decimalNumber(row.quantity)!==quantity)
+          throw new BadRequestException('Не удалось однозначно определить партии прихода.');
+        lotIds.add(row.inventoryLotId);
+        if(decimalNumber(row.lot.quantityRemaining)<quantity)usedItems.add(line.inventoryItemId);
+      }
+      containers.set(line.inventoryItemId,(containers.get(line.inventoryItemId)||0)+count);
+    }
+    // Only explicit provenance can identify somebody's transfer as part of this test.
+    const linked=new Map<string,string>([[receiptMovementId,movement.id]]);
+    let frontier=[receiptMovementId];
+    while(frontier.length){
+      const moves=await tx.inventoryMovement.findMany({where:{tenantId,kind:'TRANSFER',originalMovementId:{in:frontier},
+        lines:{every:{tenantId,inventoryItemId:{in:itemIds}}}},select:{id:true,movementId:true}});
+      frontier=[];
+      for(const row of moves as AnyRecord[])if(!linked.has(row.movementId)){
+        linked.set(row.movementId,row.id);frontier.push(row.movementId);
+      }
+    }
+    const payment=await this.finance.deleteMistakenInventoryPurchaseExpenseInTx(tx as Prisma.TransactionClient,tenantId,orderId,financeOperationId);
+    const saved=objectValue(objectValue(payment).purchaseReceiptCheckpoint);
+    const prices=saved.receiptMovementId===receiptMovementId?objectValue(saved.prices):{};
+    const later=Object.keys(prices).length?await tx.inventoryMovementLine.findMany({
+      where:{tenantId,inventoryItemId:{in:itemIds},inventoryMovementId:{not:movement.id},direction:'IN',costKnown:true,
+        movement:{tenantId,kind:'RECEIPT',status:'completed',createdAt:{gte:movement.createdAt}}},
+      distinct:['inventoryItemId'],select:{inventoryItemId:true},
+    }):[];
+    const newer=new Set(later.map((row:AnyRecord)=>row.inventoryItemId));
+    if(lotIds.size)await tx.inventoryMovementAllocation.deleteMany({where:{tenantId,inventoryLotId:{in:[...lotIds]}}});
+    await tx.inventoryMovement.deleteMany({where:{tenantId,id:{in:[...linked.values()]}}});
+    if(lotIds.size)await tx.inventoryLot.deleteMany({where:{tenantId,id:{in:[...lotIds]}}});
+    for(const itemId of itemIds){
+      const item=await tx.inventoryItem.findUnique({where:{id:itemId},select:{containerCount:true,lastPurchasePrice:true}});
+      if(!item)throw new BadRequestException('Складская позиция не найдена.');
+      const actual=item.lastPurchasePrice==null?null:decimalNumber(item.lastPurchasePrice);
+      const price=Object.hasOwn(prices,itemId)?objectValue(prices[itemId]):null;
+      const count=containers.get(itemId)||0;
+      const data={
+        ...(count&&item.containerCount!=null && {containerCount:item.containerCount-count}),
+        ...(price&&!newer.has(itemId)&&actual===price.after ? {lastPurchasePrice:price.before as number|null} : {}),
+      };
+      if(Object.keys(data).length)await tx.inventoryItem.update({where:{id:itemId},data});
+      // Reallocate physical lots only. The actual expense and its stored price stay intact.
+      if(usedItems.has(itemId))await this.rebuildItemCostingInTx(tx,tenantId,itemId,true);
+    }
+  }
+
   async receivePurchaseOrder(tenantId: string, orderId: string, body: unknown, preview=false) {
     const raw=objectValue(body);
+    const stage=Object.hasOwn(raw,'stage')?this.purchaseStageIndex(raw.stage):null;
     const reconcile=Array.isArray(raw.discrepancies)&&raw.discrepancies.length>0;
-    const expected=reconcile?new Date(text(raw.expectedUpdatedAt)):null;
-    if(reconcile&&(raw.discrepancies.length>500||!Number.isFinite(expected?.getTime())))
+    const expected=reconcile||stage!==null?new Date(text(raw.expectedUpdatedAt)):null;
+    if(reconcile&&raw.discrepancies.length>500||expected&&!Number.isFinite(expected.getTime()))
       throw new BadRequestException('Откройте приёмку заново.');
     await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
-      const order=await tx.inventoryPurchaseOrder.findUnique({
+      const row=stage===null?await tx.inventoryPurchaseOrder.findUnique({
         where:{tenantId_orderId:{tenantId,orderId}},include:{lines:{orderBy:{position:'asc'}}},
-      });
+      }):await this.lockPurchaseOrderStage(tx,tenantId,orderId);
+      const lifecycle=objectValue(row?.stageLifecycle),stages=objectValue(lifecycle.stages);
+      const scoped=stage===null?null:objectValue(stages[String(stage)]);
+      if(stage===null&&row?.stageLifecycle)throw new ConflictException('Для приёмки откройте нужный оплаченный список.');
+      const order=stage===null?row:row&&{
+        ...row,status:text(scoped?.status),financeOperationId:text(scoped?.financeOperationId),
+        lines:row.lines.filter(line=>purchaseListStage(line.availability)===stage),
+      };
+      if(stage!==null){
+        const original=Array.isArray(scoped?.lineIds)?scoped.lineIds:[];
+        if(!order||!order.financeOperationId||order.financeOperationId!==text(raw.financeOperationId)||
+          original.length!==order.lines.length||order.lines.some(line=>!original.includes(line.id)))
+          throw new ConflictException('Состав оплаченного списка изменился.');
+        if(order.status==='received')return;
+      }
       if(expected&&order?.status!=='received'&&order?.updatedAt.getTime()!==expected.getTime())
         throw new BadRequestException('Заказ изменился. Откройте его заново.');
-      if(order?.stageLifecycle)throw new ConflictException('Для приёмки откройте нужный оплаченный список.');
-      const child=reconcile?await this.lockLinkedPurchaseOrder(tx,tenantId,orderId):null;
+      const child=stage===null&&reconcile?await this.lockLinkedPurchaseOrder(tx,tenantId,orderId):null;
       const requestedItems=reconcile?raw.discrepancies.map((row:AnyRecord)=>text(row?.replacementItemId)).filter(Boolean):[];
       const ids=[...new Set<string>([...(order?.lines||[]).map((line:AnyRecord)=>line.itemId),...requestedItems])];
       const items=ids.length?await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null},
@@ -1332,14 +1378,38 @@ export class InventoryService {
           throw new BadRequestException('Некорректная строка возврата.');
       }
       await this.assertStorageLocations(tx,tenantId,decision.lines.map((row:AnyRecord)=>row.storageLocationId));
-      const linked=receiptMetadata?await this.persistLinkedPurchaseOrder(tx,tenantId,order,child,decision):null;
-      // Compare and set is the storage invariant, not a second receipt planner.
-      const claimed=await tx.inventoryPurchaseOrder.updateMany({
-        where:{tenantId,orderId,status:'paid',financeOperationId:{not:''}},data:{status:'received',receivedAt},
-      });
-      if(claimed.count!==1)throw new BadRequestException('Заказ изменился. Обновите список.');
+      const linked=stage===null&&receiptMetadata?await this.persistLinkedPurchaseOrder(tx,tenantId,order,child,decision):null;
+      const carry:AnyRecord[]=[];
+      const targetStage=stage!==null&&receiptMetadata?stage+1:null;
+      if(targetStage!==null){
+        if(targetStage>2147483647||stages[String(targetStage)])
+          throw new ConflictException('Для недовоза нужен следующий неоплаченный список.');
+        if((row?.lines.length??0)+decision.differences.length>500)
+          throw new BadRequestException('В допзаказе слишком много строк.');
+        const used=new Set<string>();
+        let position=Math.max(-1,...(row?.lines||[]).map(line=>line.position))+1;
+        for(const difference of decision.differences as AnyRecord[]){
+          const source=orderLineById.get(text(difference.lineId));
+          if(!source||source.itemId!==difference.itemId||used.has(source.id)||difference.kind!=='shortage'||
+            !Number.isSafeInteger(difference.packages)||difference.packages<1||difference.packages>source.packages)
+            throw new ConflictException('Не подтверждена исходная позиция недовоза.');
+          used.add(source.id);
+          const {id:_originalId,...facts}=this.purchaseLineFacts(source);
+          const created=await tx.inventoryPurchaseOrderLine.create({data:{
+            ...facts,tenantId,purchaseOrderId:order.id,position:position++,
+            packages:difference.packages,packPrice:0,availability:targetStage===1?'deferred':'deferred:'+targetStage,
+          }});
+          carry.push({id:created.id,facts:this.purchaseLineFacts(created)});
+        }
+      }
+      if(stage===null){
+        const claimed=await tx.inventoryPurchaseOrder.updateMany({
+          where:{tenantId,orderId,status:'paid',financeOperationId:{not:''}},data:{status:'received',receivedAt},
+        });
+        if(claimed.count!==1)throw new BadRequestException('Заказ изменился. Обновите список.');
+      }
       const movementId='inventory-order-receipt-'+orderId+'-'+randomUUID();
-      if(await tx.inventoryMovement.findFirst({where:{tenantId,sourceType:'inventory-purchase-order',sourceId:orderId}}))
+      if(stage===null&&await tx.inventoryMovement.findFirst({where:{tenantId,sourceType:'inventory-purchase-order',sourceId:orderId}}))
         throw new BadRequestException('По этому заказу приход уже был создан');
       if(decision.lines.length){
         const receiptItems=[...new Set<string>(decision.lines.map((line:AnyRecord)=>line.itemId))];
@@ -1366,14 +1436,24 @@ export class InventoryService {
           ...objectValue(payment.data),purchaseReceiptCheckpoint:{receiptMovementId:movementId,prices},
         }}});
       }
+      const claimIds:string[]=[];
       for(const claim of decision.claims){
+        const claimId=randomUUID();
         await tx.inventorySupplierClaim.create({data:{
-          tenantId,claimId:randomUUID(),orderId,itemId:claim.itemId,orderLineId:claim.lineId,
+          tenantId,claimId,orderId,itemId:claim.itemId,orderLineId:claim.lineId,
           sourceKind:reconcile?'receipt-shortage':'receipt-rejection',packages:claim.packages,packPrice:claim.packPrice,amount:claim.amount,reason:claim.reason,
         }});
+        claimIds.push(claimId);
       }
-      await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{receiptMovementId:decision.lines.length?movementId:'',
+      const receiptMovementId=decision.lines.length?movementId:'';
+      if(stage===null)await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{receiptMovementId,
         ...(receiptMetadata?{receiptDetails:{...receiptMetadata,linked} as Prisma.InputJsonValue}:{})}});
+      else{
+        const receipt={receivedAt:receivedAt.toISOString(),receiptMovementId,targetStage,carry,claimIds,
+          actual:receiptMetadata?.actual??(decision.lines.length?null:[]),differences:receiptMetadata?.differences??[]};
+        stages[String(stage)]={...scoped,status:'received',receipt};
+        await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{stageLifecycle:{...lifecycle,stages} as Prisma.InputJsonValue,updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
+      }
     },{timeout:60000,maxWait:10000});
     return this.snapshot(tenantId);
   }

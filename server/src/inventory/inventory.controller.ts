@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { InventoryService } from './inventory.service';
@@ -245,8 +245,8 @@ export class InventoryController {
 
   // Download/share only a saved, tenant-owned supplier document.
   @Get('orders/:orderId/export-data')
-  orderExportData(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string) {
-    return this.documents.supplierDocument(request.auth!.tenantId, orderId);
+  orderExportData(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Query('stage') stage?:string) {
+    return this.documents.supplierDocument(request.auth!.tenantId, orderId, stage);
   }
 
   @Get('orders/:orderId/export/:format')
@@ -255,9 +255,10 @@ export class InventoryController {
     @Param('orderId') orderId: string,
     @Param('format') format: string,
     @Res() response: import('express').Response,
+    @Query('stage') stage?:string,
   ) {
     if (format !== 'pdf' && format !== 'xlsx') throw new BadRequestException('Формат: PDF или Excel');
-    const file = await this.documents.download(orderId, format, request.get('authorization'));
+    const file = await this.documents.download(orderId, format, request.get('authorization'),stage);
     const label = String(orderId).replaceAll('-', '').slice(0, 12).toUpperCase().replace(/[^A-Z0-9_]/g, '_');
     response.setHeader('Content-Type', file.contentType);
     response.setHeader('Content-Disposition', `attachment; filename="zakaz_${label}.${format}"`);

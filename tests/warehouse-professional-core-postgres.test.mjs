@@ -65,6 +65,8 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     const requests=[];
     globalThis.fetch=(input,init)=>{
       const url=String(input),prefix='https://prof.va-tools.ru/api/professional/inventory/';
+      if(url==='https://prof.va-tools.ru/api/professional/finance/payment-plan')
+        return actualFetch(host+'/finance/payment-plan',init);
       if(!url.startsWith(prefix))return actualFetch(input,init);
       if(url.includes('/orders/')&&url.includes('/export/')) {
         requests.push('order-export');
@@ -300,6 +302,70 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     const historical=await call('GET',vendorPath+'/pricelists/'+older.id);
     assert.equal(historical.items[0].effectivePrice,800);
     assert.equal((await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'catalog-colour'}}})).name,'Короткое имя');
+
+    // One order ID and three V2 formation numbers: only stage 0 is paid,
+    // a substituted receipt does not create another purchase order, and undo
+    // restores the exact pre-payment lines while leaving the other order intact.
+    const realAssertOrderRows=(await readOrderRows()).length;
+    for(const [itemId,name] of [['colour-10b','10B'],['colour-10g','10G'],['separate-deferred','Отложенная краска'],['deeper-deferred','Другая краска']]){
+      await call('POST','/items',{itemId,unit:'г',name,packageQuantity:85,grossWeight:95,tareWeight:10,
+        containerCount:0,receiptUnit:'шт.',consumeUnit:'г'});
+    }
+    const staged=await db.inventoryPurchaseOrder.create({data:{
+      tenantId,orderId:randomUUID(),displaySequence:101,supplier:'Поставка',
+      lines:{create:[
+        {tenantId,itemId:'colour-10b',name:'10B',unit:'г',sku:'10B-SKU',barcode:'1234567890123',packages:1,packPrice:100,packageSize:85,position:0,availability:'active'},
+        {tenantId,itemId:'separate-deferred',name:'Отложенная краска',unit:'г',packages:2,packPrice:200,packageSize:85,position:1,availability:'deferred'},
+        {tenantId,itemId:'deeper-deferred',name:'Другая краска',unit:'г',packages:1,packPrice:300,packageSize:85,position:2,availability:'deferred'},
+      ]},
+    }});
+    const {orderListEntries,orderListDocument,matchesOrderListStatus}=await import(pathToFileURL(join(pro,'core/inventory/order-list-formation.js')).href);
+    const stagedPath='/orders/'+staged.orderId;
+    const stagedRow=async()=> (await readOrderRows()).find(row=>row.orderId===staged.orderId);
+    let list=await stagedRow();
+    const deeper=list.lines.find(row=>row.itemId==='deeper-deferred').lineId;
+    await call('PATCH',stagedPath+'/line-availability',{expectedUpdatedAt:list.updatedAt,changes:[{lineId:deeper,availability:'deferred:2'}]});
+    list=await stagedRow();
+    const originalLines=structuredClone(list.lines);
+    const names=(row)=>orderListEntries(row,'000101').map(x=>[x.number,x.status]);
+    assert.deepEqual(names(list),[['000101','formed'],['000101-01','formed'],['000101-02','formed']]);
+    const scopedPay={stage:0,paidAt:now,walletId:'cash',walletName:'Тестовая касса',
+      paymentAllocations:[{walletId:'cash',walletName:'Тестовая касса',amount:100}],supplierInvoiceNumber:'Тест 10B',expectedUpdatedAt:list.updatedAt};
+    await call('POST',stagedPath+'/pay',scopedPay);
+    await call('POST',stagedPath+'/pay',scopedPay);
+    list=await stagedRow();
+    const paid=orderListDocument(list,0);
+    assert.deepEqual(orderListEntries(list,'000101').filter(row=>matchesOrderListStatus(row,'unpaid')).map(x=>x.number),['000101-01','000101-02']);
+    assert.equal(paid.supplierInvoiceNumber,'Тест 10B');
+    const stageOperations=()=>db.financeOperation.findMany({where:{tenantId,sourceId:staged.orderId},include:{ledgerEntries:true}});
+    const movements=()=>db.inventoryMovement.findMany({where:{tenantId,sourceId:staged.orderId},include:{lines:{include:{item:true}}}});
+    assert.deepEqual((await stageOperations()).flatMap(row=>row.ledgerEntries.map(entry=>[entry.walletId,entry.direction,Number(entry.amount)])),[['cash','OUT',100]]);
+    await call('PATCH',stagedPath+'/line-availability',{
+      expectedUpdatedAt:list.updatedAt,changes:[{lineId:originalLines[0].lineId,availability:'deferred'}],
+    },/неоплаченными/);
+    const documented=await call('GET',stagedPath+'/export-data?stage=1');
+    assert.deepEqual(documented.lines.map(row=>row.name),['Отложенная краска']);
+    const receiptStage={stage:0,financeOperationId:paid.financeOperationId,expectedUpdatedAt:list.updatedAt,
+      receivedAt:now,storageLocationId:'primary',discrepancies:[{lineId:originalLines[0].lineId,packages:1,replacementItemId:'colour-10g'}]};
+    await call('POST',stagedPath+'/receive',receiptStage);
+    await call('POST',stagedPath+'/receive',receiptStage);
+    list=await stagedRow();
+    assert.deepEqual(names(list),[['000101','received'],['000101-01-01','formed'],['000101-02','formed']]);
+    assert.equal((await readOrderRows()).length,realAssertOrderRows+1,'No separate purchase order was created');
+    assert.deepEqual(orderListDocument(list,1).lines.map(row=>row.itemId),['separate-deferred','colour-10b']);
+    const receiptsForStage=await movements();
+    assert.equal(receiptsForStage.length,1);
+    assert.deepEqual(receiptsForStage[0].lines.map(line=>[line.item.itemId,Number(line.quantity)]),[['colour-10g',85]]);
+    const cancel={stage:0,financeOperationId:paid.financeOperationId,expectedUpdatedAt:list.updatedAt};
+    await call('POST',stagedPath+'/cancel-payment',cancel);
+    await call('POST',stagedPath+'/cancel-payment',cancel);
+    list=await stagedRow();
+    assert.deepEqual(names(list),[['000101','formed'],['000101-01','formed'],['000101-02','formed']]);
+    assert.deepEqual(list.lines,originalLines,'Undo restores the original article and the existing supplement');
+    assert.equal((await stageOperations()).length,0);
+    assert.equal((await movements()).length,0);
+    assert.equal((await readOrderRows()).length,realAssertOrderRows+1);
+    assert.ok((await readOrderRows()).some(row=>row.orderId===order.orderId));
 
     for(const expected of ['stock-card','stock-ranks','stock-supplier-offer','purchase-order-change','lines','supplier','pay','receipt',
         'return','lot-rebuild','warehouse-timeline','stock-targets','storage-location','transfer','inventory-criteria',
