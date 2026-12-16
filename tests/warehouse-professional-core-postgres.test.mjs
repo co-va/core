@@ -317,6 +317,7 @@ test('warehouse moves through the published Core HTTP contract using only the pa
         {tenantId,itemId:'colour-10b',name:'10B',unit:'г',sku:'10B-SKU',barcode:'1234567890123',packages:1,packPrice:100,packageSize:85,position:0,availability:'active'},
         {tenantId,itemId:'separate-deferred',name:'Отложенная краска',unit:'г',packages:2,packPrice:200,packageSize:85,position:1,availability:'deferred'},
         {tenantId,itemId:'deeper-deferred',name:'Другая краска',unit:'г',packages:1,packPrice:300,packageSize:85,position:2,availability:'deferred'},
+        {tenantId,itemId:'colour-10b',name:'10B',unit:'г',sku:'10B-SKU',barcode:'1234567890123',packages:2,packPrice:120,packageSize:85,position:3,availability:'deferred'},
       ]},
     }});
     const {orderListEntries,orderListDocument,matchesOrderListStatus}=await import(pathToFileURL(join(pro,'core/inventory/order-list-formation.js')).href);
@@ -344,7 +345,20 @@ test('warehouse moves through the published Core HTTP contract using only the pa
       expectedUpdatedAt:list.updatedAt,changes:[{lineId:originalLines[0].lineId,availability:'deferred'}],
     },/неоплаченными/);
     const documented=await call('GET',stagedPath+'/export-data?stage=1');
-    assert.deepEqual(documented.lines.map(row=>row.name),['Отложенная краска']);
+    assert.deepEqual(documented.lines.map(row=>row.name),['Отложенная краска','10B']);
+    const supplementPay={...scopedPay,stage:1,supplierInvoiceNumber:'Тест допзаказа',expectedUpdatedAt:list.updatedAt,
+      paymentAllocations:[{walletId:'cash',walletName:'Тестовая касса',amount:640}]};
+    await call('POST',stagedPath+'/pay',supplementPay);
+    list=await stagedRow();
+    const supplementPaid=orderListDocument(list,1);
+    assert.deepEqual(names(list),[['000101','paid'],['000101-01','paid'],['000101-02','formed']]);
+    assert.notEqual(supplementPaid.financeOperationId,paid.financeOperationId);
+    assert.equal((await stageOperations()).length,2);
+    await call('POST',stagedPath+'/cancel-payment',{stage:1,financeOperationId:supplementPaid.financeOperationId,expectedUpdatedAt:list.updatedAt});
+    list=await stagedRow();
+    assert.equal(orderListDocument(list,0).status,'paid');
+    assert.equal(orderListDocument(list,1).status,'formed');
+    assert.equal((await stageOperations()).length,1);
     const receiptStage={stage:0,financeOperationId:paid.financeOperationId,expectedUpdatedAt:list.updatedAt,
       receivedAt:now,storageLocationId:'primary',discrepancies:[{lineId:originalLines[0].lineId,packages:1,replacementItemId:'colour-10g'}]};
     await call('POST',stagedPath+'/receive',receiptStage);
@@ -352,7 +366,20 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     list=await stagedRow();
     assert.deepEqual(names(list),[['000101','received'],['000101-01-01','formed'],['000101-02','formed']]);
     assert.equal((await readOrderRows()).length,realAssertOrderRows+1,'No separate purchase order was created');
-    assert.deepEqual(orderListDocument(list,1).lines.map(row=>row.itemId),['separate-deferred','colour-10b']);
+    const supplemental=orderListDocument(list,1).lines;
+    assert.deepEqual(supplemental.map(row=>[row.itemId,row.packages,row.packPrice]),
+      [['separate-deferred',2,200],['colour-10b',2,120],['colour-10b',1,0]]);
+    const supplementalIds=supplemental.map(row=>row.lineId);
+    const editSupplement={stage:1,supplier:'Поставка',expectedUpdatedAt:list.updatedAt,
+      lines:supplemental.map(row=>({lineId:row.lineId,itemId:row.itemId,offerId:row.offerId,sku:row.sku,barcode:row.barcode,
+        packages:row.packages,packPrice:row.packPrice}))};
+    await call('PUT',stagedPath,{...editSupplement,lines:[...editSupplement.lines,
+      {itemId:'colour-10b',sku:'10B-SKU',barcode:'1234567890123',packages:1,packPrice:120}]},/повторяется/);
+    await call('PUT',stagedPath,editSupplement);
+    list=await stagedRow();
+    assert.deepEqual(orderListDocument(list,1).lines.map(row=>row.lineId),supplementalIds,'Existing identical articles keep separate IDs after saving');
+    assert.deepEqual(orderListDocument(list,1).lines.map(row=>[row.packages,row.packPrice]),[[2,200],[2,120],[1,0]]);
+    assert.equal((await stageOperations()).length,1,'Saving the supplement creates no extra payment');
     const receiptsForStage=await movements();
     assert.equal(receiptsForStage.length,1);
     assert.deepEqual(receiptsForStage[0].lines.map(line=>[line.item.itemId,Number(line.quantity)]),[['colour-10g',85]]);

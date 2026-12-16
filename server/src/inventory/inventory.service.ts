@@ -609,13 +609,13 @@ export class InventoryService {
 
   // Purchase orders are stored independently of movements. Only receiving one
   // paid order posts a canonical RECEIPT, inside the same database transaction.
-  private async planPurchaseOrderStorageRows(tx: Tx, tenantId:string, body:unknown, supplier:string='') {
+  private async planPurchaseOrderStorageRows(tx: Tx, tenantId:string, body:unknown, supplier:string='', currentLines:AnyRecord[]|null=null) {
     // Limit the payload, fetch tenant-scoped facts, and check references
     // before storage. Supplier/price/pack selection belongs to Professional.
     const input=Array.isArray(body)?body.map(row=>{
       const value=objectValue(row);
       return {itemId:text(value.itemId),offerId:value.offerId,sku:value.sku,barcode:value.barcode,
-        packages:value.packages,packPrice:value.packPrice};
+        packages:value.packages,packPrice:value.packPrice,...(currentLines&&text(value.lineId)?{lineId:text(value.lineId)}:{})};
     }):[];
     if(input.length>500)throw new BadRequestException('Слишком много позиций заказа.');
     const ids=[...new Set(input.map(row=>row.itemId).filter(Boolean))].sort();
@@ -634,7 +634,7 @@ export class InventoryService {
     const offers=active.map(({inventoryItemId,catalogItemId,...offer}:AnyRecord)=>({
       ...offer,itemId:itemById.get(inventoryItemId),catalogBarcode:barcodes.get(catalogItemId)||'',
     }));
-    const rows=await planProfessionalPurchaseOrder('lines',{lines:input,items:items.map(({id,...item}:AnyRecord)=>item),offers,supplier});
+    const rows=await planProfessionalPurchaseOrder('lines',{lines:input,items:items.map(({id,...item}:AnyRecord)=>item),offers,supplier,...(currentLines?{currentLines:currentLines.map(row=>this.purchaseLineFacts(row))}:{})});
     if(!Array.isArray(rows)||rows.length!==input.length)throw new BadRequestException('Неполный план заказа.');
     const activeOffers=new Map<string,string>(offers.map((offer:AnyRecord)=>[offer.offerId,offer.itemId]));
     return rows.map((row:AnyRecord,position:number)=>{
@@ -975,7 +975,7 @@ export class InventoryService {
         throw new ConflictException('Поставщик меняется только для заказа в целом.');
       const byId=new Map(current.map(row=>[row.id,row]));
       const seen=new Set<string>();
-      const lines=raw.lines.length?await this.planPurchaseOrderStorageRows(tx,tenantId,raw.lines,order.supplier):[];
+      const lines=raw.lines.length?await this.planPurchaseOrderStorageRows(tx,tenantId,raw.lines,order.supplier,current):[];
       const allocation=stage===0?'active':stage===1?'deferred':'deferred:'+stage;
       const at=Math.max(-1,...order.lines.map(row=>row.position))+1;
       const upsert=lines.map((row,index)=>{
