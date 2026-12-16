@@ -881,7 +881,8 @@ export class InventoryService {
           }});
           if(paidAt){
             const op=await this.finance.recordInventoryPurchaseExpenseInTx(
-              tx as Prisma.TransactionClient,tenantId,orderId,walletId,walletName,paidAt,lines,
+              tx as Prisma.TransactionClient,tenantId,orderId,walletId,walletName,paidAt,
+              lines.map((line:AnyRecord)=>({name:text(line.name),packages:Number(line.packages),packPrice:Number(line.packPrice)})),
               [{walletId,walletName,amount:total}],
             );
             if(!op?.operationId)throw new BadRequestException(prefix+'оплата не подтверждена.');
