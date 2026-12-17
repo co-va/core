@@ -59,11 +59,16 @@ export async function readProfessionalRecordStockFacts(
     .flatMap(group=>arr(obj(group).items).map(item=>text(obj(item).itemId))));
   const itemIds=[...new Set([...requestedIds,...savedIds,...movements.flatMap(m=>m.lines.map(l=>l.item.itemId)),...salesMovements.flatMap(m=>m.lines.map(l=>l.item.itemId))])]
     .filter(Boolean).sort();
+  const purchaseSource={
+    referencePrice:true,primaryOfferId:true,
+    supplierOffers:{where:{tenantId,isActive:true},orderBy:{offerId:'asc' as const},
+      select:{offerId:true,listPrice:true,discountPercent:true,actualPrice:true,agreementPriced:true}},
+  } as const;
   const items=itemIds.length?await tx.inventoryItem.findMany({
     where:{tenantId,itemId:{in:itemIds}},orderBy:{itemId:'asc'},
     select:{itemId:true,name:true,unit:true,receiptUnit:true,consumeUnit:true,nominalQuantity:true,nominalUnit:true,
       grossWeight:true,tareWeight:true,packageQuantity:true,conversionRules:true,containerMode:true,
-      archivedAt:true,canConsume:true,lastPurchasePrice:true,updatedAt:true,
+      archivedAt:true,canConsume:true,lastPurchasePrice:true,updatedAt:true,...purchaseSource,
       unitCostPeriods:{where:{tenantId},orderBy:{effectiveFrom:'asc'},
         select:{effectiveFrom:true,unitCost:true,catalogId:true}},
     },
@@ -87,8 +92,8 @@ export async function readProfessionalRecordStockFacts(
     .flatMap(g=>arr(g.itemIds).map(text)))].filter(Boolean).sort();
   const memberItems=memberIds.length?await tx.inventoryItem.findMany({
     where:{tenantId,itemId:{in:memberIds},archivedAt:null},orderBy:{itemId:'asc'},
-    select:{id:true,itemId:true,unit:true,receiptUnit:true,nominalQuantity:true,nominalUnit:true,
-      grossWeight:true,tareWeight:true,packageQuantity:true,conversionRules:true,
+    select:{id:true,itemId:true,unit:true,receiptUnit:true,consumeUnit:true,nominalQuantity:true,nominalUnit:true,
+      grossWeight:true,tareWeight:true,packageQuantity:true,conversionRules:true,...purchaseSource,
       unitCostPeriods:{where:{tenantId},orderBy:{effectiveFrom:'asc'},select:{effectiveFrom:true,unitCost:true}},
     },
   }):[];
