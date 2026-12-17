@@ -1633,9 +1633,13 @@ export class InventoryService {
     return code;
   }
 
-  async lockInventoryOrder(tx: Tx, tenantId: string) {
+  private async lockInventoryOrder(tx: Tx, tenantId: string) {
     const key = `inventory-order:${tenantId}`;
     await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${key}))`;
+  }
+
+  async lockConsumptionMembership(tx: Tx, tenantId: string) {
+    await this.lockInventoryOrder(tx,tenantId);
   }
 
   private stockRankFacts(tx: Tx, tenantId: string, manufacturer?: string) {

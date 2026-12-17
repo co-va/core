@@ -103,7 +103,7 @@ export class InventoryConsumptionGroupsService {
     await this.assertAccess(tenantId);
     try {
       await this.prisma.$transaction(async tx => {
-        await this.inventory.lockInventoryOrder(tx,tenantId);
+        await this.inventory.lockConsumptionMembership(tx,tenantId);
         const { name, unit, itemIds } = await this.plan(tx,tenantId,body);
         await tx.inventoryConsumptionGroup.create({
           data: { tenantId, groupId: randomUUID(), name, unit, itemIds },
@@ -121,7 +121,7 @@ export class InventoryConsumptionGroupsService {
     await this.assertAccess(tenantId);
     try {
       await this.prisma.$transaction(async tx => {
-        await this.inventory.lockInventoryOrder(tx,tenantId);
+        await this.inventory.lockConsumptionMembership(tx,tenantId);
         const existing = await tx.inventoryConsumptionGroup.findFirst({
           where: { tenantId, groupId, archivedAt: null },
         });
