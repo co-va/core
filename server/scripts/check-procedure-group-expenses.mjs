@@ -1,13 +1,23 @@
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
-import {installProfessionalPlannerFixture} from '../../tests/warehouse-planner-fixture.mjs';
+import {importProfessional} from '../../tests/warehouse-planner-fixture.mjs';
 
 const url=new URL(process.env.DATABASE_URL);
 assert.equal(url.hostname,'127.0.0.1');
 assert.equal(url.port,'54329');
 assert.equal(url.pathname,'/book_staging');
-const restore=await installProfessionalPlannerFixture();
+const {startProfessionalBackend}=await importProfessional('backend/server.mjs');
+const professional=await startProfessionalBackend({port:0});
+const origin='http://127.0.0.1:'+professional.address().port;
+const fetchReal=globalThis.fetch;
+globalThis.fetch=(input,init)=>{
+  const prefix='https://prof.va-tools.ru/api/professional/',url=String(input);
+  if(!url.startsWith(prefix))return fetchReal(input,init);
+  assert.equal(init.redirect,'error');
+  assert.equal(new Headers(init.headers).has('authorization'),false);
+  return fetchReal(origin+'/'+url.slice(prefix.length),init);
+};
 const require=createRequire(import.meta.url);
 const {PrismaClient}=require('@prisma/client');
 const {InventoryService}=require('../dist/inventory/inventory.service.js');
@@ -72,5 +82,6 @@ try{
   console.log('PASS real database: concrete colour and haircut norm, 1000 → 880, replacement and repeat posting');
 }finally{
   await db.$disconnect();
-  restore();
+  globalThis.fetch=fetchReal;
+  await new Promise(resolve=>professional.close(resolve));
 }
