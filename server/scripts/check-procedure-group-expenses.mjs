@@ -23,6 +23,9 @@ const {PrismaClient}=require('@prisma/client');
 const {InventoryService}=require('../dist/inventory/inventory.service.js');
 const {InventoryCriteriaService}=require('../dist/inventory/inventory-criteria.service.js');
 const {InventoryConsumptionGroupsService}=require('../dist/inventory/inventory-consumption-groups.service.js');
+const {InventoryCounterpartyService}=require('../dist/inventory/inventory-counterparty.service.js');
+const {refreshProfessionalWarehouseCost,flushProfessionalWarehouseCosts}=require('../dist/inventory/professional-warehouse-cost-storage.js');
+const ExcelJS=createRequire(process.env.PROFESSIONAL_WAREHOUSE_ROOT+'/package.json')('exceljs');
 const {RecordService}=require('../dist/record/record.service.js');
 const {BusinessStateService}=require('../dist/business-state/business-state.service.js');
 const {readProfessionalRecordStockFacts}=require('../dist/inventory/professional-record-stock-facts.js');
@@ -92,6 +95,43 @@ try{
   assert.deepEqual(view(revised.consumptionGroupExpenses),[['haircut','shampoo',120,3.6,432]]);
   assert.deepEqual(await groupBalance(),[1000,880,120]);
   console.log('PASS a backdated price is reflected in the saved group view without changing stock');
+
+  // Use the real dated upload and cost-refresh path: an older expense first
+  // sees the current price, then receives the actual price for its period.
+  const dye=await db.inventoryItem.findUniqueOrThrow({where:{tenantId_itemId:{tenantId,itemId:'dye'}}});
+  await db.inventoryUnitCostPeriod.deleteMany({where:{tenantId,inventoryItemId:dye.id}});
+  await db.inventoryItem.update({where:{id:dye.id},data:{sku:'DYE-CHECK'}});
+  const company=await db.inventoryCounterparty.create({data:{tenantId,name:'Каталог проверяемого поставщика'}});
+  const supplier=new InventoryCounterpartyService(db,{resolveCapability:async()=>({enabled:true})});
+  const upload=async(price,effectiveFrom)=>{
+    const workbook=new ExcelJS.Workbook();
+    const sheet=workbook.addWorksheet('Прайс');
+    sheet.addRow(['Артикул','Наименование','Цена']);
+    sheet.addRow(['DYE-CHECK','Краситель',price]);
+    const buffer=Buffer.from(await workbook.xlsx.writeBuffer());
+    return supplier.import(tenantId,company.id,{buffer,size:buffer.length,originalname:'prices-'+price+'.xlsx'},false,effectiveFrom);
+  };
+  const latestList=await upload(15,'2026-06-01');
+  assert.equal(latestList.parserStatus,'READY');
+  const currentRow=await db.inventoryCounterpartyCatalogItem.findFirstOrThrow({where:{tenantId,priceListId:latestList.id}});
+  const offerId='linked-dye';
+  await db.inventorySupplierOffer.create({data:{tenantId,inventoryItemId:dye.id,offerId,supplier:company.name,
+    counterpartyId:company.id,catalogItemId:currentRow.id,listPrice:15,actualPrice:15,isActive:true}});
+  await db.inventoryItem.update({where:{id:dye.id},data:{primaryOfferId:offerId}});
+  await db.$transaction(tx=>refreshProfessionalWarehouseCost(tx,tenantId,dye.id),{timeout:15000});
+  const actualDyeLine=()=>db.inventoryMovementLine.findFirstOrThrow({where:{tenantId,inventoryItemId:dye.id,direction:'OUT',
+    movement:{tenantId,sourceType:'record-consumption',recordId,procedureKey:'colour',kind:'CONSUMPTION'}}});
+  assert.equal(Number((await actualDyeLine()).unitCost),15);
+  const oldList=await upload(7,'2026-05-09');
+  assert.equal(oldList.historicalOnly,true);
+  assert.ok(await db.inventoryCostRefresh.findFirst({where:{tenantId,inventoryItemId:dye.id}}));
+  await db.$transaction(tx=>flushProfessionalWarehouseCosts(tx,tenantId,[dye.id]),{timeout:15000});
+  const correctedLine=await actualDyeLine();
+  assert.equal(Number(correctedLine.unitCost),7);
+  assert.equal(Number(correctedLine.amount),140);
+  assert.equal(Number((await db.inventoryItem.findUniqueOrThrow({where:{id:dye.id}})).baseUnitPrice),15);
+  assert.equal(Number(correctedLine.quantity),20);
+  console.log('PASS a real backdated XLSX upload corrects the already-saved expense without changing the new period or grams');
   for (const [i,itemId] of ['zero-keep','archive-bulk','archive-single'].entries()) {
     await db.inventoryItem.create({data:{tenantId,itemId,name:itemId,unit:'г',position:10+i}});
   }
