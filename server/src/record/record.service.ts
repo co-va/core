@@ -653,6 +653,27 @@ export class RecordService {
       await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,recordId,[],plan);
   }
 
+  async viewProfessionalGroupPrices(tenantId:string,recordId:string){
+    const facts=await this.prisma.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,[]),
+      {isolationLevel:'RepeatableRead'});
+    if(!facts)throw new BadRequestException('Запись не найдена.');
+    const saved=facts.record.consumptionGroupExpenses;
+    if(!saved.length)return {consumptionGroupExpenses:[]};
+    const plan=await planProfessionalStock('group-prices',facts);
+    const projected=Array.isArray(plan.consumptionGroupExpenses)?plan.consumptionGroupExpenses:[];
+    const byKey=new Map<string,Record<string,unknown>>();
+    for(const entry of projected){
+      const row=objectValue(entry);
+      if(Number.isFinite(row.unitCost)&&Number(row.unitCost)>=0&&Number.isFinite(row.amount)&&Number(row.amount)>=0)
+        byKey.set(JSON.stringify([row.procedureId,row.groupId,row.unit,row.quantity]),row);
+    }
+    return {consumptionGroupExpenses:saved.map(entry=>{
+      const row=objectValue(entry);
+      const price=byKey.get(JSON.stringify([row.procedureId,row.groupId,row.unit,row.quantity]));
+      return price?{...row,unitCost:price.unitCost,amount:price.amount}:row;
+    })};
+  }
+
   async persistProfessionalRecipe(tenantId:string,recordId:string,input:unknown){
     const ids=requestedRecipeItems(input);
     const facts=await this.prisma.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,ids),

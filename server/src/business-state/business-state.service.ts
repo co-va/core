@@ -378,6 +378,10 @@ export class BusinessStateService {
     return uei;
   }
 
+  async viewRecordGroupPrices(tenantId:string,recordId:string){
+    return this.records.viewProfessionalGroupPrices(tenantId,text(recordId));
+  }
+
   async saveRecordConsumables(tenantId:string,recordId:string,body:unknown){
     return this.records.persistProfessionalRecipe(tenantId,text(recordId),body);
   }

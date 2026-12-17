@@ -39,8 +39,9 @@ export async function refreshProfessionalWarehouseCost(tx:Prisma.TransactionClie
   }):[];
   const byVersion=new Map<string,typeof rows>();
   for(const row of rows){const batch=byVersion.get(row.priceListId)??[];batch.push(row);byVersion.set(row.priceListId,batch);}
-  const expenseFacts=await tx.$queryRaw<Array<{id:string;quantity:unknown;recordDate:string|null;occurredAt:Date}>>`
-    SELECT line.id,line.quantity,record."data"->>'date' AS "recordDate",movement."occurredAt"
+  const expenseFacts=await tx.$queryRaw<Array<{id:string;quantity:unknown;recordDate:string|null;occurredAt:Date;costKnown:boolean;unitCost:unknown;amount:unknown}>>`
+    SELECT line.id,line.quantity,record."data"->>'date' AS "recordDate",movement."occurredAt",
+      line."costKnown",line."unitCost",line.amount
     FROM "InventoryMovementLine" line JOIN "InventoryMovement" movement
       ON movement.id=line."inventoryMovementId" AND movement."tenantId"=line."tenantId"
     LEFT JOIN "BusinessRecord" record ON record."tenantId"=movement."tenantId"

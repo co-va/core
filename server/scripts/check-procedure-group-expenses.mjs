@@ -86,6 +86,12 @@ try{
   assert.deepEqual(view(restored.consumptionGroupExpenses),[['haircut','shampoo',120,2.4,288]]);
   assert.deepEqual(await groupBalance(),[1000,880,120],'undo restores actual product and exactly one estimate');
   console.log('PASS real database: concrete colour and haircut norm, 1000 → 880, replacement and repeat posting');
+  const a=await db.inventoryItem.findUniqueOrThrow({where:{tenantId_itemId:{tenantId,itemId:'shampoo-a'}}});
+  await db.inventoryUnitCostPeriod.create({data:{tenantId,inventoryItemId:a.id,effectiveFrom:new Date(date),unitCost:4}});
+  const revised=await records.viewProfessionalGroupPrices(tenantId,recordId);
+  assert.deepEqual(view(revised.consumptionGroupExpenses),[['haircut','shampoo',120,3.6,432]]);
+  assert.deepEqual(await groupBalance(),[1000,880,120]);
+  console.log('PASS a backdated price is reflected in the saved group view without changing stock');
   for (const [i,itemId] of ['zero-keep','archive-bulk','archive-single'].entries()) {
     await db.inventoryItem.create({data:{tenantId,itemId,name:itemId,unit:'г',position:10+i}});
   }
