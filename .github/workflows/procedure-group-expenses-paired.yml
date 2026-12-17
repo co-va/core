@@ -26,7 +26,7 @@ jobs:
           fixture="$RUNNER_TEMP/professional-group-expenses"
           git init -q "$fixture"
           git -C "$fixture" remote add origin https://github.com/co-va/professional.git
-          git -C "$fixture" fetch --no-tags --depth=1 origin "69681196fc7cf7d3d1cf3f5bd76deaf06eb97a7a"
+          git -C "$fixture" fetch --no-tags --depth=1 origin "d809f757a4e0cdfc969706155ca8e4251920b7d9"
           git -C "$fixture" checkout --detach -q FETCH_HEAD
           node "$fixture/scripts/ci/professional-consumption-groups-smoke.mjs"
           npm install --prefix "$fixture" --no-audit --no-fund
