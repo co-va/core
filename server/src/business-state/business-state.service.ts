@@ -430,7 +430,14 @@ export class BusinessStateService {
       const created = recordEvents.find((row) => text(objectValue(row.data).type) === 'created');
       if (created) return clone(objectValue(created.data));
     }
-    await this.prisma.recordEvent.create({ data: { tenantId, eventId: id, recordId, position: positionValue(source.position), data: json(event) } });
+    const data={tenantId,eventId:id,recordId,position:positionValue(source.position),data:json(event)};
+    if(text(event.type)==='completed'){
+      await this.prisma.$transaction(async tx=>{
+        await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${recordId} FOR UPDATE`;
+        await tx.recordEvent.create({data});
+        await this.records.postProcedureGroupExpensesInTx(tx,tenantId,recordId);
+      },{isolationLevel:'Serializable',timeout:15000});
+    }else await this.prisma.recordEvent.create({data});
     return event;
   }
 

@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {randomUUID} from 'node:crypto';
+import {installProfessionalPlannerFixture} from '../../tests/warehouse-planner-fixture.mjs';
+
+const url=new URL(process.env.DATABASE_URL);
+assert.equal(url.hostname,'127.0.0.1');
+assert.equal(url.port,'54329');
+assert.equal(url.pathname,'/book_staging');
+const restore=await installProfessionalPlannerFixture();
+const require=createRequire(import.meta.url);
+const {PrismaClient}=require('@prisma/client');
+const {InventoryService}=require('../dist/inventory/inventory.service.js');
+const {InventoryCriteriaService}=require('../dist/inventory/inventory-criteria.service.js');
+const {InventoryConsumptionGroupsService}=require('../dist/inventory/inventory-consumption-groups.service.js');
+const {RecordService}=require('../dist/record/record.service.js');
+const {BusinessStateService}=require('../dist/business-state/business-state.service.js');
+const {readProfessionalRecordStockFacts}=require('../dist/inventory/professional-record-stock-facts.js');
+const {planProfessionalStock}=require('../dist/inventory/professional-record-stock-plan.js');
+const db=new PrismaClient();
+const tenantId='service-group-ci-'+randomUUID(),recordId='visit';
+const inventory=new InventoryService(db,null,new InventoryCriteriaService(db));
+const groups=new InventoryConsumptionGroupsService(db,{resolveCapability:async()=>({enabled:true})},inventory);
+const records=new RecordService(db,null,null,null,inventory);
+const business=new BusinessStateService(db,records,null);
+const date='2026-05-10',oldDay='2026-05-09T12:00:00.000Z';
+const recipe=(procedureId,itemId,quantity)=>({procedureId,groups:[{name:'Факт',items:[{itemId,quantity,unit:'г'}]}]});
+async function post(input){
+  const ids=(input?.templates||[]).flatMap(t=>t.groups.flatMap(g=>g.items.map(i=>i.itemId)));
+  const facts=await db.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,ids),{isolationLevel:'RepeatableRead'});
+  const plan=await planProfessionalStock(input?'save':'post',facts,input);
+  return db.$transaction(tx=>inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,recordId,ids,plan),{isolationLevel:'Serializable',timeout:15000});
+}
+const groupBalance=async()=>{const p=(await groups.list(tenantId)).groups.find(g=>g.groupId==='shampoo');
+  return [p.physicalBalance,p.estimatedBalance,p.estimatedUse];};
+try{
+  await db.tenant.create({data:{id:tenantId,name:'Isolated group material usage'}});
+  for(const [index,item] of [{itemId:'shampoo-a',cost:2},{itemId:'shampoo-b',cost:3},{itemId:'dye',cost:5}].entries()){
+    const row=await db.inventoryItem.create({data:{tenantId,itemId:item.itemId,name:item.itemId,unit:'г',position:index+1,baseUnitPrice:item.cost}});
+    await db.inventoryUnitCostPeriod.create({data:{tenantId,inventoryItemId:row.id,effectiveFrom:new Date('2026-05-08'),unitCost:item.cost}});
+  }
+  await inventory.createMovement(tenantId,{kind:'RECEIPT',sourceType:'manual',occurredAt:oldDay,lines:[
+    {itemId:'shampoo-a',quantity:600,unitCost:2,direction:'IN'},
+    {itemId:'shampoo-b',quantity:400,unitCost:3,direction:'IN'},
+    {itemId:'dye',quantity:100,unitCost:5,direction:'IN'},
+  ]});
+  await db.inventoryConsumptionGroup.createMany({data:[
+    {tenantId,groupId:'shampoo',name:'Шампуни',unit:'г',itemIds:['shampoo-a','shampoo-b']},
+    {tenantId,groupId:'dyes',name:'Красители',unit:'г',itemIds:['dye']},
+  ]});
+  await db.businessOperationalState.create({data:{tenantId,data:{procedures:[
+    {id:'colour',consumableGroupNorms:[{groupId:'shampoo',quantity:20,unit:'г'},{groupId:'dyes',quantity:50,unit:'г'}]},
+    {id:'haircut',consumableGroupNorms:[{groupId:'shampoo',quantity:120,unit:'г'}]},
+  ]}}});
+  await db.record.create({data:{tenantId,recordId,data:{id:recordId,person:{key:'fixture'},date,from:'12:00',
+    procedures:[{id:'colour'},{id:'haircut'}],consumableTemplates:[recipe('colour','dye',20)]}}});
+  await business.upsertRecordEvent(tenantId,'done',{event:{recordId,type:'completed',at:date+'T12:45:00.000Z'}});
+  const first=(await db.record.findUniqueOrThrow({where:{tenantId_recordId:{tenantId,recordId}}})).data;
+  const view=rows=>rows.map(r=>[r.procedureId,r.groupId,r.quantity,r.unitCost,r.amount]);
+  assert.deepEqual(view(first.consumptionGroupExpenses),[['haircut','shampoo',120,2.4,288]]);
+  assert.deepEqual(await groupBalance(),[1000,880,120]);
+  await post();
+  assert.deepEqual(await groupBalance(),[1000,880,120],'posting again adds no estimate');
+  const actualDye=await db.inventoryMovement.count({where:{tenantId,sourceId:recordId,procedureKey:'colour',kind:'CONSUMPTION'}});
+  assert.equal(actualDye,1,'posting again adds no concrete movement');
+  const next=await records.persistProfessionalRecipe(tenantId,recordId,{templates:[recipe('colour','dye',20),recipe('haircut','shampoo-a',100)]});
+  assert.deepEqual(next.consumptionGroupExpenses,[]);
+  assert.deepEqual(await groupBalance(),[900,900,0],'concrete product changes both totals exactly once');
+  const restored=await records.persistProfessionalRecipe(tenantId,recordId,{templates:[recipe('colour','dye',20)]});
+  assert.deepEqual(view(restored.consumptionGroupExpenses),[['haircut','shampoo',120,2.4,288]]);
+  assert.deepEqual(await groupBalance(),[1000,880,120],'undo restores actual product and exactly one estimate');
+  console.log('PASS real database: concrete colour and haircut norm, 1000 → 880, replacement and repeat posting');
+}finally{
+  await db.$disconnect();
+  restore();
+}

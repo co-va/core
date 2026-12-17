@@ -51,9 +51,44 @@ export class InventoryConsumptionGroupsService {
     });
     if (!groups.length) return { groups: [] };
     const ids = new Set<unknown>(groups.flatMap(group => Array.isArray(group.itemIds) ? group.itemIds : []));
-    const facts = await this.inventory.snapshot(tenantId);
+    const [facts,estimates]=await Promise.all([
+      this.inventory.snapshot(tenantId),
+      this.prisma.$queryRaw<Array<{groupId:string,unit:string,quantity:unknown}>>`
+        WITH entries AS (
+          SELECT n->>'groupId' AS "groupId", n->>'unit' AS unit,
+            (n->>'quantity')::numeric AS quantity, r.data->>'date' AS day,n->>'occurredAt' AS occurred
+          FROM "BusinessRecord" r
+          CROSS JOIN LATERAL jsonb_array_elements(CASE
+            WHEN jsonb_typeof(r.data->'consumptionGroupExpenses')='array'
+              THEN r.data->'consumptionGroupExpenses' ELSE '[]'::jsonb END) n
+          WHERE r."tenantId"=${tenantId} AND r.data->'consumablesPosted'='true'::jsonb
+            AND jsonb_typeof(n->'quantity')='number'
+        ), recounts AS (
+          SELECT ig."groupId", max(m."occurredAt") AS at
+          FROM "InventoryConsumptionGroup" ig
+          JOIN "InventoryMovement" m ON m."tenantId"=ig."tenantId"
+            AND m."sourceType"='inventory-count' AND m.kind='ADJUSTMENT' AND m.status='completed' AND m."occurredAt"<=now()
+          JOIN "InventoryMovementLine" l ON l."tenantId"=ig."tenantId" AND l."inventoryMovementId"=m.id
+            AND l."actualQuantity" IS NOT NULL
+          JOIN "InventoryItem" i ON i.id=l."inventoryItemId" AND i."tenantId"=ig."tenantId"
+            AND ig."itemIds" ? i."itemId"
+          WHERE ig."tenantId"=${tenantId} AND ig."archivedAt" IS NULL
+            AND EXISTS (SELECT 1 FROM entries e WHERE e."groupId"=ig."groupId")
+          GROUP BY ig."groupId",m.id,ig."itemIds"
+          HAVING count(DISTINCT i."itemId")=jsonb_array_length(ig."itemIds")
+        ), checkpoints AS (
+          SELECT "groupId",max(at) AS at FROM recounts GROUP BY "groupId"
+        )
+        SELECT e."groupId",e.unit,sum(e.quantity) AS quantity
+        FROM entries e LEFT JOIN checkpoints c ON c."groupId"=e."groupId"
+        WHERE c.at IS NULL OR CASE WHEN e.occurred IS NOT NULL THEN e.occurred::timestamptz>c.at
+          ELSE e.day>=to_char(c.at AT TIME ZONE 'Europe/Moscow','YYYY-MM-DD') END
+        GROUP BY e."groupId",e.unit ORDER BY e."groupId",e.unit
+      `,
+    ]);
     const plan = await planProfessionalPurchaseOrder('consumption-group-read', {
       groups, stock:facts.items.filter(item=>ids.has(item.itemId)).map(item=>this.stockFacts(item)),
+      estimates:estimates.map(row=>({...row,quantity:Number(row.quantity)})),
     });
     if (!Array.isArray(plan.groups) || plan.groups.length !== groups.length)
       throw new BadRequestException('Некорректная проекция групп расхода.');

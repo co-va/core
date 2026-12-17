@@ -643,6 +643,16 @@ export class RecordService {
     await this.inventory.syncRecordSalesInTx(tx, tenantId, recordId, []);
   }
 
+  async postProcedureGroupExpensesInTx(tx:Prisma.TransactionClient,tenantId:string,recordId:string){
+    const facts=await readProfessionalRecordStockFacts(tx,tenantId,recordId,[]);
+    if(!facts||!facts.procedureGroupNorms.length)return;
+    const plan=await planProfessionalStock('post',facts);
+    // Previous Professional runtime does not know about the extra field.
+    if(!Array.isArray(plan.recipe?.consumptionGroupExpenses))return;
+    if(plan.recipe.posted||facts.record.consumptionGroupExpenses.length)
+      await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,recordId,[],plan);
+  }
+
   async persistProfessionalRecipe(tenantId:string,recordId:string,input:unknown){
     const ids=requestedRecipeItems(input);
     const facts=await this.prisma.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,ids),
@@ -802,6 +812,12 @@ export class RecordService {
         if (saved.consumableTemplates.length && personChanged)
           throw new BadRequestException('Сначала удалите индивидуальный расход перед сменой человека.');
         Object.assign(stored, { consumableTemplates: saved.consumableTemplates, consumablesPosted: saved.consumablesPosted === true });
+      }
+      if(Array.isArray(saved.consumptionGroupExpenses)){
+        const ids=new Set(procedures.map(p=>text(p.id)));
+        if(saved.consumptionGroupExpenses.some((row:JsonObject)=>!ids.has(text(row.procedureId))))
+          throw new BadRequestException('Сначала исправьте групповой расход исключаемой процедуры.');
+        Object.assign(stored,{consumptionGroupExpenses:saved.consumptionGroupExpenses});
       }
       // Preserve the note read under the same lock, even on an empty recipe.
       if (typeof saved.consumablesNote === 'string') Object.assign(stored, { consumablesNote: saved.consumablesNote });
