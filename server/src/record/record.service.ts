@@ -643,6 +643,37 @@ export class RecordService {
     await this.inventory.syncRecordSalesInTx(tx, tenantId, recordId, []);
   }
 
+  async postProcedureGroupExpensesInTx(tx:Prisma.TransactionClient,tenantId:string,recordId:string){
+    const facts=await readProfessionalRecordStockFacts(tx,tenantId,recordId,[]);
+    if(!facts||!facts.procedureGroupNorms.length)return;
+    const plan=await planProfessionalStock('post',facts);
+    // Previous Professional runtime does not know about the extra field.
+    if(!Array.isArray(plan.recipe?.consumptionGroupExpenses))return;
+    if(plan.recipe.posted||facts.record.consumptionGroupExpenses.length)
+      await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,recordId,[],plan);
+  }
+
+  async viewProfessionalGroupPrices(tenantId:string,recordId:string){
+    const facts=await this.prisma.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,[]),
+      {isolationLevel:'RepeatableRead'});
+    if(!facts)throw new BadRequestException('Запись не найдена.');
+    const saved=facts.record.consumptionGroupExpenses;
+    if(!saved.length)return {consumptionGroupExpenses:[]};
+    const plan=await planProfessionalStock('group-prices',facts);
+    const projected=Array.isArray(plan.consumptionGroupExpenses)?plan.consumptionGroupExpenses:[];
+    const byKey=new Map<string,Record<string,unknown>>();
+    for(const entry of projected){
+      const row=objectValue(entry);
+      if(Number.isFinite(row.unitCost)&&Number(row.unitCost)>=0&&Number.isFinite(row.amount)&&Number(row.amount)>=0)
+        byKey.set(JSON.stringify([row.procedureId,row.groupId,row.unit,row.quantity]),row);
+    }
+    return {consumptionGroupExpenses:saved.map(entry=>{
+      const row=objectValue(entry);
+      const price=byKey.get(JSON.stringify([row.procedureId,row.groupId,row.unit,row.quantity]));
+      return price?{...row,unitCost:price.unitCost,amount:price.amount}:row;
+    })};
+  }
+
   async persistProfessionalRecipe(tenantId:string,recordId:string,input:unknown){
     const ids=requestedRecipeItems(input);
     const facts=await this.prisma.$transaction(tx=>readProfessionalRecordStockFacts(tx,tenantId,recordId,ids),
@@ -802,6 +833,12 @@ export class RecordService {
         if (saved.consumableTemplates.length && personChanged)
           throw new BadRequestException('Сначала удалите индивидуальный расход перед сменой человека.');
         Object.assign(stored, { consumableTemplates: saved.consumableTemplates, consumablesPosted: saved.consumablesPosted === true });
+      }
+      if(Array.isArray(saved.consumptionGroupExpenses)){
+        const ids=new Set(procedures.map(p=>text(p.id)));
+        if(saved.consumptionGroupExpenses.some((row:JsonObject)=>!ids.has(text(row.procedureId))))
+          throw new BadRequestException('Сначала исправьте групповой расход исключаемой процедуры.');
+        Object.assign(stored,{consumptionGroupExpenses:saved.consumptionGroupExpenses});
       }
       // Preserve the note read under the same lock, even on an empty recipe.
       if (typeof saved.consumablesNote === 'string') Object.assign(stored, { consumablesNote: saved.consumablesNote });

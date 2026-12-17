@@ -1,0 +1,43 @@
+name: Procedure group expenses / paired storage
+on:
+  push:
+    branches: [release/warehouse-cost-periods]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired-postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build Core storage
+        run: |
+          npm install --prefix server --no-audit --no-fund
+          npm run prisma:generate --prefix server
+          npm run build --prefix server
+      - name: Verify the paired Professional and PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/professional-group-expenses"
+          git init -q "$fixture"
+          git -C "$fixture" remote add origin https://github.com/co-va/professional.git
+          git -C "$fixture" fetch --no-tags --depth=1 origin "b87403a8fd58e8171fbccf6ad032164430d6f2a9"
+          git -C "$fixture" checkout --detach -q FETCH_HEAD
+          node "$fixture/scripts/ci/professional-consumption-groups-smoke.mjs"
+          npm install --prefix "$fixture" --no-audit --no-fund
+          compose=(docker compose -p group_expense_acceptance -f docker-compose.staging.yml)
+          "${compose[@]}" up -d db
+          trap '"${compose[@]}" down -v' EXIT
+          for n in $(seq 1 30); do
+            if "${compose[@]}" exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
+          export PROFESSIONAL_WAREHOUSE_ROOT="$fixture"
+          (cd server && npx prisma migrate deploy)
+          node server/scripts/check-procedure-group-expenses.mjs

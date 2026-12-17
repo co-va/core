@@ -1633,7 +1633,7 @@ export class InventoryService {
     return code;
   }
 
-  private async lockInventoryOrder(tx: Tx, tenantId: string) {
+  async lockInventoryOrder(tx: Tx, tenantId: string) {
     const key = `inventory-order:${tenantId}`;
     await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${key}))`;
   }
@@ -1902,6 +1902,14 @@ export class InventoryService {
     return { updatedItemIds: ids };
   }
 
+  private async unlinkArchivedConsumptionMembers(tx: Tx, tenantId: string, itemIds: string[]) {
+    if (!itemIds.length) return;
+    const ids=Prisma.sql`ARRAY[${Prisma.join(itemIds)}]::text[]`;
+    await tx.$executeRaw`UPDATE "InventoryConsumptionGroup"
+      SET "itemIds"="itemIds" - ${ids}, "updatedAt"=CURRENT_TIMESTAMP
+      WHERE "tenantId"=${tenantId} AND "archivedAt" IS NULL AND "itemIds" ?| ${ids}`;
+  }
+
   async archiveSelectedItems(tenantId: string, body: unknown) {
     const source = objectValue(body);
     const ids = Array.isArray(source.itemIds) ? source.itemIds.map(text) : [];
@@ -1918,6 +1926,7 @@ export class InventoryService {
       const active = items.filter((item: AnyRecord) => !item.archivedAt);
       if (!active.length) {
         // Repair legacy archived rows on an idempotent retry, without deleting history.
+        await this.unlinkArchivedConsumptionMembers(tx, tenantId, ids);
         await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},data:{isActive:false}});
         return;
       }
@@ -1934,6 +1943,7 @@ export class InventoryService {
       if (updated.count !== active.length)
         throw new BadRequestException('Состав товаров изменился. Повторите операцию.');
       await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},data:{isActive:false}});
+      await this.unlinkArchivedConsumptionMembers(tx, tenantId, ids);
       // Removing a numbered product must never leave a gap in its company.
       // The archive flag and rank compaction commit in the SAME transaction.
       for (const manufacturer of [...new Set<string>(active.map((item: AnyRecord) =>
@@ -2011,6 +2021,8 @@ export class InventoryService {
     }
 
     await owner.inventoryItem.update({ where: { id: current.id }, data });
+    if (source.archived === true)
+      await this.unlinkArchivedConsumptionMembers(owner, tenantId, [itemId]);
     // Any removal from the original company (archive or transfer) must close
     // the vacated rank. Never leave a missing ordinal after an item is hidden.
     if (changedManufacturer || source.archived === true)
@@ -2234,9 +2246,10 @@ export class InventoryService {
       throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
     // Lock every input, including a product the user just removed. Use the
     // same ordered locks as the existing inventory writers.
-    for (const item of initial.items)
+    const lockingIds=[...new Set([...initial.items,...initial.consumptionGroupStock].map(item=>item.itemId))].sort();
+    for (const itemId of lockingIds)
       await tx.$queryRaw`SELECT id FROM "InventoryItem"
-        WHERE "tenantId"=${tenantId} AND "itemId"=${item.itemId} FOR UPDATE`;
+        WHERE "tenantId"=${tenantId} AND "itemId"=${itemId} FOR UPDATE`;
     const current = await readProfessionalRecordStockFacts(tx, tenantId, recordId, requestedIds);
     if (!current || current.stockVersion !== plan.stockVersion)
       throw new ConflictException('Склад или запись изменились. Обновите Журнал.');
@@ -2265,13 +2278,33 @@ export class InventoryService {
       });
       return { kind, procedureKey, occurredAt: new Date(time).toISOString(), lines };
     });
-    let recipe: { templates: unknown[]; posted: boolean; note: string } | null = null;
+    let recipe: { templates: unknown[]; posted: boolean; note: string; consumptionGroupExpenses?: Prisma.InputJsonArray } | null = null;
     if (plan.recipe !== null) {
       const value = objectValue(plan.recipe);
       if (!Array.isArray(value.templates) || value.templates.length > 100 ||
         typeof value.posted !== 'boolean' || typeof value.note !== 'string')
         throw new BadRequestException('Некорректный шаблон расхода.');
       recipe = { templates: value.templates, posted: value.posted, note: value.note };
+      if (value.consumptionGroupExpenses !== undefined) {
+        const admitted=new Set([
+          ...current.procedureGroupNorms.flatMap(p=>p.norms.map(n=>JSON.stringify([p.procedureId,n.groupId]))),
+          ...current.record.consumptionGroupExpenses.map(v=>{const n=objectValue(v);return JSON.stringify([text(n.procedureId),text(n.groupId)]);}),
+        ]);
+        const decimalOrNull=(value:unknown)=>value===null||typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<1e12;
+        if(!Array.isArray(value.consumptionGroupExpenses)||value.consumptionGroupExpenses.length>500||
+          !value.posted&&value.consumptionGroupExpenses.length)
+          throw new BadRequestException('Некорректный групповой расход.');
+        recipe.consumptionGroupExpenses=value.consumptionGroupExpenses.map(v=>{
+          const row=objectValue(v),procedureId=text(row.procedureId),groupId=text(row.groupId),quantity=row.quantity;
+          const timestamp=typeof row.occurredAt==='string'?Date.parse(row.occurredAt):NaN;
+          if(!Number.isFinite(timestamp)||!procedures.has(procedureId)||!admitted.delete(JSON.stringify([procedureId,groupId]))||
+            typeof quantity!=='number'||!(quantity>0)||quantity>=1e8||Math.abs(quantity*1000-Math.round(quantity*1000))>1e-4||
+            !text(row.unit)||!decimalOrNull(row.unitCost)||!decimalOrNull(row.amount)||
+            (row.unitCost===null)!==(row.amount===null))throw new BadRequestException('Некорректная норма расхода.');
+          return {procedureId,groupId,name:text(row.name).slice(0,120),unit:text(row.unit),quantity,occurredAt:new Date(timestamp).toISOString(),
+            unitCost:row.unitCost as number|null,amount:row.amount as number|null};
+        });
+      }
     }
     if (plan.saleReturn != null) {
       if (!allowSaleReturn || recipe !== null) throw new BadRequestException('Некорректный возврат продажи.');
@@ -2308,7 +2341,8 @@ export class InventoryService {
       await tx.record.update({
         where,
         data: { data: { ...objectValue(row.data), consumableTemplates: recipe.templates,
-          consumablesPosted: recipe.posted, consumablesNote: recipe.note } as Prisma.InputJsonValue },
+          consumablesPosted: recipe.posted, consumablesNote: recipe.note,
+          ...(recipe.consumptionGroupExpenses===undefined?{}:{consumptionGroupExpenses:recipe.consumptionGroupExpenses}) } as Prisma.InputJsonValue },
       });
     }
     return { recordId, recipe };
