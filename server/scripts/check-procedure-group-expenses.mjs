@@ -46,7 +46,7 @@ const groupBalance=async()=>{const p=(await groups.list(tenantId)).groups.find(g
 try{
   await db.tenant.create({data:{id:tenantId,name:'Isolated group material usage'}});
   for(const [index,item] of [{itemId:'shampoo-a',cost:2},{itemId:'shampoo-b',cost:3},{itemId:'dye',cost:5}].entries()){
-    const row=await db.inventoryItem.create({data:{tenantId,itemId:item.itemId,name:item.itemId,unit:'г',position:index+1,baseUnitPrice:item.cost}});
+    const row=await db.inventoryItem.create({data:{tenantId,itemId:item.itemId,name:item.itemId,unit:'г',position:index+1,baseUnitPrice:item.cost,referencePrice:item.cost,grossWeight:1,tareWeight:0,consumeUnit:'г'}});
     await db.inventoryUnitCostPeriod.create({data:{tenantId,inventoryItemId:row.id,effectiveFrom:new Date('2026-05-08'),unitCost:item.cost}});
   }
   await inventory.createMovement(tenantId,{kind:'RECEIPT',sourceType:'manual',occurredAt:oldDay,lines:[
@@ -69,8 +69,14 @@ try{
   const view=rows=>rows.map(r=>[r.procedureId,r.groupId,r.quantity,r.unitCost,r.amount]);
   assert.deepEqual(view(first.consumptionGroupExpenses),[['haircut','shampoo',120,2.4,288]]);
   assert.deepEqual(await groupBalance(),[1000,880,120]);
+  await db.inventoryItem.updateMany({where:{tenantId,itemId:'shampoo-a'},data:{referencePrice:4}});
+  assert.equal((await groups.list(tenantId)).groups.find(g=>g.groupId==='shampoo').averageUnitCost,3.6,
+    'The current group price uses the same purchase facts as the stock card');
   await post();
   assert.deepEqual(await groupBalance(),[1000,880,120],'posting again adds no estimate');
+  const historic=(await db.record.findUniqueOrThrow({where:{tenantId_recordId:{tenantId,recordId}}})).data;
+  assert.deepEqual(view(historic.consumptionGroupExpenses),[['haircut','shampoo',120,2.4,288]],
+    'A newer current price does not alter an already posted estimate');
   const actualDye=await db.inventoryMovement.count({where:{tenantId,sourceId:recordId,procedureKey:'colour',kind:'CONSUMPTION'}});
   assert.equal(actualDye,1,'posting again adds no concrete movement');
   const next=await records.persistProfessionalRecipe(tenantId,recordId,{templates:[recipe('colour','dye',20),recipe('haircut','shampoo-a',100)]});

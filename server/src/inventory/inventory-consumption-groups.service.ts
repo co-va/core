@@ -21,8 +21,12 @@ export class InventoryConsumptionGroupsService {
   }
 
   private stockFacts(item: Record<string, any>) {
-    const { itemId,name,unit,receiptUnit,packageQuantity,grossWeight,tareWeight,nominalQuantity,nominalUnit,conversionRules,balance,baseUnitPrice } = item;
-    return { itemId,name,unit,receiptUnit,packageQuantity,grossWeight,tareWeight,nominalQuantity,nominalUnit,conversionRules,balance,baseUnitPrice };
+    const { itemId,name,unit,receiptUnit,packageQuantity,grossWeight,tareWeight,nominalQuantity,nominalUnit,conversionRules,balance,referencePrice,primaryOfferId } = item;
+    const consumeUnit=item.consumeUnit||unit;
+    const netPackageWeight=grossWeight==null?null:Math.max(0,Number(grossWeight)-Number(tareWeight??0));
+    const supplierOffers=(item.supplierOffers||[]).filter((offer:Record<string,unknown>)=>offer.offerId===primaryOfferId);
+    return { itemId,name,unit,receiptUnit,packageQuantity,grossWeight,tareWeight,netPackageWeight,nominalQuantity,nominalUnit,conversionRules,balance,
+      referencePrice,primaryOfferId,consumeUnit,supplierOffers };
   }
 
   private async plan(tx: Prisma.TransactionClient, tenantId: string, input: GroupInput) {
