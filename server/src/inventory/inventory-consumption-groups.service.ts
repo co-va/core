@@ -25,10 +25,10 @@ export class InventoryConsumptionGroupsService {
     return { itemId,name,unit,receiptUnit,packageQuantity,grossWeight,tareWeight,nominalQuantity,nominalUnit,conversionRules,balance,baseUnitPrice };
   }
 
-  private async plan(tenantId: string, input: GroupInput) {
+  private async plan(tx: Prisma.TransactionClient, tenantId: string, input: GroupInput) {
     const itemIds = Array.isArray(input.itemIds) && input.itemIds.length <= 500
       ? input.itemIds.filter(id=>typeof id==='string').map(id=>id.trim()) : [];
-    const stock = itemIds.length ? await this.prisma.inventoryItem.findMany({
+    const stock = itemIds.length ? await tx.inventoryItem.findMany({
       where: { tenantId, itemId: { in: itemIds }, archivedAt: null },
       select: { itemId:true,name:true,unit:true,receiptUnit:true,packageQuantity:true,grossWeight:true,tareWeight:true,
         nominalQuantity:true,nominalUnit:true,conversionRules:true },
@@ -97,11 +97,14 @@ export class InventoryConsumptionGroupsService {
 
   async create(tenantId: string, body: GroupInput) {
     await this.assertAccess(tenantId);
-    const { name, unit, itemIds } = await this.plan(tenantId,body);
     try {
-      await this.prisma.inventoryConsumptionGroup.create({
-        data: { tenantId, groupId: randomUUID(), name, unit, itemIds },
-      });
+      await this.prisma.$transaction(async tx => {
+        await this.inventory.lockInventoryOrder(tx,tenantId);
+        const { name, unit, itemIds } = await this.plan(tx,tenantId,body);
+        await tx.inventoryConsumptionGroup.create({
+          data: { tenantId, groupId: randomUUID(), name, unit, itemIds },
+        });
+      },{timeout:30000});
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')
         throw new ConflictException('Группа расхода с таким названием уже существует.');
@@ -112,25 +115,28 @@ export class InventoryConsumptionGroupsService {
 
   async update(tenantId: string, groupId: string, body: GroupInput) {
     await this.assertAccess(tenantId);
-    const existing = await this.prisma.inventoryConsumptionGroup.findFirst({
-      where: { tenantId, groupId, archivedAt: null },
-    });
-    if (!existing) throw new NotFoundException('Группа расхода не найдена.');
-    if (body.archived === true) {
-      await this.prisma.inventoryConsumptionGroup.update({
-        where: { id: existing.id }, data: { archivedAt: new Date() },
-      });
-      return this.list(tenantId);
-    }
-    const { name, unit, itemIds } = await this.plan(tenantId,{
-      name: body.name ?? existing.name,
-      unit: body.unit ?? existing.unit,
-      itemIds: body.itemIds ?? existing.itemIds,
-    });
     try {
-      await this.prisma.inventoryConsumptionGroup.update({
-        where: { id: existing.id }, data: { name, unit, itemIds },
-      });
+      await this.prisma.$transaction(async tx => {
+        await this.inventory.lockInventoryOrder(tx,tenantId);
+        const existing = await tx.inventoryConsumptionGroup.findFirst({
+          where: { tenantId, groupId, archivedAt: null },
+        });
+        if (!existing) throw new NotFoundException('Группа расхода не найдена.');
+        if (body.archived === true) {
+          await tx.inventoryConsumptionGroup.update({
+            where: { id: existing.id }, data: { archivedAt: new Date() },
+          });
+          return;
+        }
+        const { name, unit, itemIds } = await this.plan(tx,tenantId,{
+          name: body.name ?? existing.name,
+          unit: body.unit ?? existing.unit,
+          itemIds: body.itemIds ?? existing.itemIds,
+        });
+        await tx.inventoryConsumptionGroup.update({
+          where: { id: existing.id }, data: { name, unit, itemIds },
+        });
+      },{timeout:30000});
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')
         throw new ConflictException('Группа расхода с таким названием уже существует.');

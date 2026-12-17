@@ -80,6 +80,22 @@ try{
   assert.deepEqual(view(restored.consumptionGroupExpenses),[['haircut','shampoo',120,2.4,288]]);
   assert.deepEqual(await groupBalance(),[1000,880,120],'undo restores actual product and exactly one estimate');
   console.log('PASS real database: concrete colour and haircut norm, 1000 → 880, replacement and repeat posting');
+  for (const [i,itemId] of ['zero-keep','archive-bulk','archive-single'].entries()) {
+    await db.inventoryItem.create({data:{tenantId,itemId,name:itemId,unit:'г',position:10+i}});
+  }
+  await db.inventoryConsumptionGroup.create({data:{tenantId,groupId:'archive-test',name:'Archive test',
+    unit:'г',itemIds:['dye','archive-bulk','zero-keep','archive-single']}});
+  const members=async()=>(await db.inventoryConsumptionGroup.findUniqueOrThrow({
+    where:{tenantId_groupId:{tenantId,groupId:'archive-test'}},
+  })).itemIds;
+  await inventory.archiveSelectedItems(tenantId,{itemIds:['archive-bulk']});
+  assert.deepEqual(await members(),['dye','zero-keep','archive-single']);
+  await inventory.updateItem(tenantId,'archive-single',{archived:true});
+  assert.deepEqual(await members(),['dye','zero-keep']);
+  await inventory.archiveSelectedItems(tenantId,{itemIds:['archive-bulk']});
+  assert.deepEqual(await members(),['dye','zero-keep']);
+  assert.equal((await db.record.findUniqueOrThrow({where:{tenantId_recordId:{tenantId,recordId}}})).data.consumptionGroupExpenses.length,1);
+  console.log('PASS real database: archiving unlinks only removed items and preserves zero stock members and past consumption');
 }finally{
   await db.$disconnect();
   globalThis.fetch=fetchReal;

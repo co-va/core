@@ -1633,7 +1633,7 @@ export class InventoryService {
     return code;
   }
 
-  private async lockInventoryOrder(tx: Tx, tenantId: string) {
+  async lockInventoryOrder(tx: Tx, tenantId: string) {
     const key = `inventory-order:${tenantId}`;
     await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext(${key}))`;
   }
@@ -1902,6 +1902,14 @@ export class InventoryService {
     return { updatedItemIds: ids };
   }
 
+  private async unlinkArchivedConsumptionMembers(tx: Tx, tenantId: string, itemIds: string[]) {
+    if (!itemIds.length) return;
+    const ids=Prisma.sql`ARRAY[${Prisma.join(itemIds)}]::text[]`;
+    await tx.$executeRaw`UPDATE "InventoryConsumptionGroup"
+      SET "itemIds"="itemIds" - ${ids}, "updatedAt"=CURRENT_TIMESTAMP
+      WHERE "tenantId"=${tenantId} AND "archivedAt" IS NULL AND "itemIds" ?| ${ids}`;
+  }
+
   async archiveSelectedItems(tenantId: string, body: unknown) {
     const source = objectValue(body);
     const ids = Array.isArray(source.itemIds) ? source.itemIds.map(text) : [];
@@ -1918,6 +1926,7 @@ export class InventoryService {
       const active = items.filter((item: AnyRecord) => !item.archivedAt);
       if (!active.length) {
         // Repair legacy archived rows on an idempotent retry, without deleting history.
+        await this.unlinkArchivedConsumptionMembers(tx, tenantId, ids);
         await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},data:{isActive:false}});
         return;
       }
@@ -1934,6 +1943,7 @@ export class InventoryService {
       if (updated.count !== active.length)
         throw new BadRequestException('Состав товаров изменился. Повторите операцию.');
       await tx.inventorySupplierOffer.updateMany({where:{tenantId,inventoryItemId:{in:items.map((item: AnyRecord)=>item.id)},isActive:true},data:{isActive:false}});
+      await this.unlinkArchivedConsumptionMembers(tx, tenantId, ids);
       // Removing a numbered product must never leave a gap in its company.
       // The archive flag and rank compaction commit in the SAME transaction.
       for (const manufacturer of [...new Set<string>(active.map((item: AnyRecord) =>
@@ -2011,6 +2021,8 @@ export class InventoryService {
     }
 
     await owner.inventoryItem.update({ where: { id: current.id }, data });
+    if (source.archived === true)
+      await this.unlinkArchivedConsumptionMembers(owner, tenantId, [itemId]);
     // Any removal from the original company (archive or transfer) must close
     // the vacated rank. Never leave a missing ordinal after an item is hidden.
     if (changedManufacturer || source.archived === true)
