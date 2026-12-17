@@ -16,7 +16,7 @@ jobs:
           node-version: 24
       - name: Build Core storage
         run: |
-          npm ci --prefix server
+          npm install --prefix server --no-audit --no-fund
           npm run prisma:generate --prefix server
           npm run build --prefix server
       - name: Verify the paired Professional and PostgreSQL
