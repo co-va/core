@@ -38,6 +38,14 @@ assert.match(history, /h\."entityType" = 'record'/);
 assert.match(history, /h\."eventType" = 'delete'/);
 assert.match(history, /d\."recipientKey"/);
 assert.match(history, /procedures,/);
+assert.match(history, /h\."recordedAt" <= n\."createdAt"/, 'The audit row must belong to this deletion delivery, not a later deletion');
+assert.match(history, /CASE WHEN h\."data" \? 'actor' THEN h\."occurredAt" ELSE NULL END AS "deletedAt"/,
+  'Only the audit writer that recorded the true deletion time can supply it');
+assert.match(history, /createdAt: text\(snapshot\.createdAt\) \|\| null/);
+assert.match(history, /createdBy: \{ type: receiptActor\(snapshot\.createdBy, accountId\)/);
+assert.match(history, /deletedBy: \{ type: receiptActor\(row\.deletionActor\) \}/);
+assert.match(history, /deletedAt: row\.deletedAt,\s+deletedBy: .*\s+removedAt: row\.createdAt/,
+  'Notification delivery time is not the time of deleting an appointment');
 assert.doesNotMatch(history, /FROM "DeletedRecordSnapshot"/);
 
 console.log('PASS: canonical Record deletion history retains full OLD record, actor and actual time without duplicate storage');

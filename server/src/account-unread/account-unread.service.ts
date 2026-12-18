@@ -32,6 +32,23 @@ function objectValue(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown> : {};
 }
 
+// Only show the role of an actor in the Account receipt. Raw audit identities
+// and booking contact details never leave this server projection.
+function receiptActor(value: unknown, accountId = '') {
+  const actor = objectValue(value);
+  const role = text(actor.role || actor.kind || actor.type).toLowerCase();
+  if (['admin', 'administrator'].includes(role)) return 'administrator';
+  if (['professional', 'profile', 'owner', 'master'].includes(role)) return 'professional';
+  if (['staff', 'employee', 'member'].includes(role)) return 'staff';
+  if (['account', 'user', 'client', 'customer'].includes(role)) {
+    const author = text(actor.accountId);
+    return author && accountId && author === accountId ? 'self' : author ? 'account' : '';
+  }
+  if (role === 'booking') return 'online';
+  if (text(actor.type) === 'system') return 'system';
+  return '';
+}
+
 @Injectable()
 export class AccountUnreadService {
   constructor(private readonly prisma: PrismaService) {}
@@ -169,6 +186,8 @@ export class AccountUnreadService {
       createdAt: Date;
       readAt: Date | null;
       recordSnapshot: unknown;
+      deletedAt: Date | null;
+      deletionActor: unknown;
     }>>`
       SELECT
         n."id" AS "notificationId",
@@ -178,19 +197,25 @@ export class AccountUnreadService {
         n."body",
         n."createdAt",
         d."readAt",
-        s."data" AS "recordSnapshot"
+        s."data" AS "recordSnapshot",
+        s."deletedAt",
+        s."deletionActor"
       FROM "Notification" n
       INNER JOIN "NotificationDelivery" d
         ON d."notificationId" = n."id"
        AND d."tenantId" = n."tenantId"
        AND d."channel" = 'IN_APP'
       LEFT JOIN LATERAL (
-        SELECT h."data"->'deleted' AS "data"
+        SELECT
+          h."data"->'deleted' AS "data",
+          h."data"->'actor' AS "deletionActor",
+          CASE WHEN h."data" ? 'actor' THEN h."occurredAt" ELSE NULL END AS "deletedAt"
         FROM "BusinessHistoryEvent" h
         WHERE h."tenantId" = n."tenantId"
           AND h."recordId" = n."entityId"
           AND h."entityType" = 'record'
           AND h."eventType" = 'delete'
+          AND h."recordedAt" <= n."createdAt"
         ORDER BY h."recordedAt" DESC, h."id" DESC
         LIMIT 1
       ) s ON TRUE
@@ -233,6 +258,12 @@ export class AccountUnreadService {
           to: text(snapshot.to),
           workplaceId: text(snapshot.workplaceId),
           procedures,
+          createdAt: text(snapshot.createdAt) || null,
+          historicalCreatedDate: text(snapshot.historicalCreatedDate),
+          historicalCreatedTime: text(snapshot.historicalCreatedTime),
+          createdBy: { type: receiptActor(snapshot.createdBy, accountId) || (text(snapshot.source) === 'journal' ? 'professional' : '') },
+          deletedAt: row.deletedAt,
+          deletedBy: { type: receiptActor(row.deletionActor) },
           removedAt: row.createdAt,
           read: Boolean(row.readAt),
         };
