@@ -32,8 +32,8 @@ function objectValue(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown> : {};
 }
 
-// Only show the role of an actor in the Account receipt. Raw audit identities
-// and booking contact details never leave this server projection.
+// Use only the actor's public profile name and receipt role. Internal audit IDs
+// and booking contact details never leave this Account projection.
 function receiptActor(value: unknown, accountId = '') {
   const actor = objectValue(value);
   const role = text(actor.role || actor.kind || actor.type).toLowerCase();
@@ -188,6 +188,8 @@ export class AccountUnreadService {
       recordSnapshot: unknown;
       deletedAt: Date | null;
       deletionActor: unknown;
+      creatorName: string | null;
+      deleterName: string | null;
     }>>`
       SELECT
         n."id" AS "notificationId",
@@ -199,7 +201,9 @@ export class AccountUnreadService {
         d."readAt",
         s."data" AS "recordSnapshot",
         s."deletedAt",
-        s."deletionActor"
+        s."deletionActor",
+        NULLIF(TRIM(concat_ws(' ', creator."name", creator."surname")), '') AS "creatorName",
+        NULLIF(TRIM(concat_ws(' ', deleter."name", deleter."surname")), '') AS "deleterName"
       FROM "Notification" n
       INNER JOIN "NotificationDelivery" d
         ON d."notificationId" = n."id"
@@ -219,6 +223,23 @@ export class AccountUnreadService {
         ORDER BY h."recordedAt" DESC, h."id" DESC
         LIMIT 1
       ) s ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT p."name", p."surname"
+        FROM "Profile" p
+        WHERE p."tenantId" = n."tenantId"
+          AND (
+            p."id" = NULLIF(s."data" #>> '{createdBy,profileId}', '')
+            OR p."platformAccountId" = COALESCE(
+              NULLIF(s."data" #>> '{createdBy,platformAccountId}', ''),
+              NULLIF(s."data" #>> '{createdBy,accountId}', '')
+            )
+          )
+        ORDER BY (p."id" = NULLIF(s."data" #>> '{createdBy,profileId}', '')) DESC NULLS LAST
+        LIMIT 1
+      ) creator ON TRUE
+      LEFT JOIN "Profile" deleter
+        ON deleter."tenantId" = n."tenantId"
+       AND deleter."platformAccountId" = NULLIF(s."deletionActor"->>'platformAccountId', '')
       INNER JOIN "AccountTenantLink" l
         ON l."accountId" = ${accountId}
        AND l."tenantId" = n."tenantId"
@@ -261,9 +282,13 @@ export class AccountUnreadService {
           createdAt: text(snapshot.createdAt) || null,
           historicalCreatedDate: text(snapshot.historicalCreatedDate),
           historicalCreatedTime: text(snapshot.historicalCreatedTime),
-          createdBy: { type: receiptActor(snapshot.createdBy, accountId) || (text(snapshot.source) === 'journal' ? 'professional' : '') },
+          createdBy: {
+            type: receiptActor(snapshot.createdBy, accountId) || (row.creatorName || text(snapshot.source) === 'journal' ? 'professional' : ''),
+            displayName: ['professional', 'administrator', 'staff', ''].includes(receiptActor(snapshot.createdBy, accountId))
+              ? row.creatorName : null,
+          },
           deletedAt: row.deletedAt,
-          deletedBy: { type: receiptActor(row.deletionActor) },
+          deletedBy: { type: receiptActor(row.deletionActor), displayName: row.deleterName },
           removedAt: row.createdAt,
           read: Boolean(row.readAt),
         };
