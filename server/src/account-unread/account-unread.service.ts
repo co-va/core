@@ -38,7 +38,7 @@ function receiptActor(value: unknown, accountId = '') {
   const actor = objectValue(value);
   const role = text(actor.role || actor.kind || actor.type).toLowerCase();
   if (['admin', 'administrator'].includes(role)) return 'administrator';
-  if (['professional', 'profile', 'owner', 'master'].includes(role)) return 'professional';
+  if (['professional', 'profile', 'owner'].includes(role)) return 'professional';
   if (['staff', 'employee', 'member'].includes(role)) return 'staff';
   if (['account', 'user', 'client', 'customer'].includes(role)) {
     const author = text(actor.accountId);
