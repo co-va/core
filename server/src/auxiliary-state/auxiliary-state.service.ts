@@ -337,7 +337,7 @@ export class AuxiliaryStateService {
     const body = objectValue(value);
     const hasView = (value: unknown) => {
       const current = objectValue(value);
-      return Array.isArray(current.lines) || Object.keys(objectValue(current.gradient)).length > 0;
+      return Array.isArray(current.lines) || (current.gradient != null && typeof current.gradient === 'object' && !Array.isArray(current.gradient));
     };
     const valid = (value: unknown) => {
       const layout = objectValue(value);

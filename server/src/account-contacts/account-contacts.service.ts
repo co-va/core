@@ -177,7 +177,8 @@ function recordMatchesAccount(dataValue: unknown, accountId: string, accountPhon
 
 function workplaceCard(workplace: any, profile: any = {}, discount: unknown = null, savedViews: unknown = null) {
   const individual = objectValue(workplace?.cardAppearance);
-  const knownIndividual = Array.isArray(individual.lines) || Object.keys(objectValue(individual.gradient)).length > 0;
+  const knownIndividual = Array.isArray(individual.lines)
+    || (individual.gradient != null && typeof individual.gradient === 'object' && !Array.isArray(individual.gradient));
   const shared = arrayValue(savedViews).map(objectValue).find((view) => text(view.scope) === 'workplace');
   // The shared layout is selected in Professional's own «Вид», not made here.
   const appearance = knownIndividual ? individual : objectValue(shared?.appearance);
