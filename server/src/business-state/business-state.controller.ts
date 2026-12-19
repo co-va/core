@@ -182,11 +182,6 @@ export class BusinessStateController {
     return this.businessState.upsertPerson(request.auth!.tenantId, key, body, request.auth!);
   }
 
-  @Delete('people/:key')
-  deletePerson(@Req() request: AuthenticatedRequest, @Param('key') key: string) {
-    return this.businessState.deletePerson(request.auth!.tenantId, key, request.auth!);
-  }
-
   @Delete('people/:key/chain')
   deletePersonChain(@Req() request: AuthenticatedRequest, @Param('key') key: string) {
     return this.businessState.deletePersonChain(request.auth!.tenantId, key, request.auth!);

@@ -361,13 +361,6 @@ export class BusinessStateService {
     return id;
   }
 
-  async deletePerson(tenantId: string, key: string, actor?: HistoryActor) {
-    const normalizedKey = text(key);
-    const result = await withTenantHistoryActor(this.prisma, actor,
-      tx => tx.person.deleteMany({ where: { tenantId, key: normalizedKey } }));
-    return { deleted: result.count };
-  }
-
   async deletePersonChain(tenantId: string, key: string, actor: { platformAccountId: string; role: string }) {
     const id = text(key);
     if (!id) throw new BadRequestException('Клиент не выбран');
