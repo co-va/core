@@ -21,7 +21,7 @@ const notifications = new NotificationService(prisma, {
 });
 const identity = { accountId:'user-a', email:'fixture@example.com', telegramId:'fixture' };
 const allowed = (tenantId, channel, subject = identity) =>
-  notifications.externalAllowed(tenantId, subject, channel, 'TRANSACTIONAL');
+  notifications.externalAllowed(tenantId, subject, channel, 'SERVICE');
 
 assert.deepEqual(await contacts.notificationChannels('user-a','a'), { push:true, email:true });
 assert.deepEqual(await contacts.setNotificationChannel('user-a','a','PUSH',false), { enabled:false });
