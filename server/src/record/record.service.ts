@@ -608,7 +608,7 @@ export class RecordService {
         : storedSettlement;
       const payment = await this.finance.recordSettlementPaymentState(tenantId, text(record.id), settlement);
       // Legacy Journal records may retain the creator only on the creation
-      // event. The actor of an edit, visit attendee, and assigned master are
+      // event. The actor of an edit, visit attendee, and assigned provider are
       // different facts. Never use any of them to guess the creator.
       const savedCreator = objectValue(record.createdBy);
       const roleOf = (actor: JsonObject) => text(actor.role || actor.kind || actor.type).toLowerCase();

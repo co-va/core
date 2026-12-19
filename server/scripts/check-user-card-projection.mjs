@@ -130,7 +130,7 @@ const projectName = runInNewContext(stripTypeScriptTypes(
   text: x => String(x ?? '').trim(),
 });
 const names = [
-  { id: 'target-profile', key: 'profile', platformAccountId: 'target', name: 'Мастер', surname: 'Визита' },
+  { id: 'target-profile', key: 'profile', platformAccountId: 'target', name: 'Мария', surname: 'Иванова' },
   { id: 'author-profile', key: 'profile', platformAccountId: 'author', name: 'Имя', surname: 'Автора' },
 ];
 const first = { type: 'created', source: 'journal', at: '2026-12-18T18:49:00.000Z', actor: { type:'profile', accountId:'author' } };
@@ -140,4 +140,4 @@ assert.equal(await projectName({ source:'journal', createdBy:{type:'account',acc
 assert.equal(await projectName({ source:'journal', createdBy:{type:'profile',profileId:'profile'} }, [], names, 'tenant'), '');
 assert.equal(await projectName({ source:'journal', createdBy:{} }, [edit], names, 'tenant'), '');
 assert.equal(await projectName({ source:'journal', createdBy:{type:'profile',profileId:'author-profile'} }, [], names, 'tenant'), 'Имя Автора');
-console.log('PASS client receipt uses the record creator, not an edit, visit master or guessed identity');
+console.log('PASS client receipt uses the record creator, not an edit, assigned provider or guessed identity');
