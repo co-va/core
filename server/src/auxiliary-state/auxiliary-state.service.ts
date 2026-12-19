@@ -351,7 +351,7 @@ export class AuxiliaryStateService {
     const spaces = rows(body.workplaces);
     const programs = rows(body.depositPrograms);
     const alreadyShared = (await this.prisma.businessAuxiliaryState.findUnique({
-      where: { tenantId }, select: { data: true },
+      where: { tenantId }, select: { data: true, updatedAt: true },
     }));
     const savedViews = normalize(alreadyShared?.data).cardAppearanceTemplates;
     const hasShared = (scope: string) => savedViews.some((view) => text(view.scope) === scope && hasView(view.appearance));
@@ -384,6 +384,19 @@ export class AuxiliaryStateService {
         where: { tenantId, id: row.id, updatedAt: row.updatedAt },
         data: { data: json({ ...current, cardAppearance: candidate.appearance }) },
       })).count;
+    }
+    if (alreadyShared && valid(body.personalAccount) && !hasShared('loyalty-personal-account')) {
+      const row = objectValue(alreadyShared.data);
+      await this.prisma.businessAuxiliaryState.updateMany({
+        where: { tenantId, updatedAt: alreadyShared.updatedAt },
+        data: { data: json({
+          ...row,
+          cardAppearanceTemplates: [
+            ...savedViews.filter((view) => text(view.scope) !== 'loyalty-personal-account'),
+            { scope: 'loyalty-personal-account', appearance: body.personalAccount, updatedAt: new Date().toISOString() },
+          ],
+        }) },
+      });
     }
     return result;
   }
