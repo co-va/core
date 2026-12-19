@@ -117,3 +117,27 @@ const noReplace = await initialize.call({ prisma: db }, 'tenant', 'owner', candi
 assert.equal(noReplace.depositPrograms, 0);
 assert.deepEqual(written.map(x => x.where.id), ['profile', 'visible']);
 console.log('PASS Professional initialization stores exact views only once; blank, visibility, stale writes and shared appearance stay intact');
+
+const recordAuthor = readFileSync(new URL('../src/record/record.service.ts', import.meta.url), 'utf8');
+const authorStart = recordAuthor.indexOf('      // Legacy Journal records may retain the creator');
+const authorEnd = recordAuthor.indexOf('      result.push({', authorStart);
+assert.ok(authorStart >= 0 && authorEnd > authorStart);
+const projectName = runInNewContext(stripTypeScriptTypes(
+  '(async (record, events, publicProfiles, tenantId) => {' +
+  recordAuthor.slice(authorStart, authorEnd) + '\nreturn creatorName;})', { mode: 'strip' },
+), {
+  objectValue: x => (x && typeof x === 'object' && !Array.isArray(x)) ? x : {},
+  text: x => String(x ?? '').trim(),
+});
+const names = [
+  { id: 'target-profile', key: 'profile', platformAccountId: 'target', name: 'Мастер', surname: 'Визита' },
+  { id: 'author-profile', key: 'profile', platformAccountId: 'author', name: 'Имя', surname: 'Автора' },
+];
+const first = { type: 'created', source: 'journal', at: '2026-12-18T18:49:00.000Z', actor: { type:'profile', accountId:'author' } };
+const edit = { type: 'rescheduled', source: 'journal', at: '2026-12-18T19:00:00.000Z', actor: { type:'profile', accountId:'target' } };
+assert.equal(await projectName({ source:'journal', createdBy:{} }, [first, edit], names, 'tenant'), 'Имя Автора');
+assert.equal(await projectName({ source:'journal', createdBy:{type:'account',accountId:'user'} }, [first, edit], names, 'tenant'), '');
+assert.equal(await projectName({ source:'journal', createdBy:{type:'profile',profileId:'profile'} }, [], names, 'tenant'), '');
+assert.equal(await projectName({ source:'journal', createdBy:{} }, [edit], names, 'tenant'), '');
+assert.equal(await projectName({ source:'journal', createdBy:{type:'profile',profileId:'author-profile'} }, [], names, 'tenant'), 'Имя Автора');
+console.log('PASS client receipt uses the record creator, not an edit, visit master or guessed identity');
