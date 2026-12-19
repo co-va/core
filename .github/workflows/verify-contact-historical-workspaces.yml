@@ -1,0 +1,52 @@
+name: Verify historical workplace SQL
+on:
+  push:
+    branches: [verify/contact-historical-workspaces-20261219]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      pg:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: local-only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready"
+          --health-interval 5s
+          --health-timeout 4s
+          --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Execute the canonical history query against isolated PostgreSQL
+        env:
+          PGPASSWORD: local-only
+        run: |
+          set -euo pipefail
+          psql -h localhost -U postgres -X -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE "BusinessHistoryEvent" ("tenantId" text, "entityType" text, "eventType" text, "workplaceKey" text, "data" jsonb);
+          INSERT INTO "BusinessHistoryEvent" VALUES
+          ('professional-a','record','delete','','{"deleted":{"workplaceId":"own-account","person":{"accountId":"account-a","phone":"ignored"}}}'),
+          ('professional-a','record','delete','','{"deleted":{"workplaceKey":"old-person-key","person":{"key":"person-a"}}}'),
+          ('professional-a','record','delete','','{"deleted":{"workplaceId":"phone-legacy","person":{"phone":"89999990001"}}}'),
+          ('professional-a','record','delete','group-member','{"deleted":{"person":{"accountId":"account-b"},"group":{"participants":[{"accountId":"account-a"}]}}}'),
+          ('professional-a','record','delete','','{"deleted":{"workplaceId":"other-client","person":{"accountId":"account-b","key":"person-a","phone":"+79999990001"}}}'),
+          ('professional-a','record','insert','','{"deleted":{"workplaceId":"not-deletion","person":{"accountId":"account-a"}}}'),
+          ('professional-b','record','delete','','{"deleted":{"workplaceId":"other-professional","person":{"accountId":"account-a"}}}'),
+          ('professional-a','record','delete','','{"deleted":{"workplaceId":"unrelated-phone","person":{"phone":"79999990100"}}}');
+          SQL
+          node <<'NODE' > /tmp/contact-history-sql
+          const s=require('node:fs').readFileSync('server/src/account-contacts/account-contacts.service.ts','utf8');
+          const start=s.indexOf('private async deletedInteractionWorkplaceKeys');
+          const query=s.slice(start).match(/>>\x60([\s\S]*?)\x60/)[1];
+          const values={tenantId:'professional-a','account.id':'account-a',personKey:'person-a',confirmedPhone:'79999990001',rawPhone:'+79999990001',domesticPhone:'89999990001'};
+          process.stdout.write(query.replace(/\$\{([^}]+)\}/g,(_,name)=>{if(!(name in values))throw Error(name);return "'" + values[name] + "'";})+';');
+          NODE
+          psql -h localhost -U postgres -XAt -v ON_ERROR_STOP=1 -f /tmp/contact-history-sql | sort > /tmp/contact-history-actual
+          printf '%s\n' group-member old-person-key own-account phone-legacy > /tmp/contact-history-expected
+          diff -u /tmp/contact-history-expected /tmp/contact-history-actual
+          echo 'Historical workplace query returned only the four authorized interactions.'
