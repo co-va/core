@@ -718,6 +718,52 @@ export class AccountContactsService {
     return result;
   }
 
+  private async deletedInteractionWorkplaceKeys(context: Awaited<ReturnType<AccountContactsService['contactContext']>>) {
+    const { tenantId, account, person } = context;
+    const personKey = text(person?.key || person?.id);
+    const phone = canonicalPhone(account.phone);
+    const confirmedPhone = account.contacts.some((item) => item.type === 'PHONE' && canonicalPhone(item.value) === phone)
+      ? phone : '';
+    const rawPhone = confirmedPhone ? text(account.phone) : '';
+    // Recover only the workspace key from the existing record history. This does
+    // not restore a booking or return the deleted snapshot to User.
+    const rows = await this.prisma.$queryRaw<Array<{ workplaceKey: string }>>`
+      SELECT DISTINCT place."workplaceKey"
+      FROM "BusinessHistoryEvent" h
+      CROSS JOIN LATERAL (
+        SELECT h."data"->'deleted' AS snapshot
+      ) deleted
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(NULLIF(deleted.snapshot->>'workplaceId', ''),
+          NULLIF(deleted.snapshot->>'workplaceKey', ''), NULLIF(h."workplaceKey", '')) AS "workplaceKey"
+      ) place
+      WHERE h."tenantId" = ${tenantId}
+        AND h."entityType" = 'record'
+        AND h."eventType" = 'delete'
+        AND place."workplaceKey" IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+            jsonb_build_array(deleted.snapshot->'person') ||
+            CASE WHEN jsonb_typeof(deleted.snapshot #> '{group,participants}') = 'array'
+              THEN deleted.snapshot #> '{group,participants}' ELSE '[]'::jsonb END
+          ) participant
+          WHERE participant->>'accountId' = ${account.id}
+            OR (
+              COALESCE(participant->>'accountId', '') = ''
+              AND (
+                (${personKey} <> '' AND COALESCE(NULLIF(participant->>'key', ''), participant->>'id') = ${personKey})
+                OR (${confirmedPhone} <> '' AND participant->>'phone' IN (
+                  ${rawPhone}, ${confirmedPhone}, '+' || ${confirmedPhone},
+                  '8' || substring(${confirmedPhone}::text FROM 2)
+                ))
+              )
+            )
+        )
+    `;
+    return rows.map(({ workplaceKey }) => workplaceKey);
+  }
+
   async detail(accountId: string, tenantIdValue: unknown) {
     const context = await this.contactContext(accountId, tenantIdValue);
     const workplaceKeys = [...new Set(context.records
@@ -728,7 +774,7 @@ export class AccountContactsService {
       .filter(Boolean))];
     const savedViews = this.prisma.businessAuxiliaryState.findUnique({ where: { tenantId: context.tenantId }, select: { data: true } })
       .then((row) => arrayValue(objectValue(row?.data).cardAppearanceTemplates));
-    const [allWorkplaces, programs, discounts, appearances] = await Promise.all([
+    const [allWorkplaces, programs, discounts, appearances, historicalWorkplaces] = await Promise.all([
       this.prisma.workplace.findMany({
         where: { tenantId: context.tenantId, deletedAt: null },
         orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
@@ -736,9 +782,10 @@ export class AccountContactsService {
       savedViews.then((views) => this.programSummaries(context.tenantId, context.person, views)),
       this.accountDiscounts(context.account.id, context.account.phone, [context.tenantId]),
       savedViews,
+      this.deletedInteractionWorkplaceKeys(context),
     ]);
     const discount = discounts.get(context.tenantId) || null;
-    const connectedKeys = new Set(workplaceKeys);
+    const connectedKeys = new Set([...workplaceKeys, ...historicalWorkplaces]);
     const sharedWorkplace = arrayValue(appearances).map(objectValue)
       .find((view) => text(view.scope) === 'workplace');
     const attachSavedWorkplaceView = (workplace: typeof allWorkplaces[number]) => {
@@ -765,7 +812,18 @@ export class AccountContactsService {
     if (!workplaceKey) throw new BadRequestException('Пространство не выбрано');
     const context = await this.contactContext(accountId, tenantIdValue);
     const allowed = context.records.some((row) => text(objectValue(row.data).workplaceId || objectValue(row.data).workplaceKey) === workplaceKey);
-    if (!allowed) throw new NotFoundException('Пространство не найдено в истории контакта');
+    if (!allowed) {
+      const [historicalWorkplaces, workplace] = await Promise.all([
+        this.deletedInteractionWorkplaceKeys(context),
+        this.prisma.workplace.findFirst({
+          where: { tenantId: context.tenantId, key: workplaceKey, deletedAt: null },
+          select: { key: true },
+        }),
+      ]);
+      if (!workplace || !historicalWorkplaces.includes(workplaceKey)) {
+        throw new NotFoundException('Пространство не найдено в истории контакта');
+      }
+    }
     const rows = await this.projectedRecords(context);
     return arrayValue(rows)
       .filter((record) => text(record.workplaceId) === workplaceKey && completedRecord(objectValue(record)))
