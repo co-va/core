@@ -32,6 +32,23 @@ function objectValue(value: unknown): Record<string, unknown> {
     ? value as Record<string, unknown> : {};
 }
 
+// Use only the actor's public profile name and receipt role. Internal audit IDs
+// and booking contact details never leave this Account projection.
+function receiptActor(value: unknown, accountId = '') {
+  const actor = objectValue(value);
+  const role = text(actor.role || actor.kind || actor.type).toLowerCase();
+  if (['admin', 'administrator'].includes(role)) return 'administrator';
+  if (['professional', 'profile', 'owner'].includes(role)) return 'professional';
+  if (['staff', 'employee', 'member'].includes(role)) return 'staff';
+  if (['account', 'user', 'client', 'customer'].includes(role)) {
+    const author = text(actor.accountId);
+    return author && accountId && author === accountId ? 'self' : author ? 'account' : '';
+  }
+  if (role === 'booking') return 'online';
+  if (text(actor.type) === 'system') return 'system';
+  return '';
+}
+
 @Injectable()
 export class AccountUnreadService {
   constructor(private readonly prisma: PrismaService) {}
@@ -132,6 +149,38 @@ export class AccountUnreadService {
   }
 
 
+  async personalReminders(accountId: string) {
+    const [items, totals] = await Promise.all([
+      this.prisma.$queryRaw<Array<{
+        id: string; entityType: string; entityId: string; tenantId: string | null; title: string; body: string;
+        occurrenceAt: Date; scheduledFor: Date; readAt: Date | null; createdAt: Date;
+      }>>`
+        SELECT "id", "entityType", "entityId", NULLIF("tenantId", '') AS "tenantId", "title", "body", "occurrenceAt", "scheduledFor", "readAt", "createdAt"
+        FROM "AccountPersonalReminderDelivery"
+        WHERE "accountId" = ${accountId}
+        ORDER BY "createdAt" DESC, "id" DESC LIMIT 100
+      `,
+      this.prisma.$queryRaw<Array<{ total: number }>>`
+        SELECT COUNT(*)::int AS "total"
+        FROM "AccountPersonalReminderDelivery"
+        WHERE "accountId" = ${accountId} AND "readAt" IS NULL
+      `,
+    ]);
+    return { items, unreadCount: totals[0]?.total || 0 };
+  }
+
+  async markPersonalRemindersSeen(accountId: string, value: unknown) {
+    const ids = [...new Set((Array.isArray(value) ? value : []).map(text)
+      .filter(id => /^[a-f0-9-]{36}$/i.test(id)))].slice(0, 100);
+    if (!ids.length) return { ok: true };
+    await this.prisma.$executeRaw`
+      UPDATE "AccountPersonalReminderDelivery"
+      SET "readAt" = CURRENT_TIMESTAMP
+      WHERE "accountId" = ${accountId} AND "id" = ANY(${ids}::text[]) AND "readAt" IS NULL
+    `;
+    return { ok: true };
+  }
+
   async journalHiddenRecords(accountId: string) {
     const items = await this.prisma.accountJournalHiddenRecord.findMany({
       where: { accountId },
@@ -169,6 +218,10 @@ export class AccountUnreadService {
       createdAt: Date;
       readAt: Date | null;
       recordSnapshot: unknown;
+      deletedAt: Date | null;
+      deletionActor: unknown;
+      creatorName: string | null;
+      deleterName: string | null;
     }>>`
       SELECT
         n."id" AS "notificationId",
@@ -178,22 +231,47 @@ export class AccountUnreadService {
         n."body",
         n."createdAt",
         d."readAt",
-        s."data" AS "recordSnapshot"
+        s."data" AS "recordSnapshot",
+        s."deletedAt",
+        s."deletionActor",
+        NULLIF(TRIM(concat_ws(' ', creator."name", creator."surname")), '') AS "creatorName",
+        NULLIF(TRIM(concat_ws(' ', deleter."name", deleter."surname")), '') AS "deleterName"
       FROM "Notification" n
       INNER JOIN "NotificationDelivery" d
         ON d."notificationId" = n."id"
        AND d."tenantId" = n."tenantId"
        AND d."channel" = 'IN_APP'
       LEFT JOIN LATERAL (
-        SELECT h."data"->'deleted' AS "data"
+        SELECT
+          h."data"->'deleted' AS "data",
+          h."data"->'actor' AS "deletionActor",
+          CASE WHEN h."data" ? 'actor' THEN h."occurredAt" ELSE NULL END AS "deletedAt"
         FROM "BusinessHistoryEvent" h
         WHERE h."tenantId" = n."tenantId"
           AND h."recordId" = n."entityId"
           AND h."entityType" = 'record'
           AND h."eventType" = 'delete'
+          AND h."recordedAt" <= n."createdAt"
         ORDER BY h."recordedAt" DESC, h."id" DESC
         LIMIT 1
       ) s ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT p."name", p."surname"
+        FROM "Profile" p
+        WHERE p."tenantId" = n."tenantId"
+          AND (
+            p."id" = NULLIF(s."data" #>> '{createdBy,profileId}', '')
+            OR p."platformAccountId" = COALESCE(
+              NULLIF(s."data" #>> '{createdBy,platformAccountId}', ''),
+              NULLIF(s."data" #>> '{createdBy,accountId}', '')
+            )
+          )
+        ORDER BY (p."id" = NULLIF(s."data" #>> '{createdBy,profileId}', '')) DESC NULLS LAST
+        LIMIT 1
+      ) creator ON TRUE
+      LEFT JOIN "Profile" deleter
+        ON deleter."tenantId" = n."tenantId"
+       AND deleter."platformAccountId" = NULLIF(s."deletionActor"->>'platformAccountId', '')
       INNER JOIN "AccountTenantLink" l
         ON l."accountId" = ${accountId}
        AND l."tenantId" = n."tenantId"
@@ -233,6 +311,16 @@ export class AccountUnreadService {
           to: text(snapshot.to),
           workplaceId: text(snapshot.workplaceId),
           procedures,
+          createdAt: text(snapshot.createdAt) || null,
+          historicalCreatedDate: text(snapshot.historicalCreatedDate),
+          historicalCreatedTime: text(snapshot.historicalCreatedTime),
+          createdBy: {
+            type: receiptActor(snapshot.createdBy, accountId) || (row.creatorName || text(snapshot.source) === 'journal' ? 'professional' : ''),
+            displayName: ['professional', 'administrator', 'staff', ''].includes(receiptActor(snapshot.createdBy, accountId))
+              ? row.creatorName : null,
+          },
+          deletedAt: row.deletedAt,
+          deletedBy: { type: receiptActor(row.deletionActor), displayName: row.deleterName },
           removedAt: row.createdAt,
           read: Boolean(row.readAt),
         };

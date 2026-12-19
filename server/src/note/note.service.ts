@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
 import { HistoryActor, withTenantHistoryActor } from '../history/history-actor';
 import { withAccountHistoryActor } from '../history/account-history-actor';
+import { personalReminderPayload, savePersonalReminder } from '../notification/personal-reminder';
 
 const NOTE_DEFAULT_COLOR = '#CFC3FF';
 
@@ -11,6 +12,7 @@ type NoteInput = {
   ownerType?: unknown;
   ownerId?: unknown;
   context?: unknown;
+  reminder?: unknown;
   date?: unknown;
   from?: unknown;
   to?: unknown;
@@ -74,6 +76,7 @@ function notePayload(row: any) {
     ownerType: row.ownerType,
     ownerId: row.ownerId,
     context: row.context,
+    ...(row.ownerType === 'account' && !row.tenantId ? { reminder: personalReminderPayload(row.context, 'note') } : {}),
     date: row.date,
     from: row.from,
     to: row.to,
@@ -290,10 +293,7 @@ export class NoteService {
       throw new BadRequestException('Укажите наименование или текст заметки');
     }
 
-    const context = {
-      ...objectValue(input.context),
-      scope: 'account',
-    } as Prisma.InputJsonValue;
+    const context = savePersonalReminder(input.reminder, input.context, existingById?.context, 'note', date, from) as Prisma.InputJsonValue;
     const createdAtCandidate = stringValue(input.createdAt);
     const createdAt = existingById?.createdAt
       || (createdAtCandidate && !Number.isNaN(new Date(createdAtCandidate).getTime())

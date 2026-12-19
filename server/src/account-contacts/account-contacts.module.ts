@@ -1,3 +1,5 @@
+import { NotificationModule } from '../notification/notification.module';
+import { AccountRecordReminderWorker } from './account-record-reminder.worker';
 import { Module } from '@nestjs/common';
 import { AccountGuard } from '../account/account.guard';
 import { AuthModule } from '../auth/auth.module';
@@ -10,8 +12,8 @@ import { AccountContactsController } from './account-contacts.controller';
 import { AccountContactsService } from './account-contacts.service';
 
 @Module({
-  imports: [AuthModule, EmailVerificationModule, LoyaltyModule, RecordModule, TenantDocumentArchiveModule],
+  imports: [AuthModule, EmailVerificationModule, LoyaltyModule, RecordModule, TenantDocumentArchiveModule, NotificationModule],
   controllers: [AccountContactsController],
-  providers: [AccountContactsService, AccountGuard, PrismaService],
+  providers: [AccountContactsService, AccountRecordReminderWorker, AccountGuard, PrismaService],
 })
 export class AccountContactsModule {}

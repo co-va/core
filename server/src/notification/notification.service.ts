@@ -5,6 +5,7 @@ import { ConsentPolicyService } from '../tenant-document-archive/consent-policy.
 import { PrismaService } from '../prisma.service';
 import { WebPushService } from './web-push.service';
 import { NOTIFICATION_EVENT_TYPES, notificationEventDefinition } from './notification-events';
+import { bookingReminderMinutes } from './booking-reminder-schedule';
 import { normalizeMessagePurpose, type MessagePurpose } from '../communication/message-purpose';
 
 type JsonObject = Record<string, any>;
@@ -17,6 +18,7 @@ type NotificationInput = {
   entityType?: string;
   entityId?: string;
   uei?: string;
+  reminderKey?: string;
 };
 
 type NotificationRow = {
@@ -69,6 +71,7 @@ type RoutingPolicyRow = {
   channels: unknown;
   titleTemplate: string;
   bodyTemplate: string;
+  reminderMinutes?: unknown;
   enabled: boolean;
   createdAt: Date;
   updatedAt: Date;
@@ -236,6 +239,7 @@ export class NotificationService {
       channels: policyChannels(row?.channels, { defaultPush: !row }),
       titleTemplate: text(row?.titleTemplate) || fallback.title,
       bodyTemplate: text(row?.bodyTemplate) || fallback.body,
+      ...(eventType === 'booking.reminder' ? { reminderMinutes: bookingReminderMinutes(row?.reminderMinutes) } : {}),
     };
   }
 
@@ -262,7 +266,7 @@ export class NotificationService {
 
   private async deliveryPolicyRow(tenantId: string) {
     const rows = await this.prisma.$queryRaw<RoutingPolicyRow[]>`
-      SELECT "id", "tenantId", "eventType", "mode", "channels", "titleTemplate", "bodyTemplate", "enabled", "createdAt", "updatedAt"
+      SELECT "id", "tenantId", "eventType", "mode", "channels", "titleTemplate", "bodyTemplate", "reminderMinutes", "enabled", "createdAt", "updatedAt"
       FROM "NotificationRoutingPolicy"
       WHERE "tenantId" = ${tenantId}
         AND "eventType" = ${DELIVERY_POLICY_TYPE}
@@ -277,7 +281,7 @@ export class NotificationService {
 
   async listRoutingPolicies(tenantId: string) {
     const rows = await this.prisma.$queryRaw<RoutingPolicyRow[]>`
-      SELECT "id", "tenantId", "eventType", "mode", "channels", "titleTemplate", "bodyTemplate", "enabled", "createdAt", "updatedAt"
+      SELECT "id", "tenantId", "eventType", "mode", "channels", "titleTemplate", "bodyTemplate", "reminderMinutes", "enabled", "createdAt", "updatedAt"
       FROM "NotificationRoutingPolicy"
       WHERE "tenantId" = ${tenantId}
         AND "eventType" <> ${DELIVERY_POLICY_TYPE}
@@ -291,7 +295,7 @@ export class NotificationService {
     const type = this.requireRoutingType(eventType);
     if (type === DELIVERY_POLICY_TYPE) return this.getDeliveryPolicy(tenantId);
     const rows = await this.prisma.$queryRaw<RoutingPolicyRow[]>`
-      SELECT "id", "tenantId", "eventType", "mode", "channels", "titleTemplate", "bodyTemplate", "enabled", "createdAt", "updatedAt"
+      SELECT "id", "tenantId", "eventType", "mode", "channels", "titleTemplate", "bodyTemplate", "reminderMinutes", "enabled", "createdAt", "updatedAt"
       FROM "NotificationRoutingPolicy"
       WHERE "tenantId" = ${tenantId}
         AND "eventType" = ${type}
@@ -303,9 +307,16 @@ export class NotificationService {
   async saveRoutingPolicy(
     tenantId: string,
     eventType: string,
-    input: { mode?: unknown; channels?: unknown; titleTemplate?: unknown; bodyTemplate?: unknown },
+    input: { mode?: unknown; channels?: unknown; titleTemplate?: unknown; bodyTemplate?: unknown; reminderMinutes?: unknown },
   ) {
     const type = this.requireRoutingType(eventType);
+    if (input.reminderMinutes !== undefined && type !== 'booking.reminder') {
+      throw new BadRequestException('Расписание применяется только к напоминаниям о записи.');
+    }
+    if (input.reminderMinutes === null) throw new BadRequestException('Нужно хотя бы одно напоминание.');
+    const reminderMinutesJson = input.reminderMinutes === undefined
+      ? null
+      : JSON.stringify(bookingReminderMinutes(input.reminderMinutes));
     const existing = await this.getRoutingPolicy(tenantId, type);
     const fallback = defaultTemplate(type);
     const mode = normalizeMode(input?.mode ?? existing.mode);
@@ -323,15 +334,16 @@ export class NotificationService {
     const channelsJson = JSON.stringify(channels);
     await this.prisma.$executeRaw`
       INSERT INTO "NotificationRoutingPolicy" (
-        "id", "tenantId", "eventType", "mode", "channels", "titleTemplate", "bodyTemplate", "createdAt", "updatedAt"
+        "id", "tenantId", "eventType", "mode", "channels", "titleTemplate", "bodyTemplate", "reminderMinutes", "createdAt", "updatedAt"
       ) VALUES (
-        ${id}, ${tenantId}, ${type}, ${mode}, ${channelsJson}::jsonb, ${titleTemplate}, ${bodyTemplate}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+        ${id}, ${tenantId}, ${type}, ${mode}, ${channelsJson}::jsonb, ${titleTemplate}, ${bodyTemplate}, ${reminderMinutesJson}::jsonb, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
       )
       ON CONFLICT ("tenantId", "eventType") DO UPDATE
       SET "mode" = EXCLUDED."mode",
           "channels" = EXCLUDED."channels",
           "titleTemplate" = EXCLUDED."titleTemplate",
           "bodyTemplate" = EXCLUDED."bodyTemplate",
+          "reminderMinutes" = COALESCE(EXCLUDED."reminderMinutes", "NotificationRoutingPolicy"."reminderMinutes"),
           "updatedAt" = CURRENT_TIMESTAMP
     `;
     return this.getRoutingPolicy(tenantId, type);
@@ -467,14 +479,17 @@ export class NotificationService {
     const entityId = text(input.entityId);
     const uei = text(input.uei) || identity.uei;
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`
+    const reminderKey = type === 'booking.reminder' ? text(input.reminderKey) || null : null;
+    const created = await this.prisma.$transaction(async (tx) => {
+      const inserted = await tx.$executeRaw`
         INSERT INTO "Notification" (
-          "id", "tenantId", "personPhone", "uei", "type", "purpose", "title", "body", "entityType", "entityId", "createdAt"
+          "id", "tenantId", "personPhone", "uei", "type", "purpose", "title", "body", "entityType", "entityId", "createdAt", "reminderKey"
         ) VALUES (
-          ${notificationId}, ${tenantId}, ${identity.personPhone}, ${uei}, ${type}, ${purpose}, ${title}, ${body}, ${entityType}, ${entityId}, ${now}
+          ${notificationId}, ${tenantId}, ${identity.personPhone}, ${uei}, ${type}, ${purpose}, ${title}, ${body}, ${entityType}, ${entityId}, ${now}, ${reminderKey}
         )
+        ON CONFLICT ("tenantId", "reminderKey") DO NOTHING
       `;
+      if (!inserted) return false;
       await tx.$executeRaw`
         INSERT INTO "NotificationDelivery" (
           "id", "tenantId", "notificationId", "channel", "recipientKey", "status", "createdAt", "deliveredAt", "error"
@@ -482,7 +497,9 @@ export class NotificationService {
           ${inAppDeliveryId}, ${tenantId}, ${notificationId}, 'IN_APP', ${identity.personPhone}, 'delivered', ${now}, ${now}, ''
         )
       `;
+      return true;
     });
+    if (!created) return { notification: null, routed: [] };
 
     const routed = routeExternal ? await this.queueExternalByPolicy(tenantId, notificationId, type, purpose, identity) : [];
     if (routeExternal && routed.some((item) => item.channel === 'PUSH')) {
@@ -492,18 +509,21 @@ export class NotificationService {
   }
 
   async createInAppForAccount(tenantId: string, accountId: string, input: NotificationInput) {
-    const created = await this.createForAccountInternal(tenantId, accountId, input, false);
+    const created = await this.createForAccountInternal(tenantId, accountId, { ...input, reminderKey: undefined }, false);
+    if (!created.notification) throw new Error('Unscheduled in-app notification was not created');
     return created.notification;
   }
 
   async createForAccount(tenantId: string, accountId: string, input: NotificationInput) {
-    return this.createForAccountInternal(tenantId, accountId, input, true);
+    const created = await this.createForAccountInternal(tenantId, accountId, { ...input, reminderKey: undefined }, true);
+    if (!created.notification) throw new Error('Unscheduled notification was not created');
+    return { ...created, notification: created.notification };
   }
 
   async createEventForPerson(
     tenantId: string,
     personValue: unknown,
-    input: { type?: unknown; entityType?: unknown; entityId?: unknown; context?: unknown },
+    input: { type?: unknown; entityType?: unknown; entityId?: unknown; context?: unknown; reminderKey?: string },
   ) {
     const person = objectValue(personValue);
     const type = text(input?.type);
@@ -527,14 +547,17 @@ export class NotificationService {
         phone: text(person.phone),
       },
     };
-    return this.createForAccount(tenantId, accountId, {
+    const notification = {
       purpose: definition.purpose,
       type,
       title: renderTemplate(policy.titleTemplate, context),
       body: renderTemplate(policy.bodyTemplate, context),
       entityType: text(input?.entityType),
       entityId: text(input?.entityId),
-    });
+    };
+    return input.reminderKey
+      ? this.createForAccountInternal(tenantId, accountId, { ...notification, reminderKey: input.reminderKey }, true)
+      : this.createForAccount(tenantId, accountId, notification);
   }
 
   async listForAccount(tenantId: string, accountId: string) {

@@ -1,5 +1,7 @@
 // Core resolves the authenticated contact identity; financial precedence is provided by Professional.
 import { BadRequestException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
+import { personalReminderInstant, personalReminderPayload, savePersonalReminder } from '../notification/personal-reminder';
 import { DepositService } from '../loyalty/deposit.service';
 import { expireDepositInstances } from '../loyalty/deposit-state';
 import { planProfessionalPriceCondition } from '../finance/professional-payment-plan';
@@ -197,14 +199,22 @@ function workplaceCard(workplace: any, profile: any = {}, discount: unknown = nu
 function publicProgramCard(
   templates: unknown, scope: string,
   values: { uei?: unknown; title?: unknown; subtitle?: unknown; status?: unknown; metaLeft?: unknown; metaRight?: unknown; benefit?: unknown; nominal?: unknown; funded?: unknown; spent?: unknown; balance?: unknown; toFund?: unknown; amountLabel?: unknown; currentAmount?: unknown; debt?: unknown },
+  programCover?: unknown,
 ) {
   const template = arrayValue(templates)
     .map(objectValue).find((item) => text(item.scope) === scope) || {};
+  const program = scope === 'loyalty-deposit' ? objectValue(programCover) : {};
+  const custom = objectValue(program.cardAppearance);
+  // The Professional editor saves a layout structure even when all cells are
+  // intentionally empty. Only absence can select the saved program-type template.
+  const usesCustom = Array.isArray(custom.lines)
+    || (custom.gradient != null && typeof custom.gradient === 'object' && !Array.isArray(custom.gradient));
+  const ownsPhoto = usesCustom || program.photo != null;
   const common = ['uei', 'title', 'subtitle', 'status', 'metaLeft', 'metaRight'];
   const specific = scope === 'loyalty-deposit' ? ['benefit', 'nominal', 'funded', 'spent', 'balance', 'toFund']
     : scope === 'loyalty-personal-account' ? ['amountLabel', 'currentAmount', 'balance', 'debt'] : [];
   const { appearance, visible } = publicCardAppearance(
-    template.appearance, new Set([...common, ...specific]),
+    usesCustom ? custom : template.appearance, new Set([...common, ...specific]),
   );
   const fields = [
     { value: 'uei', label: 'UEI', text: text(values.uei) },
@@ -212,7 +222,7 @@ function publicProgramCard(
     { value: 'subtitle', label: 'Подпись', text: text(values.subtitle) },
     { value: 'status', label: 'Статус', text: text(values.status) },
     { value: 'metaLeft', label: 'Данные слева', text: text(values.metaLeft) },
-    { value: 'metaRight', label: 'Данные справа', text: text(values.metaRight) },
+    { value: 'metaRight', label: 'Данные справа', text: text(usesCustom ? values.nominal : values.metaRight) },
     { value: 'benefit', label: 'Условие выгоды', text: text(values.benefit) },
     { value: 'nominal', label: 'Номинал программы', text: text(values.nominal) },
     { value: 'funded', label: 'Внесено клиентом', text: text(values.funded) },
@@ -226,9 +236,21 @@ function publicProgramCard(
   return {
     appearance,
     fields,
-    photo: text(template.photo),
-    photoPosition: text(template.photoPosition) || '50% 50%',
+    photo: text(ownsPhoto ? program.photo : template.photo),
+    photoPosition: text(ownsPhoto ? program.photoPosition : template.photoPosition) || '50% 50%',
   };
+}
+
+// The same three existing code parts shown on the issued card in Professional.
+function publicAssignedDepositCode(relations: Record<string, any>, person: Record<string, any>, deposit: Record<string, any>) {
+  const programCode = text(relations[`loyalty-deposit-program:${text(deposit.programId)}`]);
+  const personCode = text(relations[`person:${text(person.key || person.id)}`]) || text(person.uei);
+  const number = Number(deposit.cardSequence);
+  // A legacy or not-yet-issued card may have only the existing program code.
+  // Never substitute invented fragments for an absent Person code or issuance.
+  if (!programCode || !personCode || !Number.isSafeInteger(number) || number <= 0) return programCode;
+  const sequence = String(number).padStart(4, '0').slice(-4);
+  return `${programCode} ${personCode} ${sequence}`;
 }
 
 // This is formatting only; the nominal and balances are taken from their
@@ -368,7 +390,7 @@ export class AccountContactsService {
     };
     const rows = await this.prisma.record.findMany({
       where,
-      select: { tenantId: true, recordId: true, data: true, createdAt: true },
+      select: { tenantId: true, recordId: true, data: true, createdAt: true, updatedAt: true },
       orderBy: { createdAt: 'desc' },
     });
     return rows.filter((row) => recordMatchesAccount(row.data, accountId, accountPhone));
@@ -496,6 +518,7 @@ export class AccountContactsService {
         status: text(row.status),
         discountPercent: activePrices.get(text(row.depositId)) || 0,
         cardProgram: objectValue(programs.get(row.programId)),
+        cardSequence: row.cardSequence,
         terms,
         visibleToPersonOverride: typeof presentation.visibleToPerson === 'boolean' ? presentation.visibleToPerson : null,
       };
@@ -559,9 +582,9 @@ export class AccountContactsService {
             benefit: text(objectValue(deposit.terms).benefit),
           },
           card: publicProgramCard(templates, 'loyalty-deposit', {
-            uei: relations[`loyalty-deposit-program:${text(deposit.programId)}`],
+            uei: publicAssignedDepositCode(relations, person, deposit),
             ...publicDepositCardValues(deposit, program),
-          }),
+          }, program),
         };
       }),
     ].filter(Boolean);
@@ -748,6 +771,72 @@ export class AccountContactsService {
     const record = arrayValue(rows).find((item) => text(item?.id) === recordId);
     if (!record || !completedRecord(objectValue(record))) throw new NotFoundException('Запись не найдена');
     return record;
+  }
+
+  // Revalidates normal Account-to-record ownership on request and on due delivery.
+  async personalRecordReminderTarget(accountId: string, tenantId: string, recordIdValue: unknown) {
+    const recordId = text(recordIdValue);
+    if (!recordId) throw new BadRequestException('Запись не выбрана');
+    const context = await this.contactContext(accountId, tenantId);
+    const row = context.records.find((item) => item.recordId === recordId);
+    if (!row) throw new NotFoundException('Запись не найдена');
+    const record = objectValue(row.data);
+    const workplaceKey = text(record.workplaceId || record.workplaceKey);
+    const [workplace, changes] = await Promise.all([
+      workplaceKey ? this.prisma.workplace.findUnique({
+        where: { tenantId_key: { tenantId: context.tenantId, key: workplaceKey } },
+        select: { name: true, timeZone: true, deletedAt: true },
+      }) : null,
+      this.prisma.recordEvent.findMany({
+        where: { tenantId: context.tenantId, recordId },
+        select: { data: true },
+      }),
+    ]);
+    const lifecycle = this.records.projectLifecycle(record, changes.map((item) => objectValue(item.data)));
+    const status = text(record.status);
+    const attendance = text(record.attendance || lifecycle.attendance);
+    const date = text(record.date).slice(0, 10);
+    const from = text(record.from).slice(0, 5);
+    const timeZone = personalReminderPayload({ reminder: { timeZone: workplace?.timeZone } }, 'record').timeZone;
+    const starts = personalReminderInstant(date, from, timeZone);
+    const active = Boolean(workplace && !workplace.deletedAt && starts != null && lifecycle.status !== 'cancelled'
+      && !record.deleted && !record.completed && !['cancelled', 'canceled', 'completed', 'deleted', 'no-show'].includes(status)
+      && !['no-show', 'arrived'].includes(attendance));
+    return { tenantId: context.tenantId, recordId, date, from, timeZone, starts, active, updatedAt: row.updatedAt,
+      workplace: text(workplace?.name) };
+  }
+
+  async personalRecordReminder(accountId: string, tenantId: string, recordId: string) {
+    const target = await this.personalRecordReminderTarget(accountId, tenantId, recordId);
+    const rows = await this.prisma.$queryRaw<Array<{ enabled: boolean; offsetsMinutes: unknown; disabledOffsetsMinutes: unknown }>>`
+      SELECT "enabled", "offsetsMinutes", "disabledOffsetsMinutes" FROM "AccountPersonalRecordReminder"
+      WHERE "accountId" = ${accountId} AND "tenantId" = ${target.tenantId} AND "recordId" = ${target.recordId}
+    `;
+    return {
+      reminder: personalReminderPayload({ reminder: { ...rows[0], timeZone: target.timeZone } }, 'record'),
+      canEdit: target.active && target.starts != null && target.starts > Date.now(),
+    };
+  }
+
+  async updatePersonalRecordReminder(accountId: string, tenantId: string, recordId: string, input: unknown) {
+    const target = await this.personalRecordReminderTarget(accountId, tenantId, recordId);
+    const source = objectValue(input);
+    if (typeof source.enabled !== 'boolean') throw new BadRequestException('Не указано, включено ли напоминание');
+    const canEdit = target.active && target.starts != null && target.starts > Date.now();
+    if (source.enabled && !canEdit) throw new BadRequestException('Напоминание доступно только до начала визита');
+    const reminder = savePersonalReminder({
+      enabled: source.enabled, offsetsMinutes: source.offsetsMinutes, disabledOffsetsMinutes: source.disabledOffsetsMinutes,
+      annual: false, timeZone: target.timeZone,
+    }, {}, null, 'record', target.date, target.from).reminder;
+    await this.prisma.$executeRaw`
+      INSERT INTO "AccountPersonalRecordReminder" ("id", "accountId", "tenantId", "recordId", "enabled", "offsetsMinutes", "disabledOffsetsMinutes")
+      VALUES (${randomUUID()}, ${accountId}, ${target.tenantId}, ${target.recordId}, ${reminder.enabled},
+              ${JSON.stringify(reminder.offsetsMinutes)}::jsonb, ${JSON.stringify(reminder.disabledOffsetsMinutes || [])}::jsonb)
+      ON CONFLICT ("accountId", "tenantId", "recordId") DO UPDATE SET
+        "enabled" = EXCLUDED."enabled", "offsetsMinutes" = EXCLUDED."offsetsMinutes",
+        "disabledOffsetsMinutes" = EXCLUDED."disabledOffsetsMinutes", "updatedAt" = CURRENT_TIMESTAMP
+    `;
+    return { reminder, canEdit };
   }
 
   async personalAccount(accountId: string, tenantIdValue: unknown) {
