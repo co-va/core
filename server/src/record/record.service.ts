@@ -558,7 +558,7 @@ export class RecordService {
       byRecord.set(row.recordId, list);
     }
 
-    let publicProfiles: Array<{ id: string; platformAccountId: string; name: string; surname: string }> | undefined;
+    let publicProfiles: Array<{ id: string; key: string; platformAccountId: string; name: string; surname: string }> | undefined;
     const result: JsonObject[] = [];
     for (const row of rows) {
       const record = objectValue(row.data);
@@ -607,23 +607,39 @@ export class RecordService {
           )
         : storedSettlement;
       const payment = await this.finance.recordSettlementPaymentState(tenantId, text(record.id), settlement);
-      // Resolve only the saved creator's public name in this tenant, after the
-      // Account ownership match. An attendee or a tenant owner is not a fallback.
-      const creator = objectValue(record.createdBy);
-      const role = text(creator.role || creator.kind || creator.type).toLowerCase();
-      const profileId = text(creator.profileId);
-      const platformAccountId = text(creator.platformAccountId || creator.accountId);
-      let creatorName = '';
-      if ((profileId || platformAccountId) && (
+      // Legacy Journal records may retain the creator only on the creation
+      // event. The actor of an edit, visit attendee, and assigned provider are
+      // different facts. Never use any of them to guess the creator.
+      const savedCreator = objectValue(record.createdBy);
+      const roleOf = (actor: JsonObject) => text(actor.role || actor.kind || actor.type).toLowerCase();
+      const idOf = (actor: JsonObject) => text(actor.platformAccountId || actor.accountId);
+      const isAccountRole = (role: string) => ['self', 'account', 'user', 'client', 'customer', 'online', 'booking', 'system'].includes(role);
+      const isProfessionalActor = (role: string, source: string) =>
         ['administrator', 'admin', 'professional', 'profile', 'owner', 'staff', 'employee', 'member'].includes(role)
-        || (!role && text(record.source) === 'journal')
-      )) {
+        || (!role && ['journal', 'manual'].includes(source));
+      const creation = events.filter((event) => text(event.type) === 'created')
+        .sort((left, right) => (Date.parse(text(left.at)) || 0) - (Date.parse(text(right.at)) || 0))[0];
+      const creationActor = objectValue(creation?.actor);
+      const ownIds = Boolean(text(savedCreator.profileId) || idOf(savedCreator));
+      const ownRole = roleOf(savedCreator);
+      const useCreationActor = !ownIds && !isAccountRole(ownRole)
+        && isProfessionalActor(roleOf(creationActor), text(creation?.source || record.source).toLowerCase());
+      const creator = useCreationActor ? { ...savedCreator, ...creationActor } : savedCreator;
+      const role = roleOf(creator);
+      const profileId = text(creator.profileId);
+      const platformAccountId = idOf(creator);
+      let creatorName = '';
+      if (!isAccountRole(ownRole) && (profileId || platformAccountId)
+        && isProfessionalActor(role, text(record.source || creation?.source).toLowerCase())) {
         publicProfiles ??= await this.prisma.profile.findMany({
           where: { tenantId },
-          select: { id: true, platformAccountId: true, name: true, surname: true },
+          select: { id: true, key: true, platformAccountId: true, name: true, surname: true },
         });
-        const profile = publicProfiles.find((item) =>
-          platformAccountId ? item.platformAccountId === platformAccountId : item.id === profileId);
+        const byId = profileId && publicProfiles.find((item) => item.id === profileId);
+        const byAccount = platformAccountId && publicProfiles.find((item) => item.platformAccountId === platformAccountId);
+        const byLegacyKey = profileId && !byId ? publicProfiles.filter((item) => item.key === profileId) : [];
+        const byProfile = byId || (byLegacyKey.length === 1 ? byLegacyKey[0] : null);
+        const profile = byId && byAccount && byId.id !== byAccount.id ? null : byAccount || byProfile;
         if (profile) creatorName = [profile.name, profile.surname].filter(Boolean).join(' ').trim();
       }
       result.push({

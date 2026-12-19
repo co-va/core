@@ -331,6 +331,63 @@ export class AuxiliaryStateService {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 });
   }
 
+  // Professional sends the appearance it already presents. Initialize the
+  // same record only if no appearance exists; never edit a created card here.
+  async initializeUnsetCardViews(tenantId: string, platformAccountId: string, value: unknown) {
+    const body = objectValue(value);
+    const hasView = (value: unknown) => {
+      const current = objectValue(value);
+      return Array.isArray(current.lines) || (current.gradient != null && typeof current.gradient === 'object' && !Array.isArray(current.gradient));
+    };
+    const valid = (value: unknown) => {
+      const layout = objectValue(value);
+      return Array.isArray(layout.lines) && layout.lines.length === 9
+        && layout.lines.every((row: unknown) => ['left', 'center', 'right'].every(
+          (column) => typeof objectValue(objectValue(objectValue(row).cells)[column]).field === 'string',
+        ));
+    };
+    const rows = (items: unknown) => (Array.isArray(items) ? items : []).slice(0, 100)
+      .map(objectValue).filter((row) => text(row.key) && valid(row.appearance));
+    const spaces = rows(body.workplaces);
+    const programs = rows(body.depositPrograms);
+    const alreadyShared = (await this.prisma.businessAuxiliaryState.findUnique({
+      where: { tenantId }, select: { data: true },
+    }));
+    const savedViews = normalize(alreadyShared?.data).cardAppearanceTemplates;
+    const hasShared = (scope: string) => savedViews.some((view) => text(view.scope) === scope && hasView(view.appearance));
+    const result = { profile: 0, workplaces: 0, depositPrograms: 0 };
+
+    if (valid(body.profile)) {
+      const row = await this.prisma.profile.findUnique({ where: { tenantId_platformAccountId: { tenantId, platformAccountId } } });
+      if (row && !hasView(row.cardAppearance)) {
+        result.profile = (await this.prisma.profile.updateMany({
+          where: { tenantId, id: row.id, updatedAt: row.updatedAt },
+          data: { cardAppearance: json(body.profile) },
+        })).count;
+      }
+    }
+    for (const candidate of hasShared('workplace') ? [] : spaces) {
+      const row = await this.prisma.workplace.findUnique({ where: { tenantId_key: { tenantId, key: text(candidate.key) } } });
+      if (!row || row.deletedAt || hasView(row.cardAppearance)) continue;
+      result.workplaces += (await this.prisma.workplace.updateMany({
+        where: { tenantId, id: row.id, deletedAt: null, updatedAt: row.updatedAt },
+        data: { cardAppearance: json(candidate.appearance) },
+      })).count;
+    }
+    for (const candidate of hasShared('loyalty-deposit') ? [] : programs) {
+      const row = await this.prisma.loyaltyDepositProgram.findUnique({
+        where: { tenantId_programId: { tenantId, programId: text(candidate.key) } },
+      });
+      const current = objectValue(row?.data);
+      if (!row || current.archivedAt || hasView(current.cardAppearance)) continue;
+      result.depositPrograms += (await this.prisma.loyaltyDepositProgram.updateMany({
+        where: { tenantId, id: row.id, updatedAt: row.updatedAt },
+        data: { data: json({ ...current, cardAppearance: candidate.appearance }) },
+      })).count;
+    }
+    return result;
+  }
+
   async updateDataset(tenantId: string, dataset: string, body: unknown) {
     const key = text(dataset);
     if (!DATASETS.has(key)) throw new BadRequestException('Неизвестный набор связанных данных');

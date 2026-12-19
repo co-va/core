@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   isolated-reminder-delivery:
-    if: startsWith(github.head_ref, 'release/user-reminders-records-')
+    if: startsWith(github.head_ref, 'release/user-reminders-records-') || startsWith(github.head_ref, 'release/professional-created-card-view-')
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
