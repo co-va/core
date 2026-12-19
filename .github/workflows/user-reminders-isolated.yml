@@ -22,6 +22,8 @@ jobs:
           npm install --prefix server
           npm run prisma:generate --prefix server
           npm run build --prefix server
+      - name: Verify authored User card projections
+        run: node server/scripts/check-user-card-projection.mjs
       - name: Test reminders on isolated PostgreSQL with fake delivery
         env:
           DATABASE_URL: postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public

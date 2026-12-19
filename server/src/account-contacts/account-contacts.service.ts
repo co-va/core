@@ -205,11 +205,11 @@ function publicProgramCard(
     .map(objectValue).find((item) => text(item.scope) === scope) || {};
   const program = scope === 'loyalty-deposit' ? objectValue(programCover) : {};
   const custom = objectValue(program.cardAppearance);
-  const usesCustom = arrayValue(custom.lines).some((item) => {
-    const row = objectValue(item);
-    const cells = objectValue(row.cells);
-    return Boolean(text(row.field) || ['left', 'center', 'right'].some((key) => text(objectValue(cells[key]).field)));
-  });
+  // The Professional editor saves a layout structure even when all cells are
+  // intentionally empty. Only absence can select the saved program-type template.
+  const usesCustom = Array.isArray(custom.lines)
+    || (custom.gradient != null && typeof custom.gradient === 'object' && !Array.isArray(custom.gradient));
+  const ownsPhoto = usesCustom || program.photo != null;
   const common = ['uei', 'title', 'subtitle', 'status', 'metaLeft', 'metaRight'];
   const specific = scope === 'loyalty-deposit' ? ['benefit', 'nominal', 'funded', 'spent', 'balance', 'toFund']
     : scope === 'loyalty-personal-account' ? ['amountLabel', 'currentAmount', 'balance', 'debt'] : [];
@@ -236,8 +236,8 @@ function publicProgramCard(
   return {
     appearance,
     fields,
-    photo: text(program.photo ?? template.photo),
-    photoPosition: text(program.photoPosition || template.photoPosition) || '50% 50%',
+    photo: text(ownsPhoto ? program.photo : template.photo),
+    photoPosition: text(ownsPhoto ? program.photoPosition : template.photoPosition) || '50% 50%',
   };
 }
 
