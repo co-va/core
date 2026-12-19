@@ -196,14 +196,22 @@ function workplaceCard(workplace: any, profile: any = {}, discount: unknown = nu
 function publicProgramCard(
   templates: unknown, scope: string,
   values: { uei?: unknown; title?: unknown; subtitle?: unknown; status?: unknown; metaLeft?: unknown; metaRight?: unknown; benefit?: unknown; nominal?: unknown; funded?: unknown; spent?: unknown; balance?: unknown; toFund?: unknown; amountLabel?: unknown; currentAmount?: unknown; debt?: unknown },
+  programCover?: unknown,
 ) {
   const template = arrayValue(templates)
     .map(objectValue).find((item) => text(item.scope) === scope) || {};
+  const program = scope === 'loyalty-deposit' ? objectValue(programCover) : {};
+  const custom = objectValue(program.cardAppearance);
+  const usesCustom = arrayValue(custom.lines).some((item) => {
+    const row = objectValue(item);
+    const cells = objectValue(row.cells);
+    return Boolean(text(row.field) || ['left', 'center', 'right'].some((key) => text(objectValue(cells[key]).field)));
+  });
   const common = ['uei', 'title', 'subtitle', 'status', 'metaLeft', 'metaRight'];
   const specific = scope === 'loyalty-deposit' ? ['benefit', 'nominal', 'funded', 'spent', 'balance', 'toFund']
     : scope === 'loyalty-personal-account' ? ['amountLabel', 'currentAmount', 'balance', 'debt'] : [];
   const { appearance, visible } = publicCardAppearance(
-    template.appearance, new Set([...common, ...specific]),
+    usesCustom ? custom : template.appearance, new Set([...common, ...specific]),
   );
   const fields = [
     { value: 'uei', label: 'UEI', text: text(values.uei) },
@@ -211,7 +219,7 @@ function publicProgramCard(
     { value: 'subtitle', label: 'Подпись', text: text(values.subtitle) },
     { value: 'status', label: 'Статус', text: text(values.status) },
     { value: 'metaLeft', label: 'Данные слева', text: text(values.metaLeft) },
-    { value: 'metaRight', label: 'Данные справа', text: text(values.metaRight) },
+    { value: 'metaRight', label: 'Данные справа', text: text(usesCustom ? values.nominal : values.metaRight) },
     { value: 'benefit', label: 'Условие выгоды', text: text(values.benefit) },
     { value: 'nominal', label: 'Номинал программы', text: text(values.nominal) },
     { value: 'funded', label: 'Внесено клиентом', text: text(values.funded) },
@@ -225,9 +233,17 @@ function publicProgramCard(
   return {
     appearance,
     fields,
-    photo: text(template.photo),
-    photoPosition: text(template.photoPosition) || '50% 50%',
+    photo: text(program.photo ?? template.photo),
+    photoPosition: text(program.photoPosition || template.photoPosition) || '50% 50%',
   };
+}
+
+// The same three existing code parts shown on the issued card in Professional.
+function publicAssignedDepositCode(relations: Record<string, any>, person: Record<string, any>, deposit: Record<string, any>) {
+  const programCode = text(relations[`loyalty-deposit-program:${text(deposit.programId)}`]) || '0000';
+  const personCode = text(relations[`person:${text(person.key || person.id)}`]) || text(person.uei) || '0000';
+  const sequence = String(Math.max(0, Math.trunc(Number(deposit.cardSequence) || 0))).padStart(4, '0').slice(-4);
+  return `${programCode} ${personCode} ${sequence}`;
 }
 
 // This is formatting only; the nominal and balances are taken from their
@@ -511,6 +527,7 @@ export class AccountContactsService {
         status: text(row.status),
         discountPercent: activePrices.get(text(row.depositId)) || 0,
         cardProgram: objectValue(programs.get(row.programId)),
+        cardSequence: row.cardSequence,
         terms,
         visibleToPersonOverride: typeof presentation.visibleToPerson === 'boolean' ? presentation.visibleToPerson : null,
       };
@@ -574,9 +591,9 @@ export class AccountContactsService {
             benefit: text(objectValue(deposit.terms).benefit),
           },
           card: publicProgramCard(templates, 'loyalty-deposit', {
-            uei: relations[`loyalty-deposit-program:${text(deposit.programId)}`],
+            uei: publicAssignedDepositCode(relations, person, deposit),
             ...publicDepositCardValues(deposit, program),
-          }),
+          }, program),
         };
       }),
     ].filter(Boolean);
