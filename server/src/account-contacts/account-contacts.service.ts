@@ -198,7 +198,7 @@ function workplaceCard(workplace: any, profile: any = {}, discount: unknown = nu
 // values. Keep the configured cell positions and styles; never expose private Person data.
 function publicProgramCard(
   templates: unknown, scope: string,
-  values: { uei?: unknown; title?: unknown; subtitle?: unknown; status?: unknown; metaLeft?: unknown; metaRight?: unknown; benefit?: unknown; nominal?: unknown; funded?: unknown; spent?: unknown; balance?: unknown; toFund?: unknown; amountLabel?: unknown; currentAmount?: unknown; debt?: unknown },
+  values: { uei?: unknown; title?: unknown; subtitle?: unknown; status?: unknown; metaLeft?: unknown; metaRight?: unknown; personName?: unknown; benefit?: unknown; nominal?: unknown; funded?: unknown; spent?: unknown; balance?: unknown; toFund?: unknown; amountLabel?: unknown; currentAmount?: unknown; debt?: unknown },
   programCover?: unknown,
 ) {
   const template = arrayValue(templates)
@@ -211,7 +211,7 @@ function publicProgramCard(
     || (custom.gradient != null && typeof custom.gradient === 'object' && !Array.isArray(custom.gradient));
   const ownsPhoto = usesCustom || program.photo != null;
   const common = ['uei', 'title', 'subtitle', 'status', 'metaLeft', 'metaRight'];
-  const specific = scope === 'loyalty-deposit' ? ['benefit', 'nominal', 'funded', 'spent', 'balance', 'toFund']
+  const specific = scope === 'loyalty-deposit' ? ['benefit', 'nominal', 'funded', 'spent', 'balance', 'toFund', 'personName']
     : scope === 'loyalty-personal-account' ? ['amountLabel', 'currentAmount', 'balance', 'debt'] : [];
   const { appearance, visible } = publicCardAppearance(
     usesCustom ? custom : template.appearance, new Set([...common, ...specific]),
@@ -222,7 +222,8 @@ function publicProgramCard(
     { value: 'subtitle', label: 'Подпись', text: text(values.subtitle) },
     { value: 'status', label: 'Статус', text: text(values.status) },
     { value: 'metaLeft', label: 'Данные слева', text: text(values.metaLeft) },
-    { value: 'metaRight', label: 'Данные справа', text: text(usesCustom ? values.nominal : values.metaRight) },
+    { value: 'metaRight', label: 'Данные справа', text: text(scope === 'loyalty-deposit' ? values.nominal : values.metaRight) },
+    { value: 'personName', label: 'Имя клиента', text: text(values.personName) },
     { value: 'benefit', label: 'Условие выгоды', text: text(values.benefit) },
     { value: 'nominal', label: 'Номинал программы', text: text(values.nominal) },
     { value: 'funded', label: 'Внесено клиентом', text: text(values.funded) },
@@ -537,7 +538,7 @@ export class AccountContactsService {
     }).then((row) => objectValue(row?.data).cardAppearanceTemplates);
     const [personalAccount, deposits, ueiState] = await Promise.all([
       this.personalAccounts.endUserSummary(tenantId, personKey).catch(() => null),
-      this.visibleDepositSummaries(tenantId, personKey).catch(() => []),
+      this.visibleDepositSummaries(tenantId, personKey),
       this.prisma.ueiState.findUnique({
         where: { tenantId }, select: { data: true },
       }),
@@ -582,6 +583,7 @@ export class AccountContactsService {
           },
           card: publicProgramCard(templates, 'loyalty-deposit', {
             uei: publicAssignedDepositCode(relations, person, deposit),
+            personName: [text(person.name), text(person.surname)].filter(Boolean).join(' '),
             ...publicDepositCardValues(deposit, program),
           }, program),
         };

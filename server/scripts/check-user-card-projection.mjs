@@ -22,7 +22,7 @@ const { publicContactCard, publicProgramCard, publicAssignedDepositCode } = runI
 );
 const plain = x => JSON.parse(JSON.stringify(x));
 const scope = 'loyalty-deposit';
-const values = { uei: '0025 1156 0012', title: 'Карта', nominal: '30000 ₽', funded: '15000 ₽', metaRight: '15000 ₽', personPhone: 'PRIVATE' };
+const values = { uei: '0025 1156 0012', title: 'Карта', nominal: '30000 ₽', funded: '15000 ₽', metaRight: '15000 ₽', personName: 'Имя Клиента', personPhone: 'PRIVATE' };
 const template = [{
   scope,
   appearance: { lines: [{ field: 'title', zone: 'right' }, { field: 'metaRight' }] },
@@ -37,15 +37,15 @@ for (const appearance of [{ lines: [] }, { gradient: { from: '#112233' } }, { li
   assert.equal(card.photoPosition, '50% 50%');
 }
 const authored = plain(publicProgramCard(template, scope, values, {
-  cardAppearance: { lines: [{ field: 'uei' }, { field: 'funded' }, { field: 'personPhone' }, { field: 'metaRight' }] },
+  cardAppearance: { lines: [{ field: 'uei' }, { field: 'funded' }, { field: 'personPhone' }, { field: 'metaRight' }, { field: 'personName' }] },
   photo: '/own.jpg', photoPosition: '20% 60%',
 }));
-assert.deepEqual(authored.fields.map(x => [x.value, x.text]), [['uei', values.uei], ['metaRight', values.nominal], ['funded', values.funded]]);
+assert.deepEqual(authored.fields.map(x => [x.value, x.text]), [['uei', values.uei], ['metaRight', values.nominal], ['personName', values.personName], ['funded', values.funded]]);
 assert.equal(authored.appearance.lines[2].field, '');
 assert.equal(authored.photo, '/own.jpg');
 assert.equal(authored.photoPosition, '20% 60%');
 const legacy = plain(publicProgramCard(template, scope, values, { cardAppearance: {} }));
-assert.deepEqual(legacy.fields.map(x => [x.value, x.text]), [['title', values.title], ['metaRight', values.funded]]);
+assert.deepEqual(legacy.fields.map(x => [x.value, x.text]), [['title', values.title], ['metaRight', values.nominal]]);
 assert.equal(legacy.photo, '/template.jpg');
 assert.equal(legacy.photoPosition, '30% 70%');
 assert.equal(publicProgramCard(template, scope, values, { photo: '' }).photo, '');
