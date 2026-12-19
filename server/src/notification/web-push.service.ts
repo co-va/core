@@ -274,6 +274,10 @@ export class WebPushService {
         AND d."notificationId" = ${notificationId}
         AND d."channel" = 'PUSH'
         AND d."status" = 'created'
+        AND NOT EXISTS (
+          SELECT 1 FROM "ContactNotificationOptOut" o
+          WHERE o."tenantId" = d."tenantId" AND o."accountId" = s."accountId" AND o."channel" = 'PUSH'
+        )
       ORDER BY d."createdAt" ASC, d."id" ASC
     `;
 

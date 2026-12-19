@@ -377,6 +377,13 @@ export class NotificationService {
   ) {
     const purpose = normalizeMessagePurpose(purposeValue);
     if (!purpose) return false;
+    if (channel === 'PUSH' || channel === 'EMAIL') {
+      const optOut = await this.prisma.contactNotificationOptOut.findUnique({
+        where: { tenantId_accountId_channel: { tenantId, accountId: identity.accountId, channel } },
+        select: { channel: true },
+      });
+      if (optOut) return false;
+    }
     if (purpose !== 'MARKETING') return true;
     if (channel === 'PUSH') return false;
     const recipient = this.recipientForChannel(identity, channel);

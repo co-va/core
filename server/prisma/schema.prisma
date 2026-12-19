@@ -57,6 +57,7 @@ model Tenant {
   bookingPublicRoutes      BookingPublicRoute[]
   createdAccounts          Account[]                  @relation("AccountCreatedViaTenant")
   accountLinks             AccountTenantLink[]
+  notificationChannelOptOuts ContactNotificationOptOut[]
   bookingRequests          BookingRequest[]
   people                   Person[]
   contactImportBatches     ContactImportBatch[]
@@ -268,6 +269,7 @@ model Account {
   createdViaTenant Tenant?             @relation("AccountCreatedViaTenant", fields: [createdViaTenantId], references: [id], onDelete: SetNull)
   contacts            AccountContact[]
   tenantLinks         AccountTenantLink[]
+  notificationChannelOptOuts ContactNotificationOptOut[]
   requests            BookingRequest[]
   journalHiddenRecords AccountJournalHiddenRecord[]
   calendarConnections AccountCalendarConnection[]
@@ -365,6 +367,18 @@ model AccountCalendarItemLink {
   @@unique([bindingId, externalId])
   @@unique([connectionId, localType, localId])
   @@index([connectionId, localType])
+}
+
+model ContactNotificationOptOut {
+  tenantId  String
+  accountId String
+  channel   String
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, accountId, channel])
+  @@index([accountId])
 }
 
 model AccountTenantLink {
