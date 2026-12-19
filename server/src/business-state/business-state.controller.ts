@@ -192,6 +192,11 @@ export class BusinessStateController {
     return this.businessState.updateUEI(request.auth!.tenantId, body, request.auth!);
   }
 
+  @Get('records/:recordId/consumables')
+  async viewRecordGroupPrices(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string) {
+    return this.businessState.viewRecordGroupPrices(request.auth!.tenantId, recordId);
+  }
+
   @Put('records/:recordId/consumables')
   async saveRecordConsumables(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string, @Body() body: unknown) {
     return this.businessState.saveRecordConsumables(request.auth!.tenantId, recordId, body);

@@ -16,7 +16,7 @@ export function requestedRecipeItems(input:unknown) {
 /** Authenticate the planner by fetching its fixed HTTPS address directly.
  * A browser cannot provide a precomputed plan. Never forward a user token
  * or accept a redirect; no shared hosting secrets are required. */
-export async function planProfessionalStock(intent:'save'|'post'|'delete',facts:Facts,input?:unknown) {
+export async function planProfessionalStock(intent:'save'|'post'|'delete'|'group-prices',facts:Facts,input?:unknown) {
   const events=facts.events.map(e=>({type:obj(e).type,at:obj(e).at}));
   const {personKey:_,workplaceId:__,...record}=facts.record;
   let response:Response;
