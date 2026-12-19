@@ -242,9 +242,13 @@ function publicProgramCard(
 
 // The same three existing code parts shown on the issued card in Professional.
 function publicAssignedDepositCode(relations: Record<string, any>, person: Record<string, any>, deposit: Record<string, any>) {
-  const programCode = text(relations[`loyalty-deposit-program:${text(deposit.programId)}`]) || '0000';
-  const personCode = text(relations[`person:${text(person.key || person.id)}`]) || text(person.uei) || '0000';
-  const sequence = String(Math.max(0, Math.trunc(Number(deposit.cardSequence) || 0))).padStart(4, '0').slice(-4);
+  const programCode = text(relations[`loyalty-deposit-program:${text(deposit.programId)}`]);
+  const personCode = text(relations[`person:${text(person.key || person.id)}`]) || text(person.uei);
+  const number = Number(deposit.cardSequence);
+  // A legacy or not-yet-issued card may have only the existing program code.
+  // Never substitute invented fragments for an absent Person code or issuance.
+  if (!programCode || !personCode || !Number.isSafeInteger(number) || number <= 0) return programCode;
+  const sequence = String(number).padStart(4, '0').slice(-4);
   return `${programCode} ${personCode} ${sequence}`;
 }
 
