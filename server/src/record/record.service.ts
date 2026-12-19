@@ -497,7 +497,7 @@ export class RecordService {
       .filter((item) => item.workplaceId && item.date && item.from && item.to);
   }
 
-  private projectLifecycle(record: JsonObject, events: JsonObject[]) {
+  projectLifecycle(record: JsonObject, events: JsonObject[]) {
     let status = ['Отменил','Удалена'].includes(text(record.historicalAction)) ? 'cancelled' : 'active';
     let confirmed = false;
     let attendance = text(record.historicalVisit)==='Пришёл' ? 'arrived'
@@ -558,6 +558,7 @@ export class RecordService {
       byRecord.set(row.recordId, list);
     }
 
+    let publicProfiles: Array<{ id: string; platformAccountId: string; name: string; surname: string }> | undefined;
     const result: JsonObject[] = [];
     for (const row of rows) {
       const record = objectValue(row.data);
@@ -606,8 +607,28 @@ export class RecordService {
           )
         : storedSettlement;
       const payment = await this.finance.recordSettlementPaymentState(tenantId, text(record.id), settlement);
+      // Resolve only the saved creator's public name in this tenant, after the
+      // Account ownership match. An attendee or a tenant owner is not a fallback.
+      const creator = objectValue(record.createdBy);
+      const role = text(creator.role || creator.kind || creator.type).toLowerCase();
+      const profileId = text(creator.profileId);
+      const platformAccountId = text(creator.platformAccountId || creator.accountId);
+      let creatorName = '';
+      if ((profileId || platformAccountId) && (
+        ['administrator', 'admin', 'professional', 'profile', 'owner', 'staff', 'employee', 'member'].includes(role)
+        || (!role && text(record.source) === 'journal')
+      )) {
+        publicProfiles ??= await this.prisma.profile.findMany({
+          where: { tenantId },
+          select: { id: true, platformAccountId: true, name: true, surname: true },
+        });
+        const profile = publicProfiles.find((item) =>
+          platformAccountId ? item.platformAccountId === platformAccountId : item.id === profileId);
+        if (profile) creatorName = [profile.name, profile.surname].filter(Boolean).join(' ').trim();
+      }
       result.push({
         ...record,
+        ...(creatorName ? { createdBy: { ...creator, displayName: creatorName } } : {}),
         ...lifecycle,
         finance: settlement,
         payment,

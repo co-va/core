@@ -211,6 +211,52 @@ export class WebPushService {
     await this.prisma.$executeRaw`DELETE FROM "WebPushSubscription" WHERE "endpoint" = ${endpoint}`;
   }
 
+  async dispatchPersonalReminder(accountId: string, reminder: {
+    id: string; title: string; body: string; entityType: 'event' | 'note' | 'record'; entityId: string; tenantId?: string;
+  }) {
+    if (!this.vapid().enabled) return;
+    this.configureSender();
+    const rows = await this.prisma.$queryRaw<Array<{ endpoint: string; p256dh: string; auth: string }>>`
+      SELECT "endpoint", "p256dh", "auth"
+      FROM "WebPushSubscription"
+      WHERE "accountId" = ${accountId}
+    `;
+    const base = text(process.env.ACCOUNT_APP_URL);
+    let url = '/';
+    try {
+      if (base) {
+        const target = new URL(base);
+        target.search = '';
+        target.hash = '';
+        url = target.toString();
+      }
+    } catch { /* Relative root remains a safe fallback. */ }
+    const payload = JSON.stringify({
+      notificationId: reminder.id,
+      title: reminder.title,
+      body: reminder.body,
+      type: 'personal.' + reminder.entityType + '.reminder',
+      entityType: reminder.entityType,
+      entityId: reminder.entityId,
+      ...(reminder.tenantId ? { tenantId: reminder.tenantId } : {}),
+      tag: reminder.id,
+      url,
+    });
+    for (const row of rows) {
+      try {
+        await webpush.sendNotification({
+          endpoint: row.endpoint,
+          keys: { p256dh: row.p256dh, auth: row.auth },
+        }, payload, { TTL: 900, urgency: 'normal' });
+      } catch (error) {
+        const statusCode = Number((error as { statusCode?: unknown })?.statusCode || 0);
+        if (statusCode === 404 || statusCode === 410) {
+          await this.prisma.$executeRaw`DELETE FROM "WebPushSubscription" WHERE "accountId" = ${accountId} AND "endpoint" = ${row.endpoint}`;
+        }
+      }
+    }
+  }
+
   async dispatchNotification(tenantId: string, notificationId: string) {
     if (!this.vapid().enabled) return { sent: 0, failed: 0 };
     this.configureSender();

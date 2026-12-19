@@ -1,0 +1,39 @@
+name: User Reminders Isolated
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  isolated-reminder-delivery:
+    if: startsWith(github.head_ref, 'release/user-reminders-records-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install and build Core
+        run: |
+          npm install --prefix server
+          npm run prisma:generate --prefix server
+          npm run build --prefix server
+      - name: Test reminders on isolated PostgreSQL with fake delivery
+        env:
+          DATABASE_URL: postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml up -d db
+          trap 'docker compose -f docker-compose.staging.yml down -v' EXIT
+          for attempt in $(seq 1 30); do
+            if docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          (cd server && npx prisma migrate deploy)
+          node server/scripts/check-user-reminder-isolated.mjs

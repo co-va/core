@@ -47,6 +47,16 @@ export class AccountApiUnreadController extends AccountUnreadRoutes {
     return this.unread.deletedRecordHistory(request.accountAuth!.accountId);
   }
 
+  @Get('personal-reminders')
+  personalReminders(@Req() request: AccountRequest) {
+    return this.unread.personalReminders(request.accountAuth!.accountId);
+  }
+
+  @Post('personal-reminders/seen')
+  markPersonalRemindersSeen(@Req() request: AccountRequest, @Body() body: { ids?: unknown }) {
+    return this.unread.markPersonalRemindersSeen(request.accountAuth!.accountId, body?.ids);
+  }
+
   @Get('journal-hidden-records')
   journalHiddenRecords(@Req() request: AccountRequest) {
     return this.unread.journalHiddenRecords(request.accountAuth!.accountId);
