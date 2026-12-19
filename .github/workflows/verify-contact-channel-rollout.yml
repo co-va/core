@@ -1,0 +1,31 @@
+name: Verify contact notification rollout
+on:
+  push:
+    branches: [verify/contact-channel-rollout-20261219]
+permissions:
+  contents: read
+jobs:
+  verify-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Confirm Core exposes the new authenticated settings route to User Preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          api=https://api.va-tools.ru
+          preview=https://user-volokovykh.msk1.amvera.tech
+          for i in $(seq 1 11); do
+            code="$(curl -sS -m 8 -D /tmp/contact-release-headers -o /tmp/contact-release-body -w '%{http_code}' -H "Origin: ${preview}" "${api}/account/contacts/release-probe/notification-channels")" || code=000
+            echo "Contact notification route (no credentials) on attempt $i: $code"
+            preflight="$(curl -sS -m 8 -D /tmp/contact-preflight -o /dev/null -w '%{http_code}' -X OPTIONS -H "Origin: ${preview}" -H 'Access-Control-Request-Method: PUT' -H 'Access-Control-Request-Headers: authorization,content-type' "${api}/account/contacts/release-probe/notification-channels/EMAIL")" || preflight=000
+            if [[ "$code" == "401" || "$code" == "403" ]] && [[ "$preflight" == "200" || "$preflight" == "204" ]] && grep -iqF "access-control-allow-origin: ${preview}" /tmp/contact-release-headers && grep -iqE '^access-control-allow-methods:.*PUT' /tmp/contact-preflight; then
+              curl -fsS -m 8 "${api}/health" -o /tmp/contact-health
+              node -e "const h=JSON.parse(require('node:fs').readFileSync('/tmp/contact-health','utf8')); if(h.status!=='ok'||h.database!=='ok')process.exit(1);"
+              echo 'Production Core authenticated contact route, Preview CORS, and database health verified. No settings changed and no messages sent.'
+              exit 0
+            fi
+            sleep 15
+          done
+          echo 'The new route and Preview CORS could not yet be verified.'
+          exit 1
