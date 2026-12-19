@@ -725,6 +725,7 @@ export class AccountContactsService {
     const confirmedPhone = account.contacts.some((item) => item.type === 'PHONE' && canonicalPhone(item.value) === phone)
       ? phone : '';
     const rawPhone = confirmedPhone ? text(account.phone) : '';
+    const domesticPhone = /^7\d{10}$/.test(confirmedPhone) ? `8${confirmedPhone.slice(1)}` : confirmedPhone;
     // Recover only the workspace key from the existing record history. This does
     // not restore a booking or return the deleted snapshot to User.
     const rows = await this.prisma.$queryRaw<Array<{ workplaceKey: string }>>`
@@ -755,7 +756,7 @@ export class AccountContactsService {
                 (${personKey} <> '' AND COALESCE(NULLIF(participant->>'key', ''), participant->>'id') = ${personKey})
                 OR (${confirmedPhone} <> '' AND participant->>'phone' IN (
                   ${rawPhone}, ${confirmedPhone}, '+' || ${confirmedPhone},
-                  '8' || substring(${confirmedPhone}::text FROM 2)
+                  ${domesticPhone}
                 ))
               )
             )
