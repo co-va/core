@@ -113,6 +113,15 @@ export async function deletePersonChainInTx(
   }
   await tx.note.deleteMany({ where: { ...tenant, targetType: 'person', targetId: { in: keys } } });
   await tx.contactImportRow.deleteMany({ where: { ...tenant, personKey: { in: keys } } });
+  // An old import fact must not recreate this customer or expose its source data.
+  await tx.dataTransferFact.deleteMany({ where: { ...tenant, OR: [
+    { domain: 'people', targetId: { in: keys } },
+    { domain: 'records', targetId: { in: recordIds } },
+    { domain: 'deposits', targetId: { in: depositIds } },
+    { domain: { in: ['payments', 'finance', 'accounts'] }, targetId: { in: [...operationIds] } },
+  ] } });
+  await tx.$executeRaw`DELETE FROM "Notification" WHERE "tenantId"=${tenantId} AND "entityType"='person'
+    AND "entityId" IN (${Prisma.join(keys)})`;
 
   const uei = await tx.ueiState.findUnique({ where: tenant });
   if (uei) {
