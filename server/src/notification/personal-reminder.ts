@@ -14,6 +14,8 @@ export type PersonalReminder = {
   enabled: boolean;
   offsetsMinutes: number[];
   annual: boolean;
+  disabledOffsetsMinutes?: number[];
+  date?: string;
   time?: string;
   timeZone: string;
 };
@@ -38,10 +40,18 @@ function readPersonalReminder(value: unknown, kind: PersonalReminderKind): Perso
   const offsets = Array.isArray(input.offsetsMinutes) ? input.offsetsMinutes : (kind === 'note' ? [0] : DEFAULT_OFFSETS);
   const offsetsMinutes = [...new Set(offsets.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= MAX_OFFSET))]
     .sort((a, b) => b - a).slice(0, 10);
+  const disabledOffsetsMinutes = Array.isArray(input.disabledOffsetsMinutes)
+    ? [...new Set(input.disabledOffsetsMinutes.filter((n): n is number => typeof n === 'number' && offsetsMinutes.includes(n)))]
+    : [];
+  const date = kind !== 'record' && typeof input.date === 'string' && calendarDate(input.date) ? input.date : undefined;
   const time = typeof input.time === 'string' && TIME.test(input.time) ? input.time : undefined;
   let timeZone = typeof input.timeZone === 'string' ? input.timeZone : DEFAULT_ZONE;
   try { new Intl.DateTimeFormat('en', { timeZone }); } catch { timeZone = DEFAULT_ZONE; }
-  return { enabled, offsetsMinutes, annual: input.annual === true, ...(time ? { time } : {}), timeZone };
+  return {
+    enabled, offsetsMinutes, annual: kind !== 'record' && input.annual === true,
+    ...(disabledOffsetsMinutes.length ? { disabledOffsetsMinutes } : {}),
+    ...(date ? { date } : {}), ...(time ? { time } : {}), timeZone,
+  };
 }
 
 export function personalReminderPayload(context: unknown, kind: PersonalReminderKind) {
@@ -60,6 +70,7 @@ export function savePersonalReminder(
   const reminder = readPersonalReminder(value, kind);
   if (raw.enabled != null && typeof raw.enabled !== 'boolean'
     || raw.annual != null && typeof raw.annual !== 'boolean'
+    || raw.date != null && raw.date !== '' && !reminder.date
     || raw.time != null && raw.time !== '' && !reminder.time
     || raw.timeZone != null && raw.timeZone !== reminder.timeZone) {
     throw new BadRequestException('Некорректная настройка напоминания');
@@ -68,8 +79,20 @@ export function savePersonalReminder(
     || raw.offsetsMinutes.length !== reminder.offsetsMinutes.length)) {
     throw new BadRequestException('Укажите до десяти разных интервалов напоминания');
   }
-  if (reminder.enabled && (!calendarDate(date) || !TIME.test(reminder.time || from) || !reminder.offsetsMinutes.length)) {
-    throw new BadRequestException('Для напоминания укажите дату, время и хотя бы один интервал');
+  if (raw.disabledOffsetsMinutes != null && (!Array.isArray(raw.disabledOffsetsMinutes)
+    || raw.disabledOffsetsMinutes.length !== (reminder.disabledOffsetsMinutes || []).length)) {
+    throw new BadRequestException('Отключить можно только добавленные интервалы.');
+  }
+  if (reminder.enabled) {
+    const active = reminder.offsetsMinutes.filter((minutes) => !reminder.disabledOffsetsMinutes?.includes(minutes));
+    if (!active.length) throw new BadRequestException('Оставь хотя бы одно включённое напоминание.');
+    if (reminder.date && !reminder.time) throw new BadRequestException('Укажи время напоминания.');
+    for (const offset of active) {
+      const anchor = reminderAnchor(reminder, date, from, offset);
+      if (!calendarDate(anchor.date) || !TIME.test(anchor.time)) {
+        throw new BadRequestException('Укажи дату и время напоминания.');
+      }
+    }
   }
   return { ...source, scope: 'account', reminder };
 }
@@ -103,26 +126,35 @@ export type PersonalReminderItem = {
   context: unknown;
 };
 
+function reminderAnchor(reminder: PersonalReminder, entityDate: string, entityTime: string, offset: number) {
+  if (!reminder.date || reminder.annual || offset === 0 || !calendarDate(entityDate) || !TIME.test(entityTime)) {
+    return { date: reminder.date || entityDate, time: reminder.time || entityTime };
+  }
+  return { date: entityDate, time: entityTime };
+}
+
 export function duePersonalReminders(item: PersonalReminderItem, kind: PersonalReminderKind, now: Date) {
   const reminder = personalReminderPayload(item.context, kind);
-  const original = calendarDate(item.date);
-  const time = reminder.time || item.from;
-  if (!reminder.enabled || !original || !TIME.test(time)) return [];
+  if (!reminder.enabled) return [];
   const currentYear = now.getUTCFullYear();
-  const dates = reminder.annual
-    ? [currentYear - 1, currentYear, currentYear + 1, currentYear + 2]
-      .filter(year => year >= original.year)
-      .map(year => String(year) + item.date.slice(4))
-    : [item.date];
   const due: Array<{ date: string; time: string; occurrenceAt: Date; scheduledFor: Date; offsetMinutes: number }> = [];
-  for (const date of dates) {
-    const occurrence = personalReminderInstant(date, time, reminder.timeZone);
-    if (occurrence == null) continue;
-    for (const offsetMinutes of reminder.offsetsMinutes) {
+  for (const offsetMinutes of reminder.offsetsMinutes) {
+    if (reminder.disabledOffsetsMinutes?.includes(offsetMinutes)) continue;
+    const anchor = reminderAnchor(reminder, item.date, item.from, offsetMinutes);
+    const original = calendarDate(anchor.date);
+    if (!original || !TIME.test(anchor.time)) continue;
+    const dates = reminder.annual
+      ? [currentYear - 1, currentYear, currentYear + 1, currentYear + 2]
+        .filter(year => year >= original.year)
+        .map(year => String(year) + anchor.date.slice(4))
+      : [anchor.date];
+    for (const date of dates) {
+      const occurrence = personalReminderInstant(date, anchor.time, reminder.timeZone);
+      if (occurrence == null) continue;
       const scheduled = occurrence - offsetMinutes * MINUTE_MS;
       const age = now.getTime() - scheduled;
       if (age >= 0 && age <= GRACE_MS && (offsetMinutes === 0 || occurrence > now.getTime())) {
-        due.push({ date, time, occurrenceAt: new Date(occurrence), scheduledFor: new Date(scheduled), offsetMinutes });
+        due.push({ date, time: anchor.time, occurrenceAt: new Date(occurrence), scheduledFor: new Date(scheduled), offsetMinutes });
       }
     }
   }

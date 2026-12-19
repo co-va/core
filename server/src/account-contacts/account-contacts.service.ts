@@ -819,8 +819,8 @@ export class AccountContactsService {
 
   async personalRecordReminder(accountId: string, tenantId: string, recordId: string) {
     const target = await this.personalRecordReminderTarget(accountId, tenantId, recordId);
-    const rows = await this.prisma.$queryRaw<Array<{ enabled: boolean; offsetsMinutes: unknown }>>`
-      SELECT "enabled", "offsetsMinutes" FROM "AccountPersonalRecordReminder"
+    const rows = await this.prisma.$queryRaw<Array<{ enabled: boolean; offsetsMinutes: unknown; disabledOffsetsMinutes: unknown }>>`
+      SELECT "enabled", "offsetsMinutes", "disabledOffsetsMinutes" FROM "AccountPersonalRecordReminder"
       WHERE "accountId" = ${accountId} AND "tenantId" = ${target.tenantId} AND "recordId" = ${target.recordId}
     `;
     return {
@@ -836,13 +836,16 @@ export class AccountContactsService {
     const canEdit = target.active && target.starts != null && target.starts > Date.now();
     if (source.enabled && !canEdit) throw new BadRequestException('Напоминание доступно только до начала визита');
     const reminder = savePersonalReminder({
-      enabled: source.enabled, offsetsMinutes: source.offsetsMinutes, annual: false, timeZone: target.timeZone,
+      enabled: source.enabled, offsetsMinutes: source.offsetsMinutes, disabledOffsetsMinutes: source.disabledOffsetsMinutes,
+      annual: false, timeZone: target.timeZone,
     }, {}, null, 'record', target.date, target.from).reminder;
     await this.prisma.$executeRaw`
-      INSERT INTO "AccountPersonalRecordReminder" ("id", "accountId", "tenantId", "recordId", "enabled", "offsetsMinutes")
-      VALUES (${randomUUID()}, ${accountId}, ${target.tenantId}, ${target.recordId}, ${reminder.enabled}, ${JSON.stringify(reminder.offsetsMinutes)}::jsonb)
+      INSERT INTO "AccountPersonalRecordReminder" ("id", "accountId", "tenantId", "recordId", "enabled", "offsetsMinutes", "disabledOffsetsMinutes")
+      VALUES (${randomUUID()}, ${accountId}, ${target.tenantId}, ${target.recordId}, ${reminder.enabled},
+              ${JSON.stringify(reminder.offsetsMinutes)}::jsonb, ${JSON.stringify(reminder.disabledOffsetsMinutes || [])}::jsonb)
       ON CONFLICT ("accountId", "tenantId", "recordId") DO UPDATE SET
-        "enabled" = EXCLUDED."enabled", "offsetsMinutes" = EXCLUDED."offsetsMinutes", "updatedAt" = CURRENT_TIMESTAMP
+        "enabled" = EXCLUDED."enabled", "offsetsMinutes" = EXCLUDED."offsetsMinutes",
+        "disabledOffsetsMinutes" = EXCLUDED."disabledOffsetsMinutes", "updatedAt" = CURRENT_TIMESTAMP
     `;
     return { reminder, canEdit };
   }

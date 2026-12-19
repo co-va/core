@@ -13,6 +13,7 @@ type Candidate = {
   tenantId: string;
   recordId: string;
   offsetsMinutes: number[];
+  disabledOffsetsMinutes: number[];
   changeStamp: string;
   date: string;
   from: string;
@@ -49,7 +50,7 @@ export class AccountRecordReminderWorker implements OnModuleInit, OnModuleDestro
       id: candidate.recordId,
       date: candidate.date.slice(0, 10),
       from: candidate.from.slice(0, 5),
-      context: { reminder: { enabled: true, offsetsMinutes: candidate.offsetsMinutes, timeZone: candidate.timeZone } },
+      context: { reminder: { enabled: true, offsetsMinutes: candidate.offsetsMinutes, disabledOffsetsMinutes: candidate.disabledOffsetsMinutes, timeZone: candidate.timeZone } },
     }, 'record', now);
   }
 
@@ -61,7 +62,7 @@ export class AccountRecordReminderWorker implements OnModuleInit, OnModuleDestro
       let after = '';
       for (;;) {
         const rows = await this.prisma.$queryRaw<Candidate[]>`
-          SELECT s."id", s."accountId", s."tenantId", s."recordId", s."offsetsMinutes", s."updatedAt"::text AS "changeStamp",
+          SELECT s."id", s."accountId", s."tenantId", s."recordId", s."offsetsMinutes", s."disabledOffsetsMinutes", s."updatedAt"::text AS "changeStamp",
             r."data"->>'date' AS "date", COALESCE(r."data"->>'from', '') AS "from", w."timeZone"
           FROM "AccountPersonalRecordReminder" s
           INNER JOIN "BusinessRecord" r ON r."tenantId" = s."tenantId" AND r."recordId" = s."recordId"

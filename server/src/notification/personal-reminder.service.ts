@@ -45,7 +45,11 @@ export class PersonalReminderService implements OnModuleInit, OnModuleDestroy {
       WHERE e."ownerType" = 'account' AND e."tenantId" IS NULL
         AND e."id" > ${after}
         AND (${enabled})
-        AND (e."date" BETWEEN ${from} AND ${to} OR e."context"->'reminder'->>'annual' = 'true')
+        AND (
+          e."date" BETWEEN ${from} AND ${to}
+          OR (e."context"->'reminder'->>'date') BETWEEN ${from} AND ${to}
+          OR e."context"->'reminder'->>'annual' = 'true'
+        )
       ORDER BY e."id"
       LIMIT ${PAGE_SIZE}
     `;
