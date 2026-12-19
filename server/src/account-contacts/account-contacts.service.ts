@@ -873,6 +873,30 @@ export class AccountContactsService {
     return this.deposits.get(context.tenantId, depositId);
   }
 
+  async notificationChannels(accountId: string, tenantIdValue: unknown) {
+    const { tenantId } = await this.contactContext(accountId, tenantIdValue);
+    const rows = await this.prisma.contactNotificationOptOut.findMany({
+      where: { accountId, tenantId },
+      select: { channel: true },
+    });
+    const disabled = new Set(rows.map(({ channel }) => channel));
+    return { push: !disabled.has('PUSH'), email: !disabled.has('EMAIL') };
+  }
+
+  async setNotificationChannel(accountId: string, tenantIdValue: unknown, channel: string, enabled: unknown) {
+    if ((channel !== 'PUSH' && channel !== 'EMAIL') || typeof enabled !== 'boolean') {
+      throw new BadRequestException('Укажите канал Push или Email и состояние уведомлений');
+    }
+    const { tenantId } = await this.contactContext(accountId, tenantIdValue);
+    const scope = { tenantId, accountId, channel };
+    if (enabled) {
+      await this.prisma.contactNotificationOptOut.deleteMany({ where: scope });
+    } else {
+      await this.prisma.contactNotificationOptOut.createMany({ data: [scope], skipDuplicates: true });
+    }
+    return { enabled };
+  }
+
   async consentState(accountId: string, tenantIdValue: unknown) {
     const tenantId = text(tenantIdValue);
     if (!tenantId) throw new BadRequestException('Контакт не выбран');
