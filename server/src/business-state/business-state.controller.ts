@@ -187,6 +187,11 @@ export class BusinessStateController {
     return this.businessState.deletePerson(request.auth!.tenantId, key, request.auth!);
   }
 
+  @Delete('people/:key/chain')
+  deletePersonChain(@Req() request: AuthenticatedRequest, @Param('key') key: string) {
+    return this.businessState.deletePersonChain(request.auth!.tenantId, key, request.auth!);
+  }
+
   @Put('uei')
   updateUEI(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     return this.businessState.updateUEI(request.auth!.tenantId, body, request.auth!);

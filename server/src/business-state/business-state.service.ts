@@ -1,5 +1,6 @@
 // Core checks imported contact identity; deposit discount conflicts use Professional policy.
 import { deleteRecordRowsInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
+import { deletePersonChainInTx } from './person-deletion';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { normalizeUEI as normalizeUEIValue } from '../../../core/uei-format.js';
 import { normalizePhone } from '../../../core/phone/index.js';
@@ -365,6 +366,15 @@ export class BusinessStateService {
     const result = await withTenantHistoryActor(this.prisma, actor,
       tx => tx.person.deleteMany({ where: { tenantId, key: normalizedKey } }));
     return { deleted: result.count };
+  }
+
+  async deletePersonChain(tenantId: string, key: string, actor: { platformAccountId: string; role: string }) {
+    const id = text(key);
+    if (!id) throw new BadRequestException('Клиент не выбран');
+    return this.prisma.$transaction(async tx => {
+      await setRecordHistoryActorInTx(tx, actor);
+      return deletePersonChainInTx(tx, tenantId, id, recordId => this.records.releaseRecordSalesInTx(tx, tenantId, recordId));
+    }, { isolationLevel: 'Serializable', timeout: 60000 });
   }
 
   async updateUEI(tenantId: string, body: unknown, actor?: HistoryActor) {
