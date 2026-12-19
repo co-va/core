@@ -134,9 +134,16 @@ assert.deepEqual(plain(initializedAccountViews[0].where),{tenantId:'tenant',upda
 assert.deepEqual(initializedAccountViews[0].data.data.wallets,[savedWallet]);
 const displayAccount = plain(publicProgramCard(accountMixedViews,'loyalty-personal-account',{title:'Name',currentAmount:'13400 ₽'}));
 assert.deepEqual(displayAccount.fields.map(x=>x.text),['Name','13400 ₽']);
-accountMixedViews = [{scope:'loyalty-personal-account',appearance:{lines:[]}}];
+// A legacy palette alone is not the card Professional displays. Keep its saved
+// photo and use the exact populated layout Professional supplies.
+accountMixedViews = [{scope:'loyalty-personal-account',appearance:{lines:[],gradient:{from:'#112233'}},photo:'/original.jpg',photoPosition:'30% 70%'}];
+await initialize.call({prisma:accountDb},'tenant','owner',{personalAccount:accountProjectedView});
+assert.equal(initializedAccountViews.length,2);
+assert.equal(accountMixedViews[0].photo,'/original.jpg');
+assert.equal(accountMixedViews[0].photoPosition,'30% 70%');
+assert.deepEqual(accountMixedViews[0].appearance,accountProjectedView);
 await initialize.call({prisma:accountDb},'tenant','owner',{personalAccount:layout});
-assert.equal(initializedAccountViews.length,1,'An intentionally blank personal account view must not be overwritten');
+assert.equal(initializedAccountViews.length,2,'A configured personal account view must not be overwritten');
 console.log('PASS existing Professional Personal Account card is saved once without recreating its data');
 
 const recordAuthor = readFileSync(new URL('../src/record/record.service.ts', import.meta.url), 'utf8');
