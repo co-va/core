@@ -41,3 +41,16 @@ assert.match(history, /procedures,/);
 assert.doesNotMatch(history, /FROM "DeletedRecordSnapshot"/);
 
 console.log('PASS: canonical Record deletion history retains full OLD record, actor and actual time without duplicate storage');
+
+const debtCleanup = read('server/prisma/migrations/20261220014500_purge_permanently_deleted_record_debt/migration.sql');
+assert.match(debtCleanup, /AFTER DELETE ON "BusinessRecord"/);
+assert.doesNotMatch(debtCleanup, /AFTER UPDATE ON "BusinessRecord"/);
+assert.match(debtCleanup, /DELETE FROM "LoyaltyPersonalAccountDebt"\s+WHERE "tenantId" = OLD\."tenantId"\s+AND "sourceType" = 'record'\s+AND "sourceId" = OLD\."recordId"/);
+assert.match(debtCleanup, /live\."tenantId" = debt\."tenantId"/);
+assert.match(debtCleanup, /live\."recordId" = debt\."sourceId"/);
+assert.match(debtCleanup, /h\."tenantId" = debt\."tenantId"/);
+assert.match(debtCleanup, /h\."recordId" = debt\."sourceId"/);
+assert.match(debtCleanup, /h\."eventType" = 'delete'/);
+assert.match(debtCleanup, /h\."recordedAt" >= debt\."createdAt"/);
+assert.doesNotMatch(debtCleanup, /DELETE FROM "(?:BusinessHistoryEvent|Notification|FinanceOperation|LoyaltyDepositInstance)"/);
+console.log('PASS: hard deletion removes exact visit debt and repairs only provably deleted visits');
