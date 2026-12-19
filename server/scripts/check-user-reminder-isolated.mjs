@@ -97,7 +97,7 @@ try {
     tenantId: tenant.id, eventId: 'cancel-marker', recordId: removed.recordId,
     data: { type: 'cancelled', at: at.toISOString() },
   } });
-  await db.record.update({ where: { id: moved.id }, data: { data: { ...moved.data, from: '19:00' } } });
+  await db.record.update({ where: { id: moved.id }, data: { data: { ...moved.data, from: '20:00', to: '21:00' } } });
 
   const visits = new AccountRecordReminderWorker(db, contacts, fakePush);
   await visits.scan(reminderClock);
