@@ -11,6 +11,7 @@ type JsonObject = Record<string, any>;
 const READ_SCOPES: Record<string, string[]> = {
   people: ['tags', 'cardAppearanceTemplates'],
   loyalty: ['wallets', 'cardAppearanceTemplates', 'depositPrograms'],
+  'card-views': ['cardAppearanceTemplates', 'depositPrograms'],
   service: ['products', 'productHistory', 'cardAppearanceTemplates'],
   finance: ['wallets', 'investments', 'loans'],
   tags: ['tags'],

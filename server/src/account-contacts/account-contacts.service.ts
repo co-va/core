@@ -534,10 +534,13 @@ export class AccountContactsService {
     });
   }
 
-  private async programSummaries(tenantId: string, personValue: unknown, templates: unknown) {
+  private async programSummaries(tenantId: string, personValue: unknown, savedAppearances?: unknown) {
     const person = objectValue(personValue);
     const personKey = text(person.key || person.id);
     if (!personKey) return [];
+    const templates = savedAppearances ?? await this.prisma.businessAuxiliaryState.findUnique({
+      where: { tenantId }, select: { data: true },
+    }).then((row) => objectValue(row?.data).cardAppearanceTemplates);
     const [personalAccount, deposits, ueiState] = await Promise.all([
       this.personalAccounts.endUserSummary(tenantId, personKey).catch(() => null),
       this.visibleDepositSummaries(tenantId, personKey).catch(() => []),
@@ -730,7 +733,7 @@ export class AccountContactsService {
       })
       .filter(Boolean))];
     const savedViews = this.prisma.businessAuxiliaryState.findUnique({ where: { tenantId: context.tenantId }, select: { data: true } })
-      .then((row) => objectValue(row?.data).cardAppearanceTemplates);
+      .then((row) => arrayValue(objectValue(row?.data).cardAppearanceTemplates));
     const [allWorkplaces, programs, discounts, appearances] = await Promise.all([
       this.prisma.workplace.findMany({
         where: { tenantId: context.tenantId, deletedAt: null },
