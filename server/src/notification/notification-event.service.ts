@@ -77,7 +77,7 @@ export class NotificationEventService {
   async savePolicy(
     tenantId: string,
     eventType: string,
-    input: { enabled?: unknown; mode?: unknown; channels?: unknown; titleTemplate?: unknown; bodyTemplate?: unknown },
+    input: { enabled?: unknown; mode?: unknown; channels?: unknown; titleTemplate?: unknown; bodyTemplate?: unknown; reminderMinutes?: unknown },
   ) {
     const rawType = text(eventType);
     if (rawType === DELIVERY_POLICY_TYPE) return this.notifications.saveRoutingPolicy(tenantId, rawType, input);
@@ -86,7 +86,8 @@ export class NotificationEventService {
     const hasTemplateOrRoutingChange = input.mode !== undefined
       || input.channels !== undefined
       || input.titleTemplate !== undefined
-      || input.bodyTemplate !== undefined;
+      || input.bodyTemplate !== undefined
+      || input.reminderMinutes !== undefined;
     if (hasTemplateOrRoutingChange) await this.notifications.saveRoutingPolicy(tenantId, type, input);
 
     if (input.enabled !== undefined) {
@@ -143,7 +144,7 @@ export class NotificationEventService {
   async createEventForPerson(
     tenantId: string,
     personValue: unknown,
-    input: { type: string; entityType?: string; entityId?: string; context?: JsonObject },
+    input: { type: string; entityType?: string; entityId?: string; context?: JsonObject; reminderKey?: string },
   ) {
     const checked = await this.eventPolicy(tenantId, input?.type);
     if (checked.blocked) return { notification: null, routed: [], blocked: checked.blocked };
@@ -153,7 +154,7 @@ export class NotificationEventService {
   async createEventForPersonKey(
     tenantId: string,
     personKeyValue: unknown,
-    input: { type: string; entityType?: string; entityId?: string; context?: JsonObject },
+    input: { type: string; entityType?: string; entityId?: string; context?: JsonObject; reminderKey?: string },
   ) {
     const personKey = text(personKeyValue);
     if (!personKey) return { notification: null, routed: [], blocked: 'PERSON_REQUIRED' };

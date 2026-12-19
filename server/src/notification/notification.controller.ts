@@ -54,7 +54,7 @@ export class NotificationController {
   saveRouting(
     @Req() request: OwnerRequest,
     @Param('eventType') eventType: string,
-    @Body() body: { enabled?: unknown; mode?: unknown; channels?: unknown; titleTemplate?: unknown; bodyTemplate?: unknown },
+    @Body() body: { enabled?: unknown; mode?: unknown; channels?: unknown; titleTemplate?: unknown; bodyTemplate?: unknown; reminderMinutes?: unknown },
   ) {
     return this.notifications.savePolicy(request.auth!.tenantId, eventType, body || {});
   }
