@@ -382,10 +382,10 @@ export class BusinessStateService {
     return this.records.persistProfessionalRecipe(tenantId,text(recordId),body);
   }
 
-  async upsertRecord(tenantId: string, recordId: string, body: unknown) {
+  async upsertRecord(tenantId: string, recordId: string, body: unknown, actorAccountId = '') {
     const id = text(recordId);
     if (!id) throw new BadRequestException('У записи отсутствует id');
-    return this.records.upsertFromOwner(tenantId, id, body);
+    return this.records.upsertFromOwner(tenantId, id, body, actorAccountId);
   }
 
   async deleteRecord(

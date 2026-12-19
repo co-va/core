@@ -162,3 +162,20 @@ assert.equal(await projectName({ source:'journal', createdBy:{type:'profile',pro
 assert.equal(await projectName({ source:'journal', createdBy:{} }, [edit], names, 'tenant'), '');
 assert.equal(await projectName({ source:'journal', createdBy:{type:'profile',profileId:'author-profile'} }, [], names, 'tenant'), 'Имя Автора');
 console.log('PASS client receipt uses the record creator, not an edit, assigned provider or guessed identity');
+
+const ownerWriteStart = recordAuthor.indexOf('  async upsertFromOwner(');
+const ownerWriteEnd = recordAuthor.indexOf('\n    const current =', ownerWriteStart);
+const ownerWrite = runInNewContext(stripTypeScriptTypes('({' + recordAuthor.slice(ownerWriteStart, ownerWriteEnd) + '\n}}).upsertFromOwner'), {
+  objectValue: x => x && typeof x === 'object' && !Array.isArray(x) ? x : {},
+  clone: plain,
+  text: x => String(x ?? '').trim(),
+});
+const fakeWriter = {
+  prisma: { record: { findUnique: async () => null } },
+  create: async (tenant, incoming) => incoming,
+};
+const fromJournal = await ownerWrite.call(fakeWriter,'tenant','record',{record:{source:'journal',createdBy:{name:'Untrusted display name'}}},'actual-signed-account');
+assert.deepEqual(plain(fromJournal.createdBy),{type:'profile',platformAccountId:'actual-signed-account'});
+const otherChannel = await ownerWrite.call(fakeWriter,'tenant','record',{record:{source:'online-booking',createdBy:{type:'account',accountId:'actual-client'}}},'unrelated-account');
+assert.deepEqual(plain(otherChannel.createdBy),{type:'account',accountId:'actual-client'});
+console.log('PASS authenticated Professional is recorded at creation, not guessed from request data or assigned provider');
