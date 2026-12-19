@@ -118,6 +118,27 @@ assert.equal(noReplace.depositPrograms, 0);
 assert.deepEqual(written.map(x => x.where.id), ['profile', 'visible']);
 console.log('PASS Professional initialization stores exact views only once; blank, visibility, stale writes and shared appearance stay intact');
 
+const initializedAccountViews = [];
+const savedWallet = { id:'wallet', label:'Wallet' };
+const accountProjectedView = { lines: layout.lines.map((row, i) => i === 8
+  ? { cells: { ...row.cells, right: { field:'currentAmount' } } } : row) };
+let accountMixedViews = [{scope:'loyalty-deposit',appearance:layout}];
+const accountDb = { businessAuxiliaryState: {
+  findUnique: async () => ({ data: { wallets:[savedWallet], cardAppearanceTemplates:accountMixedViews }, updatedAt: 8 }),
+  updateMany: async (change) => { initializedAccountViews.push(change); accountMixedViews = change.data.data.cardAppearanceTemplates; },
+} };
+await initialize.call({prisma:accountDb},'tenant','owner',{personalAccount:accountProjectedView});
+await initialize.call({prisma:accountDb},'tenant','owner',{personalAccount:layout});
+assert.equal(initializedAccountViews.length,1);
+assert.deepEqual(plain(initializedAccountViews[0].where),{tenantId:'tenant',updatedAt:8});
+assert.deepEqual(initializedAccountViews[0].data.data.wallets,[savedWallet]);
+const displayAccount = plain(publicProgramCard(accountMixedViews,'loyalty-personal-account',{title:'Name',currentAmount:'13400 ₽'}));
+assert.deepEqual(displayAccount.fields.map(x=>x.text),['Name','13400 ₽']);
+accountMixedViews = [{scope:'loyalty-personal-account',appearance:{lines:[]}}];
+await initialize.call({prisma:accountDb},'tenant','owner',{personalAccount:layout});
+assert.equal(initializedAccountViews.length,1,'An intentionally blank personal account view must not be overwritten');
+console.log('PASS existing Professional Personal Account card is saved once without recreating its data');
+
 const recordAuthor = readFileSync(new URL('../src/record/record.service.ts', import.meta.url), 'utf8');
 const authorStart = recordAuthor.indexOf('      // Legacy Journal records may retain the creator');
 const authorEnd = recordAuthor.indexOf('      result.push({', authorStart);
