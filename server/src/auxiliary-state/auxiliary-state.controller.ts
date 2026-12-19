@@ -53,6 +53,12 @@ export class AuxiliaryStateController {
     return scopedBundle(bundle as AuxiliaryBundle, String(scope || '').trim());
   }
 
+  @Post('card-views/initialize')
+  initializeUnsetCardViews(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
+    const { tenantId, platformAccountId } = request.auth!;
+    return this.auxiliaryState.initializeUnsetCardViews(tenantId, platformAccountId, body);
+  }
+
   @Post('wallets/recover')
   recoverWallets(@Req() request: AuthenticatedRequest) {
     return this.auxiliaryState.recoverWallets(request.auth!.tenantId);

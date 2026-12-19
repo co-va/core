@@ -175,7 +175,12 @@ function recordMatchesAccount(dataValue: unknown, accountId: string, accountPhon
 }
 
 
-function workplaceCard(workplace: any, profile: any = {}, discount: unknown = null) {
+function workplaceCard(workplace: any, profile: any = {}, discount: unknown = null, savedViews: unknown = null) {
+  const individual = objectValue(workplace?.cardAppearance);
+  const knownIndividual = Array.isArray(individual.lines) || Object.keys(objectValue(individual.gradient)).length > 0;
+  const shared = arrayValue(savedViews).map(objectValue).find((view) => text(view.scope) === 'workplace');
+  // The shared layout is selected in Professional's own «Вид», not made here.
+  const appearance = knownIndividual ? individual : objectValue(shared?.appearance);
   const position = String(Number(workplace?.photoCropX ?? 50)) + '% ' + String(Number(workplace?.photoCropY ?? 50)) + '%';
   return {
     key: text(workplace?.key),
@@ -188,8 +193,8 @@ function workplaceCard(workplace: any, profile: any = {}, discount: unknown = nu
     phone: text(workplace?.phone),
     links: arrayValue(workplace?.links),
     about: text(workplace?.about),
-    cardAppearance: objectValue(workplace?.cardAppearance),
-    card: publicContactCard(workplace?.cardAppearance, publicWorkplaceFields(workplace, profile, discount), workplace?.photo, position),
+    cardAppearance: appearance,
+    card: publicContactCard(appearance, publicWorkplaceFields(workplace, profile, discount), workplace?.photo, position),
   };
 }
 
@@ -528,21 +533,17 @@ export class AccountContactsService {
     });
   }
 
-  private async programSummaries(tenantId: string, personValue: unknown) {
+  private async programSummaries(tenantId: string, personValue: unknown, templates: unknown) {
     const person = objectValue(personValue);
     const personKey = text(person.key || person.id);
     if (!personKey) return [];
-    const [personalAccount, deposits, auxiliary, ueiState] = await Promise.all([
+    const [personalAccount, deposits, ueiState] = await Promise.all([
       this.personalAccounts.endUserSummary(tenantId, personKey).catch(() => null),
       this.visibleDepositSummaries(tenantId, personKey).catch(() => []),
-      this.prisma.businessAuxiliaryState.findUnique({
-        where: { tenantId }, select: { data: true },
-      }),
       this.prisma.ueiState.findUnique({
         where: { tenantId }, select: { data: true },
       }),
     ]);
-    const templates = objectValue(auxiliary?.data).cardAppearanceTemplates;
     const relations = objectValue(objectValue(ueiState?.data).relations);
     const name = [text(person.name), text(person.surname)].filter(Boolean).join(' ') || 'Без имени';
     return [
@@ -727,13 +728,16 @@ export class AccountContactsService {
         return text(data.workplaceId || data.workplaceKey);
       })
       .filter(Boolean))];
-    const [allWorkplaces, programs, discounts] = await Promise.all([
+    const savedViews = this.prisma.businessAuxiliaryState.findUnique({ where: { tenantId: context.tenantId }, select: { data: true } })
+      .then((row) => objectValue(row?.data).cardAppearanceTemplates);
+    const [allWorkplaces, programs, discounts, appearances] = await Promise.all([
       this.prisma.workplace.findMany({
         where: { tenantId: context.tenantId, deletedAt: null },
         orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
       }),
-      this.programSummaries(context.tenantId, context.person),
+      savedViews.then((views) => this.programSummaries(context.tenantId, context.person, views)),
       this.accountDiscounts(context.account.id, context.account.phone, [context.tenantId]),
+      savedViews,
     ]);
     const discount = discounts.get(context.tenantId) || null;
     const connectedKeys = new Set(workplaceKeys);
@@ -743,7 +747,7 @@ export class AccountContactsService {
       discount,
       workplaces: allWorkplaces
         .filter((workplace) => connectedKeys.has(text(workplace.key)))
-        .map((workplace) => workplaceCard(workplace, context.profile, discount)),
+        .map((workplace) => workplaceCard(workplace, context.profile, discount, appearances)),
       programs,
     };
   }
