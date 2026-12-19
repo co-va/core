@@ -3,12 +3,14 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
 import { HistoryActor, withTenantHistoryActor } from '../history/history-actor';
 import { withAccountHistoryActor } from '../history/account-history-actor';
+import { personalReminderPayload, savePersonalReminder } from '../notification/personal-reminder';
 
 type EventInput = {
   id?: unknown;
   ownerType?: unknown;
   ownerId?: unknown;
   context?: unknown;
+  reminder?: unknown;
   date?: unknown;
   from?: unknown;
   to?: unknown;
@@ -57,6 +59,7 @@ function eventPayload(row: any) {
     ownerType: row.ownerType,
     ownerId: row.ownerId,
     context: row.context,
+    ...(row.ownerType === 'account' && !row.tenantId ? { reminder: personalReminderPayload(row.context, 'event') } : {}),
     date: row.date,
     from: row.from,
     to: row.to,
@@ -175,13 +178,14 @@ export class EventService {
     const createdAtCandidate = text(input.createdAt);
     const createdAt = existing?.createdAt
       || (createdAtCandidate && !Number.isNaN(new Date(createdAtCandidate).getTime()) ? new Date(createdAtCandidate) : new Date());
-    const context = { ...objectValue(input.context), scope: 'account' } as Prisma.InputJsonValue;
+    const eventDate = date(input.date);
+    const context = savePersonalReminder(input.reminder, input.context, existing?.context, 'event', eventDate, range.from) as Prisma.InputJsonValue;
     const data = {
       tenantId: null,
       ownerType,
       ownerId,
       context,
-      date: date(input.date),
+      date: eventDate,
       from: range.from,
       to: range.to,
       title,

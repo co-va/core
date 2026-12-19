@@ -149,6 +149,38 @@ export class AccountUnreadService {
   }
 
 
+  async personalReminders(accountId: string) {
+    const [items, totals] = await Promise.all([
+      this.prisma.$queryRaw<Array<{
+        id: string; entityType: string; entityId: string; title: string; body: string;
+        occurrenceAt: Date; scheduledFor: Date; readAt: Date | null; createdAt: Date;
+      }>>`
+        SELECT "id", "entityType", "entityId", "title", "body", "occurrenceAt", "scheduledFor", "readAt", "createdAt"
+        FROM "AccountPersonalReminderDelivery"
+        WHERE "accountId" = ${accountId}
+        ORDER BY "createdAt" DESC, "id" DESC LIMIT 100
+      `,
+      this.prisma.$queryRaw<Array<{ total: number }>>`
+        SELECT COUNT(*)::int AS "total"
+        FROM "AccountPersonalReminderDelivery"
+        WHERE "accountId" = ${accountId} AND "readAt" IS NULL
+      `,
+    ]);
+    return { items, unreadCount: totals[0]?.total || 0 };
+  }
+
+  async markPersonalRemindersSeen(accountId: string, value: unknown) {
+    const ids = [...new Set((Array.isArray(value) ? value : []).map(text)
+      .filter(id => /^[a-f0-9-]{36}$/i.test(id)))].slice(0, 100);
+    if (!ids.length) return { ok: true };
+    await this.prisma.$executeRaw`
+      UPDATE "AccountPersonalReminderDelivery"
+      SET "readAt" = CURRENT_TIMESTAMP
+      WHERE "accountId" = ${accountId} AND "id" = ANY(${ids}::text[]) AND "readAt" IS NULL
+    `;
+    return { ok: true };
+  }
+
   async journalHiddenRecords(accountId: string) {
     const items = await this.prisma.accountJournalHiddenRecord.findMany({
       where: { accountId },

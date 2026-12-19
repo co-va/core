@@ -11,6 +11,7 @@ import { NotificationService } from './notification.service';
 import { ProfessionalServiceNoticeService } from './professional-service-notice.service';
 import { ProfessionalServiceEmailOutboxWorker } from './professional-service-email-outbox.worker';
 import { WebPushService } from './web-push.service';
+import { PersonalReminderService } from './personal-reminder.service';
 
 @Module({
   imports: [AuthModule, ProfessionalPushModule, TenantDocumentArchiveModule, TransactionalEmailModule],
@@ -19,6 +20,7 @@ import { WebPushService } from './web-push.service';
     NotificationService,
     NotificationEventService,
     NotificationReminderService,
+    PersonalReminderService,
     ProfessionalServiceNoticeService,
     ProfessionalServiceEmailOutboxWorker,
     WebPushService,
