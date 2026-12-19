@@ -385,15 +385,23 @@ export class AuxiliaryStateService {
         data: { data: json({ ...current, cardAppearance: candidate.appearance }) },
       })).count;
     }
-    if (alreadyShared && valid(body.personalAccount) && !hasShared('loyalty-personal-account')) {
+    const personalScope = 'loyalty-personal-account';
+    const personalView = savedViews.find((view) => text(view.scope) === personalScope);
+    const personalLines = objectValue(personalView?.appearance).lines;
+    const configuredPersonal = Array.isArray(personalLines) && personalLines.some((item: unknown) => {
+      const row = objectValue(item);
+      const cells = objectValue(row.cells);
+      return Boolean(text(row.field) || ['left', 'center', 'right'].some((column) => text(objectValue(cells[column]).field)));
+    });
+    if (alreadyShared && valid(body.personalAccount) && !configuredPersonal) {
       const row = objectValue(alreadyShared.data);
       await this.prisma.businessAuxiliaryState.updateMany({
         where: { tenantId, updatedAt: alreadyShared.updatedAt },
         data: { data: json({
           ...row,
           cardAppearanceTemplates: [
-            ...savedViews.filter((view) => text(view.scope) !== 'loyalty-personal-account'),
-            { scope: 'loyalty-personal-account', appearance: body.personalAccount, updatedAt: new Date().toISOString() },
+            ...savedViews.filter((view) => text(view.scope) !== personalScope),
+            { ...personalView, scope: personalScope, appearance: body.personalAccount, updatedAt: new Date().toISOString() },
           ],
         }) },
       });
