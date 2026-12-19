@@ -152,10 +152,10 @@ export class AccountUnreadService {
   async personalReminders(accountId: string) {
     const [items, totals] = await Promise.all([
       this.prisma.$queryRaw<Array<{
-        id: string; entityType: string; entityId: string; title: string; body: string;
+        id: string; entityType: string; entityId: string; tenantId: string | null; title: string; body: string;
         occurrenceAt: Date; scheduledFor: Date; readAt: Date | null; createdAt: Date;
       }>>`
-        SELECT "id", "entityType", "entityId", "title", "body", "occurrenceAt", "scheduledFor", "readAt", "createdAt"
+        SELECT "id", "entityType", "entityId", NULLIF("tenantId", '') AS "tenantId", "title", "body", "occurrenceAt", "scheduledFor", "readAt", "createdAt"
         FROM "AccountPersonalReminderDelivery"
         WHERE "accountId" = ${accountId}
         ORDER BY "createdAt" DESC, "id" DESC LIMIT 100

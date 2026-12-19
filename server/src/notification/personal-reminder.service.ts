@@ -66,7 +66,7 @@ export class PersonalReminderService implements OnModuleInit, OnModuleDestroy {
       INNER JOIN "Account" a ON a."id" = e."ownerId"
       WHERE e."id" = ${row.id} AND e."ownerId" = ${row.ownerId} AND e."ownerType" = 'account'
         AND e."tenantId" IS NULL AND e."updatedAt" = ${row.updatedAt}
-      ON CONFLICT ("accountId", "entityType", "entityId", "occurrenceAt", "offsetMinutes") DO NOTHING
+      ON CONFLICT ("accountId", "entityType", "entityId", "occurrenceAt", "offsetMinutes", "tenantId") DO NOTHING
       RETURNING "id"
     `;
     if (!inserted.length) return;

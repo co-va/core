@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+import { personalReminderInstant, personalReminderPayload, savePersonalReminder } from '../notification/personal-reminder';
 import { BadRequestException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { DepositService } from '../loyalty/deposit.service';
 import { depositPriceSourcesFromRows, expireDepositInstances } from '../loyalty/deposit-state';
@@ -399,7 +401,7 @@ export class AccountContactsService {
     };
     const rows = await this.prisma.record.findMany({
       where,
-      select: { tenantId: true, recordId: true, data: true, createdAt: true },
+      select: { tenantId: true, recordId: true, data: true, createdAt: true, updatedAt: true },
       orderBy: { createdAt: 'desc' },
     });
     return rows.filter((row) => recordMatchesAccount(row.data, accountId, accountPhone));
@@ -780,6 +782,69 @@ export class AccountContactsService {
     const record = arrayValue(rows).find((item) => text(item?.id) === recordId);
     if (!record || !completedRecord(objectValue(record))) throw new NotFoundException('Запись не найдена');
     return record;
+  }
+
+  // Revalidates normal Account-to-record ownership on request and on due delivery.
+  async personalRecordReminderTarget(accountId: string, tenantId: string, recordIdValue: unknown) {
+    const recordId = text(recordIdValue);
+    if (!recordId) throw new BadRequestException('Запись не выбрана');
+    const context = await this.contactContext(accountId, tenantId);
+    const row = context.records.find((item) => item.recordId === recordId);
+    if (!row) throw new NotFoundException('Запись не найдена');
+    const record = objectValue(row.data);
+    const workplaceKey = text(record.workplaceId || record.workplaceKey);
+    const [workplace, changes] = await Promise.all([
+      workplaceKey ? this.prisma.workplace.findUnique({
+        where: { tenantId_key: { tenantId: context.tenantId, key: workplaceKey } },
+        select: { name: true, timeZone: true, deletedAt: true },
+      }) : null,
+      this.prisma.recordEvent.findMany({
+        where: { tenantId: context.tenantId, recordId },
+        select: { data: true },
+      }),
+    ]);
+    const lifecycle = this.records.projectLifecycle(record, changes.map((item) => objectValue(item.data)));
+    const status = text(record.status);
+    const attendance = text(record.attendance || lifecycle.attendance);
+    const date = text(record.date).slice(0, 10);
+    const from = text(record.from).slice(0, 5);
+    const timeZone = personalReminderPayload({ reminder: { timeZone: workplace?.timeZone } }, 'record').timeZone;
+    const starts = personalReminderInstant(date, from, timeZone);
+    const active = Boolean(workplace && !workplace.deletedAt && starts != null && lifecycle.status !== 'cancelled'
+      && !record.deleted && !record.completed && !['cancelled', 'canceled', 'completed', 'deleted', 'no-show'].includes(status)
+      && !['no-show', 'arrived'].includes(attendance));
+    return { tenantId: context.tenantId, recordId, date, from, timeZone, starts, active, updatedAt: row.updatedAt,
+      workplace: text(workplace?.name) };
+  }
+
+  async personalRecordReminder(accountId: string, tenantId: string, recordId: string) {
+    const target = await this.personalRecordReminderTarget(accountId, tenantId, recordId);
+    const rows = await this.prisma.$queryRaw<Array<{ enabled: boolean; offsetsMinutes: unknown }>>`
+      SELECT "enabled", "offsetsMinutes" FROM "AccountPersonalRecordReminder"
+      WHERE "accountId" = ${accountId} AND "tenantId" = ${target.tenantId} AND "recordId" = ${target.recordId}
+    `;
+    return {
+      reminder: personalReminderPayload({ reminder: { ...rows[0], timeZone: target.timeZone } }, 'record'),
+      canEdit: target.active && target.starts != null && target.starts > Date.now(),
+    };
+  }
+
+  async updatePersonalRecordReminder(accountId: string, tenantId: string, recordId: string, input: unknown) {
+    const target = await this.personalRecordReminderTarget(accountId, tenantId, recordId);
+    const source = objectValue(input);
+    if (typeof source.enabled !== 'boolean') throw new BadRequestException('Не указано, включено ли напоминание');
+    const canEdit = target.active && target.starts != null && target.starts > Date.now();
+    if (source.enabled && !canEdit) throw new BadRequestException('Напоминание доступно только до начала визита');
+    const reminder = savePersonalReminder({
+      enabled: source.enabled, offsetsMinutes: source.offsetsMinutes, annual: false, timeZone: target.timeZone,
+    }, {}, null, 'record', target.date, target.from).reminder;
+    await this.prisma.$executeRaw`
+      INSERT INTO "AccountPersonalRecordReminder" ("id", "accountId", "tenantId", "recordId", "enabled", "offsetsMinutes")
+      VALUES (${randomUUID()}, ${accountId}, ${target.tenantId}, ${target.recordId}, ${reminder.enabled}, ${JSON.stringify(reminder.offsetsMinutes)}::jsonb)
+      ON CONFLICT ("accountId", "tenantId", "recordId") DO UPDATE SET
+        "enabled" = EXCLUDED."enabled", "offsetsMinutes" = EXCLUDED."offsetsMinutes", "updatedAt" = CURRENT_TIMESTAMP
+    `;
+    return { reminder, canEdit };
   }
 
   async personalAccount(accountId: string, tenantIdValue: unknown) {

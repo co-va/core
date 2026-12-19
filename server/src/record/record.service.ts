@@ -495,7 +495,7 @@ export class RecordService {
       .filter((item) => item.workplaceId && item.date && item.from && item.to);
   }
 
-  private projectLifecycle(record: JsonObject, events: JsonObject[]) {
+  projectLifecycle(record: JsonObject, events: JsonObject[]) {
     let status = ['Отменил','Удалена'].includes(text(record.historicalAction)) ? 'cancelled' : 'active';
     let confirmed = false;
     let attendance = text(record.historicalVisit)==='Пришёл' ? 'arrived'

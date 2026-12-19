@@ -212,7 +212,7 @@ export class WebPushService {
   }
 
   async dispatchPersonalReminder(accountId: string, reminder: {
-    id: string; title: string; body: string; entityType: 'event' | 'note' | 'record'; entityId: string;
+    id: string; title: string; body: string; entityType: 'event' | 'note' | 'record'; entityId: string; tenantId?: string;
   }) {
     if (!this.vapid().enabled) return;
     this.configureSender();
@@ -238,6 +238,7 @@ export class WebPushService {
       type: 'personal.' + reminder.entityType + '.reminder',
       entityType: reminder.entityType,
       entityId: reminder.entityId,
+      ...(reminder.tenantId ? { tenantId: reminder.tenantId } : {}),
       tag: reminder.id,
       url,
     });

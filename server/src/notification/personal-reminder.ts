@@ -1,6 +1,6 @@
 import { BadRequestException } from '@nestjs/common';
 
-export type PersonalReminderKind = 'event' | 'note';
+export type PersonalReminderKind = 'event' | 'note' | 'record';
 
 const DEFAULT_OFFSETS = [1440, 180, 60];
 const MINUTE_MS = 60 * 1000;
@@ -35,7 +35,7 @@ function readPersonalReminder(value: unknown, kind: PersonalReminderKind): Perso
   const input = object(value);
   const event = kind === 'event';
   const enabled = typeof input.enabled === 'boolean' ? input.enabled : event;
-  const offsets = Array.isArray(input.offsetsMinutes) ? input.offsetsMinutes : (event ? DEFAULT_OFFSETS : [0]);
+  const offsets = Array.isArray(input.offsetsMinutes) ? input.offsetsMinutes : (kind === 'note' ? [0] : DEFAULT_OFFSETS);
   const offsetsMinutes = [...new Set(offsets.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= MAX_OFFSET))]
     .sort((a, b) => b - a).slice(0, 10);
   const time = typeof input.time === 'string' && TIME.test(input.time) ? input.time : undefined;
@@ -80,9 +80,9 @@ function localParts(instant: number, timeZone: string) {
   }).formatToParts(new Date(instant)).map(({ type, value }) => [type, Number(value)]));
 }
 
-function instantForDate(date: string, time: string, timeZone: string) {
+export function personalReminderInstant(date: string, time: string, timeZone: string) {
   const parts = calendarDate(date);
-  if (!parts) return null;
+  if (!parts || !TIME.test(time)) return null;
   const [hour, minute] = time.split(':').map(Number);
   const target = Date.UTC(parts.year, parts.month - 1, parts.day, hour, minute);
   let candidate = target;
@@ -116,7 +116,7 @@ export function duePersonalReminders(item: PersonalReminderItem, kind: PersonalR
     : [item.date];
   const due: Array<{ date: string; time: string; occurrenceAt: Date; scheduledFor: Date; offsetMinutes: number }> = [];
   for (const date of dates) {
-    const occurrence = instantForDate(date, time, reminder.timeZone);
+    const occurrence = personalReminderInstant(date, time, reminder.timeZone);
     if (occurrence == null) continue;
     for (const offsetMinutes of reminder.offsetsMinutes) {
       const scheduled = occurrence - offsetMinutes * MINUTE_MS;

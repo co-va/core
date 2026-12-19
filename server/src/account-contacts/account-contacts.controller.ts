@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { AccountGuard } from '../account/account.guard';
 import { AccountContactsService } from './account-contacts.service';
@@ -36,6 +36,21 @@ export class AccountContactsController {
     @Param('recordId') recordId: string,
   ) {
     return this.contacts.recordDetail(request.accountAuth!.accountId, tenantId, recordId);
+  }
+
+  @Get(':tenantId/records/:recordId/personal-reminder')
+  personalRecordReminder(@Req() request: AccountRequest, @Param('tenantId') tenantId: string, @Param('recordId') recordId: string) {
+    return this.contacts.personalRecordReminder(request.accountAuth!.accountId, tenantId, recordId);
+  }
+
+  @Put(':tenantId/records/:recordId/personal-reminder')
+  updatePersonalRecordReminder(
+    @Req() request: AccountRequest,
+    @Param('tenantId') tenantId: string,
+    @Param('recordId') recordId: string,
+    @Body() body: { reminder?: unknown },
+  ) {
+    return this.contacts.updatePersonalRecordReminder(request.accountAuth!.accountId, tenantId, recordId, body?.reminder);
   }
 
   @Get(':tenantId/personal-account')
