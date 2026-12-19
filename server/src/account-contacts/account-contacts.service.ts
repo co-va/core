@@ -222,7 +222,7 @@ function publicProgramCard(
     { value: 'subtitle', label: 'Подпись', text: text(values.subtitle) },
     { value: 'status', label: 'Статус', text: text(values.status) },
     { value: 'metaLeft', label: 'Данные слева', text: text(values.metaLeft) },
-    { value: 'metaRight', label: 'Данные справа', text: text(scope === 'loyalty-deposit' ? values.nominal : values.metaRight) },
+    { value: 'metaRight', label: 'Данные справа', text: text(usesCustom ? values.nominal : values.metaRight) },
     { value: 'personName', label: 'Имя клиента', text: text(values.personName) },
     { value: 'benefit', label: 'Условие выгоды', text: text(values.benefit) },
     { value: 'nominal', label: 'Номинал программы', text: text(values.nominal) },
@@ -248,10 +248,11 @@ function publicAssignedDepositCode(relations: Record<string, any>, person: Recor
   const personCode = text(relations[`person:${text(person.key || person.id)}`]) || text(person.uei);
   const number = Number(deposit.cardSequence);
   // A legacy or not-yet-issued card may have only the existing program code.
-  // Never substitute invented fragments for an absent Person code or issuance.
-  if (!programCode || !personCode || !Number.isSafeInteger(number) || number <= 0) return programCode;
+  // Match the existing display padding in Professional for an issued deposit.
+  // Without an issuance sequence, display only the program's real code.
+  if (!programCode || !Number.isSafeInteger(number) || number <= 0) return programCode;
   const sequence = String(number).padStart(4, '0').slice(-4);
-  return `${programCode} ${personCode} ${sequence}`;
+  return `${programCode} ${personCode || '0000'} ${sequence}`;
 }
 
 // This is formatting only; the nominal and balances are taken from their

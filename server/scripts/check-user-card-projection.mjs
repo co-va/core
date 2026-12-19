@@ -45,7 +45,7 @@ assert.equal(authored.appearance.lines[2].field, '');
 assert.equal(authored.photo, '/own.jpg');
 assert.equal(authored.photoPosition, '20% 60%');
 const legacy = plain(publicProgramCard(template, scope, values, { cardAppearance: {} }));
-assert.deepEqual(legacy.fields.map(x => [x.value, x.text]), [['title', values.title], ['metaRight', values.nominal]]);
+assert.deepEqual(legacy.fields.map(x => [x.value, x.text]), [['title', values.title], ['metaRight', values.funded]]);
 assert.equal(legacy.photo, '/template.jpg');
 assert.equal(legacy.photoPosition, '30% 70%');
 assert.equal(publicProgramCard(template, scope, values, { photo: '' }).photo, '');
@@ -59,6 +59,7 @@ for (const appearance of [{}, { lines: [] }]) {
 const codes = { 'loyalty-deposit-program:program': '0025', 'person:person': '1156' };
 assert.equal(publicAssignedDepositCode(codes, { key: 'person' }, { programId: 'program', cardSequence: 12 }), values.uei);
 assert.equal(publicAssignedDepositCode(codes, { key: 'person' }, { programId: 'program' }), '0025');
+assert.equal(publicAssignedDepositCode(codes, { key: 'no-code' }, { programId: 'program', cardSequence: 4 }), '0025 0000 0004');
 console.log('PASS published card projection: explicit empty shape, own media, saved template only when absent, field whitelist, factual deposit ID');
 
 const auxiliary = readFileSync(new URL('../src/auxiliary-state/auxiliary-state.service.ts', import.meta.url), 'utf8');
