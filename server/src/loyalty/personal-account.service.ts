@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PersonalAccountFinanceService } from '../finance/personal-account-finance.service';
 import { PrismaService } from '../prisma.service';
+import { clientPaymentReceipt } from './client-payment-receipt';
 import {
   listPersonalAccountsWithActivity,
   personalAccountSnapshot,
@@ -119,18 +120,36 @@ export class PersonalAccountService {
   async endUserView(tenantId: string, personKey: string) {
     const snapshot = await personalAccountSnapshot(this.prisma, tenantId, personKey);
     if (!snapshot.visibleToEndUser) return null;
+    const movements = Array.isArray(snapshot.movements) ? snapshot.movements : [];
+    const movementOperationIds = [...new Set(movements
+      .filter(movement => ['funding', 'withdrawal'].includes(movement.kind) && !text(movement.data.walletId))
+      .map(movement => text(movement.data.operationId)).filter(Boolean))];
+    // Older flow links wallet facts through the recorded operation ID, not through the name.
+    const operations = movementOperationIds.length ? await this.prisma.financeOperation.findMany({
+      where: {
+        tenantId, operationId: { in: movementOperationIds },
+        kind: { in: ['personal-account-funding', 'personal-account-withdrawal'] }, status: 'completed',
+      },
+      select: { operationId: true, data: true },
+    }) : [];
+    const paymentByOperation = new Map(operations.map(operation => [operation.operationId, operation.data]));
     return {
       balance: snapshot.balance,
       debtTotal: snapshot.debtTotal,
       spendLimitPercent: snapshot.spendLimitPercent,
-      movements: Array.isArray(snapshot.movements) ? snapshot.movements.map((movement: Record<string, any>) => ({
+      movements: movements.map(movement => ({
         id: movement.id,
         kind: movement.kind,
         direction: movement.direction,
         amount: movement.amount,
         occurredAt: movement.occurredAt,
+        recordedAt: movement.recordedAt,
         balanceAfter: movement.balanceAfter,
-      })) : [],
+        ...(['funding', 'withdrawal'].includes(movement.kind)
+          ? clientPaymentReceipt(text(movement.data.walletId) ? movement.data
+            : paymentByOperation.get(text(movement.data.operationId)))
+          : {}),
+      })),
       debts: Array.isArray(snapshot.debts) ? snapshot.debts.map((debt: Record<string, any>) => ({
         id: debt.id,
         originalAmount: debt.originalAmount,

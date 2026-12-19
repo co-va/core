@@ -2,6 +2,7 @@
 import { BadRequestException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { personalReminderInstant, personalReminderPayload, savePersonalReminder } from '../notification/personal-reminder';
+import { clientDepositReceiptHistory } from '../loyalty/client-payment-receipt';
 import { DepositService } from '../loyalty/deposit.service';
 import { expireDepositInstances } from '../loyalty/deposit-state';
 import { planProfessionalPriceCondition } from '../finance/professional-payment-plan';
@@ -929,7 +930,8 @@ export class AccountContactsService {
     if (!personKey) throw new NotFoundException('Депозит недоступен');
     const summaries = await this.visibleDepositSummaries(context.tenantId, personKey);
     if (!summaries.some((item) => text(item.depositId) === depositId)) throw new NotFoundException('Депозит недоступен');
-    return this.deposits.get(context.tenantId, depositId);
+    const deposit = await this.deposits.get(context.tenantId, depositId);
+    return { ...deposit, history: clientDepositReceiptHistory(deposit.history) };
   }
 
   async notificationChannels(accountId: string, tenantIdValue: unknown) {
