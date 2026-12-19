@@ -175,13 +175,7 @@ function recordMatchesAccount(dataValue: unknown, accountId: string, accountPhon
 }
 
 
-function workplaceCard(workplace: any, profile: any = {}, discount: unknown = null, savedViews: unknown = null) {
-  const individual = objectValue(workplace?.cardAppearance);
-  const knownIndividual = Array.isArray(individual.lines)
-    || (individual.gradient != null && typeof individual.gradient === 'object' && !Array.isArray(individual.gradient));
-  const shared = arrayValue(savedViews).map(objectValue).find((view) => text(view.scope) === 'workplace');
-  // The shared layout is selected in Professional's own «Вид», not made here.
-  const appearance = knownIndividual ? individual : objectValue(shared?.appearance);
+function workplaceCard(workplace: any, profile: any = {}, discount: unknown = null) {
   const position = String(Number(workplace?.photoCropX ?? 50)) + '% ' + String(Number(workplace?.photoCropY ?? 50)) + '%';
   return {
     key: text(workplace?.key),
@@ -194,8 +188,8 @@ function workplaceCard(workplace: any, profile: any = {}, discount: unknown = nu
     phone: text(workplace?.phone),
     links: arrayValue(workplace?.links),
     about: text(workplace?.about),
-    cardAppearance: appearance,
-    card: publicContactCard(appearance, publicWorkplaceFields(workplace, profile, discount), workplace?.photo, position),
+    cardAppearance: objectValue(workplace?.cardAppearance),
+    card: publicContactCard(workplace?.cardAppearance, publicWorkplaceFields(workplace, profile, discount), workplace?.photo, position),
   };
 }
 
@@ -745,13 +739,23 @@ export class AccountContactsService {
     ]);
     const discount = discounts.get(context.tenantId) || null;
     const connectedKeys = new Set(workplaceKeys);
+    const sharedWorkplace = arrayValue(appearances).map(objectValue)
+      .find((view) => text(view.scope) === 'workplace');
+    const attachSavedWorkplaceView = (workplace: typeof allWorkplaces[number]) => {
+      const own = objectValue(workplace.cardAppearance);
+      const hasOwn = Array.isArray(own.lines)
+        || (own.gradient != null && typeof own.gradient === 'object' && !Array.isArray(own.gradient));
+      return hasOwn || !sharedWorkplace ? workplace
+        : { ...workplace, cardAppearance: objectValue(sharedWorkplace.appearance) };
+    };
     return {
       ...profileCard(context.profile, allWorkplaces, discount),
       connected: true,
       discount,
       workplaces: allWorkplaces
         .filter((workplace) => connectedKeys.has(text(workplace.key)))
-        .map((workplace) => workplaceCard(workplace, context.profile, discount, appearances)),
+        .map(attachSavedWorkplaceView)
+        .map((workplace) => workplaceCard(workplace, context.profile, discount)),
       programs,
     };
   }
