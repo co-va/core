@@ -1,4 +1,5 @@
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
 import { NOTIFICATION_EVENT_CATALOG } from './notification-events';
@@ -6,7 +7,7 @@ import {
   decodeDeliveryCursor, deliveryReason, deliveryStatus, encodeDeliveryCursor, maskedDestination,
 } from './notification-delivery-log-format';
 
-type Query = { q?: unknown; channel?: unknown; status?: unknown; cursor?: unknown; limit?: unknown };
+type Query = { q?: unknown; channel?: unknown; status?: unknown; cursor?: unknown; limit?: unknown; sort?: unknown };
 type Reason = 'EVENT_DISABLED' | 'ACCOUNT_REQUIRED' | 'CONTACT_REQUIRED' | 'PUSH_SUBSCRIPTION_REQUIRED' | 'CHANNEL_NOT_ALLOWED' | 'DELIVERY_UNAVAILABLE' | 'RECIPIENT_CHANGED';
 
 type Row = {
@@ -59,6 +60,11 @@ export class NotificationDeliveryLogService {
     const rawCursor = asText(query.cursor);
     const cursor = decodeDeliveryCursor(rawCursor);
     if (rawCursor && !cursor) throw new BadRequestException('Неверная страница журнала');
+    const sort = asText(query.sort);
+    if (sort && sort !== 'newest' && sort !== 'oldest') throw new BadRequestException('Неизвестный порядок сортировки');
+    const oldest = sort === 'oldest';
+    const compare = oldest ? Prisma.sql`>` : Prisma.sql`<`;
+    const direction = oldest ? Prisma.sql`ASC` : Prisma.sql`DESC`;
     const limit = Math.min(100, Math.max(1, Math.trunc(Number(query.limit) || 40)));
     const channel = asText(query.channel).toUpperCase().slice(0, 40);
     const status = asText(query.status).toLowerCase();
@@ -84,7 +90,7 @@ export class NotificationDeliveryLogService {
               OR regexp_replace(p."data"->>'phone', '[^0-9]', '', 'g') = n."personPhone")
         ) person ON true
         WHERE d."tenantId" = ${tenantId} AND n."purpose" = 'SERVICE' AND n."type" = ANY(${EVENT_TYPES}::text[])
-          AND (${cursorAt}::timestamp IS NULL OR (d."createdAt", 'd:' || d."id") < (${cursorAt}::timestamp, ${cursorId}))
+          AND (${cursorAt}::timestamp IS NULL OR (d."createdAt", 'd:' || d."id") ${compare} (${cursorAt}::timestamp, ${cursorId}))
 
         UNION ALL
 
@@ -95,7 +101,7 @@ export class NotificationDeliveryLogService {
         FROM "NotificationDispatchAudit" a
         LEFT JOIN "Person" p ON p."id" = a."personId" AND p."tenantId" = a."tenantId"
         WHERE a."tenantId" = ${tenantId}
-          AND (${cursorAt}::timestamp IS NULL OR (a."createdAt", 'a:' || a."id") < (${cursorAt}::timestamp, ${cursorId}))
+          AND (${cursorAt}::timestamp IS NULL OR (a."createdAt", 'a:' || a."id") ${compare} (${cursorAt}::timestamp, ${cursorId}))
 
         UNION ALL
 
@@ -111,7 +117,7 @@ export class NotificationDeliveryLogService {
         LEFT JOIN "Person" p ON p."tenantId" = j."tenantId" AND p."key" = j."personKey"
         WHERE j."tenantId" = ${tenantId} AND j."notificationId" IS NULL
           AND (j."audience" = 'CLIENT' OR (j."audience" = 'OWNER' AND j."status" <> 'PROCESSED'))
-          AND (${cursorAt}::timestamp IS NULL OR (j."createdAt", 's:' || j."id") < (${cursorAt}::timestamp, ${cursorId}))
+          AND (${cursorAt}::timestamp IS NULL OR (j."createdAt", 's:' || j."id") ${compare} (${cursorAt}::timestamp, ${cursorId}))
 
         UNION ALL
 
@@ -122,7 +128,7 @@ export class NotificationDeliveryLogService {
         FROM "ProfessionalServiceEmailOutbox" o
         JOIN "ProfessionalServiceNotice" n ON n."id" = o."noticeId"
         WHERE n."tenantId" = ${tenantId} AND n."platformAccountId" = ${platformAccountId}
-          AND (${cursorAt}::timestamp IS NULL OR (o."createdAt", 'o:' || o."noticeId") < (${cursorAt}::timestamp, ${cursorId}))
+          AND (${cursorAt}::timestamp IS NULL OR (o."createdAt", 'o:' || o."noticeId") ${compare} (${cursorAt}::timestamp, ${cursorId}))
       ), normalized AS (
         SELECT facts.*, CASE WHEN status IN ('created', 'retry') THEN 'pending'
           WHEN status IN ('pending', 'processing', 'sent', 'delivered', 'read', 'failed', 'skipped') THEN status
@@ -134,7 +140,7 @@ export class NotificationDeliveryLogService {
         AND (${q} = '' OR strpos(lower(coalesce("recipientName", '')), ${q}) > 0
           OR strpos(lower("title"), ${q}) > 0 OR "eventType" = ANY(${matchingTypes}::text[])
           OR (length(${q}) >= 4 AND strpos(coalesce(phone, ''), ${q}) > 0))
-      ORDER BY "createdAt" DESC, "id" DESC LIMIT ${limit + 1}
+      ORDER BY "createdAt" ${direction}, "id" ${direction} LIMIT ${limit + 1}
     `;
     const page = rows.slice(0, limit);
     const last = page.at(-1);

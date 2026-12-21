@@ -70,6 +70,13 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
     assert.equal(b.nextCursor,null);
     assert.doesNotMatch(JSON.stringify(b),/secret|Чужая карточка|unrelated/);
     assert.deepEqual((await (await fetch(url+'?status=delivered',{headers})).json()).items,[]);
+    const oldestFirst=await (await fetch(url+'?sort=oldest&limit=1',{headers})).json();
+    assert.equal(oldestFirst.items[0].id,b.items[0].id);
+    assert.ok(oldestFirst.nextCursor);
+    const oldestNext=await (await fetch(url+'?sort=oldest&limit=1&cursor='+oldestFirst.nextCursor,{headers})).json();
+    assert.equal(oldestNext.items[0].id,a.items[0].id);
+    assert.equal(oldestNext.nextCursor,null);
+    assert.equal((await fetch(url+'?sort=invalid',{headers})).status,400);
     const jobId=randomUUID();
     const later=new Date(Date.now()+3600_000);
     await db.$executeRaw`INSERT INTO "NotificationDelayedEventOutbox"
