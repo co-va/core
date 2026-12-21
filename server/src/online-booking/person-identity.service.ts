@@ -278,6 +278,11 @@ export class PersonIdentityService {
     return { person: enriched, personExisted: true };
   }
 
+  async boundPersonForBooking(tenantId: string, accountId: string) {
+    const identity = await this.businessState.bookingIdentityForAccount(tenantId, accountId);
+    return identity.matchedPerson || identity.person || null;
+  }
+
   async bindFirstAccess(tenantId: string, account: Record<string, any>): Promise<PersonBinding> {
     const existing = await this.findOrAttachExistingPerson(tenantId, account);
     if (existing) return existing;

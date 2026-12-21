@@ -152,6 +152,27 @@ export class AccountContactRecordService {
     };
   }
 
+  async quote(tenantId: string, accountId: string, body: Record<string, any>) {
+    await this.access.assertRealOperationsAllowed(tenantId);
+    if (!(await this.accountRecords.canRecord(tenantId, accountId))) throw new ForbiddenException('Запись недоступна');
+    const workplaceKey = text(body?.workplaceKey);
+    const date = text(body?.date).slice(0, 10);
+    const procedureIds = [...new Set(arrayValue(body?.procedureIds).map(text).filter(Boolean))];
+    if (!workplaceKey || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !procedureIds.length || procedureIds.length > 50)
+      throw new BadRequestException('Укажите дату, рабочее пространство и процедуры');
+    const [workplace, person] = await Promise.all([
+      this.prisma.workplace.findFirst({ where: { tenantId, key: workplaceKey, deletedAt: null },
+        select: { visibleInPublicBooking: true } }),
+      this.personIdentity.boundPersonForBooking(tenantId, accountId),
+    ]);
+    if (!workplace || workplace.visibleInPublicBooking === false) throw new BadRequestException('Рабочее пространство недоступно');
+    // Do not guess or disclose another person's discount using a phone match.
+    if (!person) return null;
+    const procedures = await this.procedures.snapshots(tenantId, workplaceKey, procedureIds, true);
+    const { planTotal, discountTotal } = await this.records.bookingSettlement(tenantId, person, date, procedures);
+    return { planTotal, discountTotal };
+  }
+
   async create(tenantId: string, accountId: string, body: Record<string, any>) {
     await this.access.assertRealOperationsAllowed(tenantId);
     if (!(await this.accountRecords.canRecord(tenantId, accountId))) {
