@@ -169,8 +169,8 @@ export class AccountContactRecordService {
     // Do not guess or disclose another person's discount using a phone match.
     if (!person) return null;
     const procedures = await this.procedures.snapshots(tenantId, workplaceKey, procedureIds, true);
-    const { planTotal, discountTotal } = await this.records.bookingSettlement(tenantId, person, date, procedures);
-    return { planTotal, discountTotal };
+    const { planTotal, pricePercentTotal } = await this.records.bookingSettlement(tenantId, person, date, procedures);
+    return { planTotal, discountTotal: pricePercentTotal };
   }
 
   async create(tenantId: string, accountId: string, body: Record<string, any>) {
