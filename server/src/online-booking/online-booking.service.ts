@@ -1205,8 +1205,16 @@ export class OnlineBookingService {
       contacts,
       'account-contact-delete',
     );
-    await this.prisma.accountTenantLink.delete({
-      where: { accountId_tenantId: { accountId: account.id, tenantId } },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.accountTenantLink.delete({
+        where: { accountId_tenantId: { accountId: account.id, tenantId } },
+      });
+      // A later re-link must not revive messages belonging to the deleted relationship.
+      await tx.$executeRaw`
+        DELETE FROM "NotificationDelayedEventOutbox"
+        WHERE "tenantId" = ${tenantId} AND "accountId" = ${account.id}
+          AND "status" IN ('PENDING','RETRY','PROCESSING')
+      `;
     });
     return { deleted: true };
   }
