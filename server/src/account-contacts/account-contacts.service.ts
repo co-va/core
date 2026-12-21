@@ -466,12 +466,12 @@ export class AccountContactsService {
     ].filter(Boolean))];
   }
 
-  private async explicitlyRemoved(accountId: string, tenantId: string) {
-    const link = await this.prisma.accountTenantLink.findUnique({
+  private async explicitlyRemoved(accountId: string, tenantId: string, knownLink?: boolean) {
+    const linked = knownLink ?? Boolean(await this.prisma.accountTenantLink.findUnique({
       where: { accountId_tenantId: { accountId, tenantId } },
       select: { id: true },
-    });
-    if (link) return false;
+    }));
+    if (linked) return false;
     try {
       const state = await this.consentPolicy.accountConsentState(tenantId, accountId);
       const pdn = arrayValue(state?.consents).find((item) => text(item?.documentId) === 'pdn-consent');
@@ -494,15 +494,16 @@ export class AccountContactsService {
     const tenantId = text(tenantIdValue);
     if (!tenantId) throw new BadRequestException('Контакт не выбран');
     const account = await this.account(accountId);
-    const [profile, link, records, removed] = await Promise.all([
+    const [profile, link, records] = await Promise.all([
       this.profileForTenant(tenantId),
       this.prisma.accountTenantLink.findUnique({
         where: { accountId_tenantId: { accountId: account.id, tenantId } },
       }),
       this.matchingRecords(account.id, account.phone, tenantId),
-      this.explicitlyRemoved(account.id, tenantId),
     ]);
-    if (removed || (!link && !records.length)) throw new NotFoundException('Контакт не найден');
+    if (!link && (!records.length || await this.explicitlyRemoved(account.id, tenantId, false))) {
+      throw new NotFoundException('Контакт не найден');
+    }
     const person = await this.professionalPerson(tenantId, account.id, account.phone, records);
     return { tenantId, account, profile, link, records, person };
   }
@@ -670,10 +671,15 @@ export class AccountContactsService {
     const tenantIds = await this.candidateTenantIds(account.id, account.phone);
     if (!tenantIds.length) return [];
 
-    const visible = [] as string[];
-    for (const tenantId of tenantIds) {
-      if (!(await this.explicitlyRemoved(account.id, tenantId))) visible.push(tenantId);
-    }
+    const allowed = new Array<boolean>(tenantIds.length);
+    let nextTenant = 0;
+    await Promise.all(Array.from({ length: Math.min(4, tenantIds.length) }, async () => {
+      while (nextTenant < tenantIds.length) {
+        const index = nextTenant++;
+        allowed[index] = !(await this.explicitlyRemoved(account.id, tenantIds[index]));
+      }
+    }));
+    const visible = tenantIds.filter((_, index) => allowed[index]);
     if (!visible.length) return [];
 
     const profiles = await this.prisma.profile.findMany({
@@ -871,8 +877,20 @@ export class AccountContactsService {
     const context = await this.contactContext(accountId, tenantIdValue);
     const personKey = text(objectValue(context.person).key || objectValue(context.person).id);
     if (!personKey) throw new NotFoundException('Депозит недоступен');
-    const summaries = await this.visibleDepositSummaries(context.tenantId, personKey);
-    if (!summaries.some((item) => text(item.depositId) === depositId)) throw new NotFoundException('Депозит недоступен');
+    // Eligibility depends only on the exact assignment and publication settings.
+    // Do not project the ledger for every deposit to decide access to one.
+    const row = await this.prisma.loyaltyDepositInstance.findFirst({
+      where: { tenantId: context.tenantId, personKey, depositId },
+      select: { programId: true, terms: true },
+    });
+    if (!row) throw new NotFoundException('Депозит недоступен');
+    const cardVisibility = objectValue(objectValue(row.terms).presentation).visibleToPerson;
+    const visible = typeof cardVisibility === 'boolean' ? cardVisibility
+      : objectValue((await this.prisma.loyaltyDepositProgram.findUnique({
+        where: { tenantId_programId: { tenantId: context.tenantId, programId: row.programId } },
+        select: { data: true },
+      }))?.data).showToAll !== false;
+    if (!visible) throw new NotFoundException('Депозит недоступен');
     return this.deposits.get(context.tenantId, depositId);
   }
 
