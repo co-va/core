@@ -37,6 +37,7 @@ export class FinanceController {
       type,
       entityType: 'finance-operation',
       entityId,
+      factKey: entityId ? 'operation:' + entityId : undefined,
       context,
     }).catch(() => null);
   }
@@ -137,17 +138,17 @@ export class FinanceController {
     const tenantId = request.auth!.tenantId;
     const payment = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId } } });
     const paymentData = objectValue(payment?.data);
-    const result = await this.payments.recordRefund(tenantId, operationId, body);
+    const { refundFact, ...result } = await this.payments.recordRefund(tenantId, operationId, body);
     const input = objectValue(body);
     const person = objectValue(paymentData.person);
-    await this.notifyPerson(tenantId, person, 'finance.refund', operationId, {
-      amount: input.amount ?? paymentData.total,
-      date: text(input.occurredAt).slice(0, 10),
+    await this.notifyPerson(tenantId, person, 'finance.refund', refundFact.operationId, {
+      amount: refundFact.total,
+      date: refundFact.occurredAt.slice(0, 10),
     });
     if (Number(paymentData.personalAccountAmount || 0) > 0 || input.finalizeDebt === true) {
-      await this.notifyPerson(tenantId, person, 'personal-account.changed', operationId, {
-        amount: input.amount ?? paymentData.personalAccountAmount,
-        date: text(input.occurredAt).slice(0, 10),
+      await this.notifyPerson(tenantId, person, 'personal-account.changed', refundFact.operationId, {
+        amount: refundFact.personalAccountRestored,
+        date: refundFact.occurredAt.slice(0, 10),
       });
     }
     return result;

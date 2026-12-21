@@ -450,7 +450,7 @@ export class PaymentSettlementService {
 
   async recordRefund(tenantId: string, operationIdValue: string, body: unknown) {
     const operationId = text(operationIdValue);
-    await this.serializable(async (tx) => {
+    const refundFact = await this.serializable(async (tx) => {
     const payment = await tx.financeOperation.findUnique({
       where: { tenantId_operationId: { tenantId, operationId } },
     });
@@ -581,8 +581,9 @@ export class PaymentSettlementService {
           data: { settlement, workplace: text(paymentData.workplace), refundOperationId: refundId },
         });
       }
+      return { operationId: refundId, occurredAt: occurredAt.toISOString(), total: money(serviceAmount + tips), personalAccountRestored };
     });
 
-    return this.finance.snapshot(tenantId);
+    return { ...await this.finance.snapshot(tenantId), refundFact };
   }
 }

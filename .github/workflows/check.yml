@@ -85,6 +85,7 @@ jobs:
           done
           export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
           (cd server && npx prisma migrate deploy)
+          NOTIFICATION_DELIVERY_TEST=isolated-postgres node --test tests/notification-delivery-log-postgres.test.mjs
           root="$(mktemp -d)"
           export PROFESSIONAL_PAYMENT_TEST_ROOT="$root/professional"
           git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"

@@ -100,11 +100,11 @@ export class ProfessionalServiceNoticeService {
 
   async createForTenantOwner(
     tenantId: string,
-    input: { type: string; title: string; body?: string; metadata?: unknown },
+    input: { type: string; title: string; body?: string; metadata?: unknown; delayedNotificationId?: string },
   ) {
     const membership = await this.owner(tenantId);
     if (!membership) return null;
-    const id = randomUUID();
+    const id = input.delayedNotificationId || randomUUID();
     const metadata = json(input.metadata);
     const title = text(input.title) || 'Уведомление';
     const body = text(input.body);
@@ -119,6 +119,7 @@ export class ProfessionalServiceNoticeService {
         ) VALUES (
           ${id}, ${tenantId}, ${membership.platformAccountId}, ${type}, ${title}, ${body}, ${JSON.stringify(metadata)}::jsonb, CURRENT_TIMESTAMP
         )
+        ON CONFLICT ("id") DO NOTHING
         RETURNING "id", "tenantId", "platformAccountId", "type", "title", "body", "metadata", "readAt", "createdAt"
       ),
       queued AS (
@@ -128,7 +129,11 @@ export class ProfessionalServiceNoticeService {
       )
       SELECT notice.* FROM notice JOIN queued ON queued."noticeId" = notice."id"
     `;
-    const notice = rows[0];
+    const notice = rows[0] || (input.delayedNotificationId ? (await this.prisma.$queryRaw<ServiceNoticeRow[]>`
+      SELECT * FROM "ProfessionalServiceNotice"
+      WHERE "id" = ${id} AND "tenantId" = ${tenantId} AND "platformAccountId" = ${membership.platformAccountId}
+      LIMIT 1
+    `)[0] : null);
     if (!notice) return null;
     const badgeCount = await this.unreadCount(tenantId, membership.platformAccountId);
     await this.push.send(membership.platformAccountId, {

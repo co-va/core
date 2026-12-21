@@ -116,7 +116,7 @@ export class BusinessStateController {
     return { days: Array.isArray(operational?.days) ? operational.days : [] };
   }
 
-  private async notifyRecordEvent(tenantId: string, type: string, recordValue: unknown) {
+  private async notifyRecordEvent(tenantId: string, type: string, recordValue: unknown, factKey: string) {
     const record = objectValue(recordValue);
     const person = objectValue(record.person);
     if (!text(record.id) || (!text(person.phone) && !text(person.accountId) && !Array.isArray(person.accounts))) return;
@@ -132,6 +132,7 @@ export class BusinessStateController {
       type,
       entityType: 'record',
       entityId: text(record.id),
+      factKey,
       context: {
         date: recordDate,
         time: recordFrom,
@@ -201,7 +202,12 @@ export class BusinessStateController {
       ? 'booking.created'
       : scheduleChanged(existing.data, saved) ? 'booking.rescheduled' : '';
     if (eventType) {
-      await this.notifyRecordEvent(tenantId, eventType, saved).catch(() => null);
+      const revision = existing?.updatedAt.toISOString();
+      const committed = objectValue(saved);
+      const factKey = revision
+        ? JSON.stringify(['record-move', recordId, revision, committed.date, committed.from, committed.to, committed.workplaceId])
+        : 'record:' + recordId;
+      await this.notifyRecordEvent(tenantId, eventType, saved, factKey).catch(() => null);
     }
     return saved;
   }
@@ -214,7 +220,9 @@ export class BusinessStateController {
       platformAccountId: request.auth!.platformAccountId,
       role: request.auth!.role,
     });
-    if (existing) await this.notifyRecordEvent(tenantId, 'booking.deleted', existing.data).catch(() => null);
+    if (existing && result.deleted > 0) {
+      await this.notifyRecordEvent(tenantId, 'booking.deleted', existing.data, 'record-delete:' + existing.id).catch(() => null);
+    }
     return result;
   }
 
@@ -241,7 +249,7 @@ export class BusinessStateController {
       const record = recordId
         ? await this.prisma.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId } } })
         : null;
-      if (record) await this.notifyRecordEvent(tenantId, notificationType, record.data).catch(() => null);
+      if (record) await this.notifyRecordEvent(tenantId, notificationType, record.data, 'record-event:' + eventId).catch(() => null);
     }
     return saved;
   }
