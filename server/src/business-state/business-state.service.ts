@@ -1,10 +1,12 @@
+// Core checks imported contact identity; deposit discount conflicts use Professional policy.
 import { deleteRecordRowsInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
+import { deletePersonChainInTx } from './person-deletion';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { normalizeUEI as normalizeUEIValue } from '../../../core/uei-format.js';
 import { normalizePhone } from '../../../core/phone/index.js';
 import { randomUUID } from 'node:crypto';
 import { resolveTransferredPerson } from './person-transfer';
-import { activeDepositPriceSources } from '../loyalty/deposit-state';
+import { resolveActiveDepositPriceCondition } from '../loyalty/price-condition';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
@@ -271,7 +273,7 @@ export class BusinessStateService {
       if(previous && existing!==percent && existing>0 && !owns)
         throw new ConflictException('У человека уже есть личная скидка. Измените её в карточке.');
       if(percent>0 && existing!==percent){
-        const sources=await activeDepositPriceSources(tx,tenantId,key,new Date());
+        const {sources}=await resolveActiveDepositPriceCondition(tx,tenantId,key,new Date());
         if(sources.length)
           throw new ConflictException('Личная скидка пересекается со скидкой программы. Проверьте условия в карточке.');
       }
@@ -359,11 +361,13 @@ export class BusinessStateService {
     return id;
   }
 
-  async deletePerson(tenantId: string, key: string, actor?: HistoryActor) {
-    const normalizedKey = text(key);
-    const result = await withTenantHistoryActor(this.prisma, actor,
-      tx => tx.person.deleteMany({ where: { tenantId, key: normalizedKey } }));
-    return { deleted: result.count };
+  async deletePersonChain(tenantId: string, key: string, actor: { platformAccountId: string; role: string }) {
+    const id = text(key);
+    if (!id) throw new BadRequestException('Клиент не выбран');
+    return this.prisma.$transaction(async tx => {
+      await setRecordHistoryActorInTx(tx, actor);
+      return deletePersonChainInTx(tx, tenantId, id, recordId => this.records.releaseRecordSalesInTx(tx, tenantId, recordId));
+    }, { isolationLevel: 'Serializable', timeout: 60000 });
   }
 
   async updateUEI(tenantId: string, body: unknown, actor?: HistoryActor) {
@@ -375,6 +379,10 @@ export class BusinessStateService {
       update: { data: json(uei) },
     }));
     return uei;
+  }
+
+  async saveRecordConsumables(tenantId:string,recordId:string,body:unknown){
+    return this.records.persistProfessionalRecipe(tenantId,text(recordId),body);
   }
 
   async upsertRecord(tenantId: string, recordId: string, body: unknown) {
@@ -397,7 +405,7 @@ export class BusinessStateService {
       // Restore only inventory movements from this record, atomically with deletion.
       await this.records.releaseRecordSalesInTx(tx, tenantId, id);
       return deleteRecordRowsInTx(tx, tenantId, id);
-    });
+    },{isolationLevel:'Serializable',timeout:12000});
   }
 
   async deleteRecordEvents(tenantId: string, recordId: string) {

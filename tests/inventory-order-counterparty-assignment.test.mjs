@@ -1,20 +1,22 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-const source=readFileSync('server/src/inventory/inventory.service.ts','utf8');
-const start=source.indexOf('  async assignPurchaseOrderCounterparty(');
-const end=source.indexOf('  async deletePurchaseOrder(',start);
-assert.ok(start>=0&&end>start);
-const method=source.slice(start,end).replace(/: \{ name: string \}|: Tx\b|: string\b|: unknown\b/g,'');
-const Owner=new Function('text','objectValue','BadRequestException','return class Owner {'+method+'}')(v=>String(v??'').trim(),v=>v&&typeof v==='object'?v:{},Error);
-const owner=new Owner();
+import { InventoryService } from '../server/dist/inventory/inventory.service.js';
+import {installProfessionalPlannerFixture} from './warehouse-planner-fixture.mjs';
+await installProfessionalPlannerFixture();
+
 const lines=[{itemId:'original',name:'Историческое название',manufacturer:'Старый производитель',unit:'г',packageSize:60,packages:3,packPrice:100,offerId:'old-offer'}];
-const order={tenantId:'tenant',orderId:'existing',status:'formed',supplier:'',note:'Сохранить',lines};
+const order={id:'internal-order',tenantId:'tenant',orderId:'existing',status:'formed',supplier:'',note:'Сохранить',lines};
 const companies=[{tenantId:'tenant',id:'ingeocom',name:'Ingeocom',archivedAt:null},{tenantId:'other',id:'foreign',name:'Foreign',archivedAt:null}];
 let writes=0;
-owner.prisma={$transaction:async fn=>fn({
+const db={
+  $queryRaw:async()=>[],
   inventoryCounterparty:{findFirst:async({where})=>companies.find(c=>Object.entries(where).every(([k,v])=>c[k]===v)),findMany:async({where})=>companies.filter(c=>Object.entries(where).every(([k,v])=>c[k]===v))},
-  inventoryPurchaseOrder:{updateMany:async({where,data})=>{assert.deepEqual(Object.keys(data),['supplier']);if(!Object.entries(where).every(([k,v])=>order[k]===v))return {count:0};Object.assign(order,data);writes++;return {count:1};}}
-})};
+  inventoryPurchaseOrder:{
+    findUnique:async({where:{tenantId_orderId:filter}})=>Object.entries(filter).every(([key,value])=>order[key]===value)?order:null,
+    update:async({where,data})=>{assert.deepEqual(where,{id:order.id});assert.deepEqual(Object.keys(data),['supplier']);Object.assign(order,data);writes++;return order;},
+  }
+};
+db.$transaction=async fn=>fn(db);
+const owner=new InventoryService(db,{},{});
 owner.snapshot=async()=>structuredClone(order);
 const before=structuredClone(order);
 const result=await owner.assignPurchaseOrderCounterparty('tenant','existing',{counterpartyId:'ingeocom'});

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { PrismaClient } = require('@prisma/client');
+const { deletePersonChainInTx } = require('../dist/business-state/person-deletion.js');
+const { deleteRecordRowsInTx } = require('../dist/business-state/record-deletion-storage.js');
 const { HistoryService } = require('../dist/history/history.service.js');
 const { HistoryMembershipGuard } = require('../dist/history/history-membership.guard.js');
 
@@ -201,6 +204,93 @@ try {
                OR "data"::text LIKE '%passwordHash%')
       `;
       assert.equal(leak[0].count, 0, 'credential values must never enter account History');
+      // Exercise the real record deletion entry on PostgreSQL, never a UI filter.
+      const target = `purge-${id}`, cancelled = `cancel-${id}`, absent = `missing-${id}`;
+      const peerTenant = `debt-peer-${id}`;
+      await tx.tenant.create({ data:{id:peerTenant,name:'Isolated debt peer'} });
+      const visitData = {person:{key:`history-person-${id}`},date:'2026-11-06',from:'12:00',procedures:[]};
+      for (const recordId of [target,cancelled]) {
+        await tx.record.create({data:{tenantId,recordId,data:visitData}});
+      }
+      const createDebt = (name, tenant, type, record) => tx.$executeRaw`
+        INSERT INTO "LoyaltyPersonalAccountDebt"
+          ("id","tenantId","personKey","sourceType","sourceId","originalAmount","outstandingAmount","occurredAt","createdAt")
+        VALUES (${name+'-'+id},${tenant},${'history-person-'+id},${type},${record},5000,5000,NOW(),NOW() - INTERVAL '1 day')
+      `;
+      const debtPresent = async name => (await tx.$queryRaw`
+        SELECT "id" FROM "LoyaltyPersonalAccountDebt" WHERE "id"=${name+'-'+id}
+      `).length === 1;
+      await createDebt('deleted',tenantId,'record',target);
+      await createDebt('manual',tenantId,'manual',target);
+      await createDebt('cancelled',tenantId,'record',cancelled);
+      await createDebt('no-proof',tenantId,'record',absent);
+      await createDebt('peer',peerTenant,'record',target);
+      await tx.financeOperation.create({data:{tenantId,operationId:`record-payment-${id}`,kind:'payment',
+        sourceType:'record',sourceId:target,occurredAt:new Date(),data:{amount:5000}}});
+      await tx.financeSettlement.create({data:{tenantId,sourceType:'record',sourceId:target,data:{planTotal:5000}}});
+      await tx.record.update({where:{tenantId_recordId:{tenantId,recordId:cancelled}},
+        data:{data:{...visitData,status:'cancelled',attendance:'no-show'}}});
+      assert.equal(await debtPresent('cancelled'), true, 'Cancel and no-show updates do not purge debt');
+      const removal=await deleteRecordRowsInTx(tx,tenantId,target);
+      assert.equal(removal.deleted,1);
+      assert.equal(removal.deletedFinanceOperations,1);
+      assert.equal(removal.deletedSettlements,1);
+      assert.equal(await debtPresent('deleted'), false, 'The underlying debt row is gone');
+      for (const name of ['manual','cancelled','no-proof','peer']) assert.equal(await debtPresent(name),true);
+      const deletedVisitFacts=await tx.$queryRaw`
+        SELECT "data" FROM "BusinessHistoryEvent"
+        WHERE "tenantId"=${tenantId} AND "recordId"=${target} AND "entityType"='record' AND "eventType"='delete'
+      `;
+      assert.equal(deletedVisitFacts[0]?.data?.deleted?.date,'2026-11-06',
+        'Deletion details used by the client notification stay available');
+      await createDebt('legacy',tenantId,'record',target);
+      const migration = readFileSync(new URL('../prisma/migrations/20261220014500_purge_permanently_deleted_record_debt/migration.sql', import.meta.url),'utf8');
+      const repair = migration.slice(migration.indexOf('DELETE FROM "LoyaltyPersonalAccountDebt" AS debt'), migration.lastIndexOf('COMMIT;')).trim().replace(/;$/, '');
+      await tx.$executeRawUnsafe(repair); // Static checked-in migration, on this rolled-back fixture only.
+      assert.equal(await debtPresent('legacy'),false,'Only the exact historical deletion repairs the old row');
+      for (const name of ['manual','cancelled','no-proof','peer']) assert.equal(await debtPresent(name),true);
+      const personToErase = `chain-person-${id}`, otherPerson = `chain-keep-${id}`;
+      const eraseVisit = `chain-visit-${id}`, keepVisit = `chain-keep-visit-${id}`;
+      const eraseDeposit = `chain-deposit-${id}`, keepDeposit = `chain-keep-deposit-${id}`;
+      const makeChain = async (personKey, recordId, depositId, name) => {
+        await tx.person.create({ data:{tenantId,key:personKey,data:{key:personKey,name:'Same name'}} });
+        await tx.record.create({ data:{tenantId,recordId,data:{...visitData,person:{key:personKey}}} });
+        await tx.loyaltyDepositInstance.create({ data:{ id:`deposit-row-${depositId}`,
+          tenantId,depositId,programId:'shared-test-program',personKey,person:{key:personKey},terms:{},
+          initialAmount:10000,principalBalance:10000,benefitBalance:0,balance:10000,fundedAt:new Date(),fundingOperationId:`${depositId}-funding` } });
+        await tx.financeOperation.create({ data:{tenantId,operationId:`${depositId}-funding`,kind:'deposit-funding',
+          sourceType:'deposit',sourceId:depositId,occurredAt:new Date(),data:{person:{key:personKey},walletId:'shared-wallet',amount:10000}} });
+        await tx.financeOperation.create({ data:{tenantId,operationId:`${recordId}-payment`,kind:'payment',
+          sourceType:'record',sourceId:recordId,occurredAt:new Date(),data:{person:{key:personKey},walletId:'shared-wallet',amount:5000}} });
+        await tx.$executeRaw`
+          INSERT INTO "LoyaltyPersonalAccount" ("id","tenantId","personKey","balance") VALUES (${name+'-account-'+id},${tenantId},${personKey},100)
+        `;
+        await tx.$executeRaw`
+          INSERT INTO "LoyaltyPersonalAccountDebt" ("id","tenantId","personKey","sourceType","sourceId","originalAmount","outstandingAmount","occurredAt")
+          VALUES (${name+'-debt-'+id},${tenantId},${personKey},'record',${recordId},5000,5000,NOW())
+        `;
+      };
+      await makeChain(personToErase,eraseVisit,eraseDeposit,'erase');
+      await makeChain(otherPerson,keepVisit,keepDeposit,'keep');
+      const released = [];
+      const removed = await deletePersonChainInTx(tx,tenantId,personToErase,async recordId => {released.push(recordId);});
+      assert.deepEqual(removed,{deleted:1,records:1,deposits:1});
+      assert.deepEqual(released,[eraseVisit]);
+      assert.equal(await tx.person.count({where:{tenantId,key:personToErase}}),0);
+      assert.equal(await tx.record.count({where:{tenantId,recordId:eraseVisit}}),0);
+      assert.equal(await tx.loyaltyDepositInstance.count({where:{tenantId,depositId:eraseDeposit}}),0);
+      assert.equal(await tx.financeOperation.count({where:{tenantId,sourceId:{in:[eraseVisit,eraseDeposit]}}}),0);
+      assert.equal((await tx.$queryRaw`
+        SELECT "id" FROM "BusinessHistoryEvent" WHERE "tenantId"=${tenantId}
+          AND ("personKey"=${personToErase} OR "recordId"=${eraseVisit})
+      `).length,0);
+      assert.equal(await debtPresent('erase-debt'),false);
+      assert.equal(await debtPresent('keep-debt'),true);
+      assert.equal(await tx.person.count({where:{tenantId,key:otherPerson}}),1);
+      assert.equal(await tx.record.count({where:{tenantId,recordId:keepVisit}}),1);
+      assert.equal(await tx.loyaltyDepositInstance.count({where:{tenantId,depositId:keepDeposit}}),1);
+      assert.equal(await tx.financeOperation.count({where:{tenantId,sourceId:{in:[keepVisit,keepDeposit]}}}),2);
+      assert.deepEqual(await deletePersonChainInTx(tx,tenantId,personToErase,async()=>assert.fail('No stock on retry')),{deleted:0});
       throw rollback;
     }, {timeout:30000});
     assert.fail('History smoke transaction should always roll back');

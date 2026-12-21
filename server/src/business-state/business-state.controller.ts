@@ -183,14 +183,19 @@ export class BusinessStateController {
     return this.businessState.upsertPerson(request.auth!.tenantId, key, body, request.auth!);
   }
 
-  @Delete('people/:key')
-  deletePerson(@Req() request: AuthenticatedRequest, @Param('key') key: string) {
-    return this.businessState.deletePerson(request.auth!.tenantId, key, request.auth!);
+  @Delete('people/:key/chain')
+  deletePersonChain(@Req() request: AuthenticatedRequest, @Param('key') key: string) {
+    return this.businessState.deletePersonChain(request.auth!.tenantId, key, request.auth!);
   }
 
   @Put('uei')
   updateUEI(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     return this.businessState.updateUEI(request.auth!.tenantId, body, request.auth!);
+  }
+
+  @Put('records/:recordId/consumables')
+  async saveRecordConsumables(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string, @Body() body: unknown) {
+    return this.businessState.saveRecordConsumables(request.auth!.tenantId, recordId, body);
   }
 
   @Put('records/:recordId')

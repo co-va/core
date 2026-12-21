@@ -1,8 +1,9 @@
 import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
-import { describePriceConditionConflict, resolvePersonPriceCondition } from '../../../core/loyalty/price-condition.js';
-import { activeDepositPriceSources, depositPersonKey, selectedDepositPriceSource } from './deposit-state';
+import { describePriceConditionConflict } from '../../../core/loyalty/price-condition.js';
+import { depositPersonKey, expireDepositInstances } from './deposit-state';
+import { planProfessionalPriceCondition } from '../finance/professional-payment-plan';
 
 type JsonObject = Record<string, any>;
 type Db = PrismaService | Prisma.TransactionClient;
@@ -26,6 +27,18 @@ export function visitDatePriceMoment(value: unknown): Date {
   return at;
 }
 
+export async function resolveActiveDepositPriceCondition(
+  db: Db, tenantId: string, key: string, at: Date, extraSources: JsonObject[] = [],
+) {
+  if (key) await expireDepositInstances(db, tenantId);
+  const deposits = key ? await db.loyaltyDepositInstance.findMany({
+    where: { tenantId, personKey: key },
+    orderBy: [{ fundedAt: 'asc' }, { createdAt: 'asc' }],
+    select: { depositId: true, programId: true, programName: true, fundedAt: true, status: true, terms: true },
+  }) : [];
+  return planProfessionalPriceCondition('automatic', at, deposits, extraSources);
+}
+
 export async function resolvePersonPricePercent(
   db: Db,
   tenantId: string,
@@ -33,9 +46,7 @@ export async function resolvePersonPricePercent(
   at = new Date(),
   extraSources: JsonObject[] = [],
 ) {
-  const key = depositPersonKey(personValue);
-  const programSources = key ? await activeDepositPriceSources(db, tenantId, key, at) : [];
-  const condition = resolvePersonPriceCondition(null, [...programSources, ...extraSources]);
+  const condition = await resolveActiveDepositPriceCondition(db,tenantId,depositPersonKey(personValue),at,extraSources);
   if (condition.conflict) {
     throw new BadRequestException(`Программная процентная скидка задваивается: ${describePriceConditionConflict(condition)}. Оставьте один программный источник процентного условия.`);
   }
@@ -53,10 +64,18 @@ export async function resolveSelectedRecordProgramPricePercent(
   // An assigned deposit is automatic unless an explicit different program
   // selection overrides it. Only one active percentage source is permitted.
   if (!text(selected.type)) return resolvePersonPricePercent(db, tenantId, personValue, at);
-  if (text(selected.type) !== 'deposit') return resolvePersonPriceCondition(null, []);
+  if (text(selected.type) !== 'deposit') return planProfessionalPriceCondition('other', at, []);
   const personKey = depositPersonKey(personValue);
-  const source = personKey
-    ? await selectedDepositPriceSource(db, tenantId, personKey, text(selected.assignmentId), at)
-    : null;
-  return resolvePersonPriceCondition(null, source ? [source] : []);
+  const id = text(selected.assignmentId);
+  if (!personKey || !id) return planProfessionalPriceCondition('selected', at, []);
+  await expireDepositInstances(db, tenantId, id);
+  const row = await db.loyaltyDepositInstance.findUnique({
+    where: { tenantId_depositId: { tenantId, depositId: id } },
+    select: { depositId: true, programId: true, programName: true, personKey: true, fundedAt: true, status: true, terms: true },
+  });
+  if (!row) throw new BadRequestException('Выбранный депозит не найден');
+  if (row.personKey !== personKey) throw new BadRequestException('Выбранный депозит принадлежит другому человеку');
+  const condition = await planProfessionalPriceCondition('selected', at, [row]);
+  if (condition.unavailable) throw new BadRequestException(`Депозит «${row.programName || 'Депозит'}» недоступен`);
+  return condition;
 }

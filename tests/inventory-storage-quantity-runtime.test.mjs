@@ -1,3 +1,5 @@
+import {installProfessionalPlannerFixture} from './warehouse-planner-fixture.mjs';
+await installProfessionalPlannerFixture();
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
@@ -7,12 +9,23 @@ const items=[{id:'db-a',itemId:'a',tenantId:'tenant',name:'Краска',unit:'�
 const moves=[];
 const lines=[{tenantId:'tenant',inventoryItemId:'db-a',storageLocationId:'A',direction:'IN',quantity:85}];
 const db={
-  $queryRaw:async()=>[],
+  $queryRaw:async (sql,...args)=>String(sql).includes('InventoryStorageLocation')
+    ? args[1].values.filter(id=>['A','B'].includes(id)).map(locationId=>({locationId})) : [],
   $transaction:async fn=>fn(db),
   inventoryStorageLocation:{findMany:async({where})=>where.locationId.in.filter(id=>['A','B'].includes(id)).map(locationId=>({locationId}))},
   inventoryItem:{findMany:async({where})=>items.filter(x=>x.tenantId===where.tenantId&&where.itemId.in.includes(x.itemId))},
   inventoryMovement:{findFirst:async({where})=>moves.find(x=>x.tenantId===where.tenantId&&x.movementId===where.movementId),create:async({data})=>{const row={id:'m'+moves.length,...data};moves.push(row);return row;}},
-  inventoryMovementLine:{findMany:async({where})=>lines.filter(x=>x.tenantId===where.tenantId&&x.inventoryItemId===where.inventoryItemId&&x.storageLocationId===where.storageLocationId),create:async({data})=>{lines.push(data);return data;}},
+  inventoryMovementLine:{groupBy:async({where})=>{
+    const groups=new Map();
+    for(const row of lines.filter(x=>x.tenantId===where.tenantId&&x.storageLocationId===where.storageLocationId&&where.inventoryItemId.in.includes(x.inventoryItemId))){
+      const key=row.inventoryItemId+':'+row.direction;
+      const value=groups.get(key)||{inventoryItemId:row.inventoryItemId,direction:row.direction,_sum:{quantity:0,containerDelta:0}};
+      value._sum.quantity+=Number(row.quantity);
+      value._sum.containerDelta+=Number(row.containerDelta||0);
+      groups.set(key,value);
+    }
+    return [...groups.values()];
+  },findMany:async({where})=>lines.filter(x=>x.tenantId===where.tenantId&&x.inventoryItemId===where.inventoryItemId&&x.storageLocationId===where.storageLocationId),create:async({data})=>{lines.push(data);return data;}},
 };
 const svc=new InventoryService(db,{});
 const stock=site=>Math.round(lines.filter(x=>x.storageLocationId===site).reduce((s,x)=>s+(x.direction==='OUT'?-1:1)*Number(x.quantity),0)*1000)/1000;

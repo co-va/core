@@ -26,7 +26,11 @@ export function scopeFor(file,repository='core'){
   const exact=DEVELOPMENT_CATALOG.flatMap(m=>m.criteria.filter(c=>c.work?.source?.repo===repository&&c.work.source.path===file).map(c=>c.key));
   const domain=repository==='core'?file.match(/^server\/src\/([^/]+)\//)?.[1]:null;
   const mapped=(coreDomains[domain]||[]).flatMap(k=>byMechanism.get(k)||[]);
-  const allowed=[...new Set([...exact,...mapped])];
+  // This shared schema also stores warehouse data and its price queue.
+  // Keep the warehouse's own evidence eligible alongside the other models.
+  const schemaDomains=repository==='core'&&file==='server/prisma/schema.prisma'
+    ? ['inventory','products','cost'].flatMap(id=>byMechanism.get(id)||[]) : [];
+  const allowed=[...new Set([...exact,...mapped,...schemaDomains])];
   if(allowed.length)return {allowed};
   // Infrastructure can be recorded without inventing a business criterion. Unknown runtime paths require a real criterion.
   if(/^(?:admin\/|landing\/|\.github\/|tests\/|scripts\/|server\/scripts\/|ui\/|css\/)/.test(file)||/^(?:package(?:-lock)?\.json|Dockerfile(?:\..*)?|docker-compose.*\.ya?ml|nginx\.conf|amvera\.ya?ml|\.gitignore)$/.test(file))return {allowed:['platform',...criterionIds]};

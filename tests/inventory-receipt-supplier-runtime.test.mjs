@@ -28,7 +28,8 @@ const allocations = [
 const empty = { findMany: async () => [] };
 let queries = 0;
 const db = {
-  inventoryItem: empty, inventoryUnitCostPeriod: empty, inventoryLot: empty, inventorySupplierOffer: empty,
+  inventoryCostRefresh: empty, $transaction: async (operations)=>Promise.all(operations),
+  inventoryItem: empty, inventoryLot: empty, inventorySupplierOffer: empty,
   inventoryPurchaseOrder: empty, inventoryStorageLocation: empty,
   inventoryResourceProgress: empty, inventoryResourceEvent: empty,
   inventoryClassificationGroup: empty, inventoryLocationTarget: empty,

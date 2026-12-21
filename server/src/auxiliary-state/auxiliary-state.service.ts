@@ -226,6 +226,12 @@ export class AuxiliaryStateService {
         throw new BadRequestException('Укажите, показывать ли карты программы клиентам.');
       }
       const previous = beforeById.get(id);
+      if (previous && typeof entity.showToAll === 'boolean' && entity.showToAll !== previous.showToAll) {
+        // Already-deployed clients also send updatedAt with visibility. Preserve
+        // the contractual snapshot timestamp rather than accepting a terms edit.
+        if (Object.hasOwn(previous, 'updatedAt')) entity.updatedAt = previous.updatedAt;
+        else delete entity.updatedAt;
+      }
       if (previous && JSON.stringify(stable(protectedDepositSnapshot(previous))) !== JSON.stringify(stable(protectedDepositSnapshot(entity)))) {
         throw new ConflictException('Условия созданной депозитной программы нельзя изменять. Создайте новую программу.');
       }
@@ -323,6 +329,76 @@ export class AuxiliaryStateService {
       }
       return { wallets: current.wallets, recovered: [], unresolvedIds };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 30000, maxWait: 10000 });
+  }
+
+  // Professional sends the appearance it already presents. Initialize the
+  // same record only if no appearance exists; never edit a created card here.
+  async initializeUnsetCardViews(tenantId: string, platformAccountId: string, value: unknown) {
+    const body = objectValue(value);
+    const hasView = (value: unknown) => {
+      const current = objectValue(value);
+      return Array.isArray(current.lines) || (current.gradient != null && typeof current.gradient === 'object' && !Array.isArray(current.gradient));
+    };
+    const valid = (value: unknown) => {
+      const layout = objectValue(value);
+      return Array.isArray(layout.lines) && layout.lines.length === 9
+        && layout.lines.every((row: unknown) => ['left', 'center', 'right'].every(
+          (column) => typeof objectValue(objectValue(objectValue(row).cells)[column]).field === 'string',
+        ));
+    };
+    const rows = (items: unknown) => (Array.isArray(items) ? items : []).slice(0, 100)
+      .map(objectValue).filter((row) => text(row.key) && valid(row.appearance));
+    const spaces = rows(body.workplaces);
+    const programs = rows(body.depositPrograms);
+    const alreadyShared = (await this.prisma.businessAuxiliaryState.findUnique({
+      where: { tenantId }, select: { data: true, updatedAt: true },
+    }));
+    const savedViews = normalize(alreadyShared?.data).cardAppearanceTemplates;
+    const hasShared = (scope: string) => savedViews.some((view) => text(view.scope) === scope && hasView(view.appearance));
+    const result = { profile: 0, workplaces: 0, depositPrograms: 0 };
+
+    if (valid(body.profile)) {
+      const row = await this.prisma.profile.findUnique({ where: { tenantId_platformAccountId: { tenantId, platformAccountId } } });
+      if (row && !hasView(row.cardAppearance)) {
+        result.profile = (await this.prisma.profile.updateMany({
+          where: { tenantId, id: row.id, updatedAt: row.updatedAt },
+          data: { cardAppearance: json(body.profile) },
+        })).count;
+      }
+    }
+    for (const candidate of hasShared('workplace') ? [] : spaces) {
+      const row = await this.prisma.workplace.findUnique({ where: { tenantId_key: { tenantId, key: text(candidate.key) } } });
+      if (!row || row.deletedAt || hasView(row.cardAppearance)) continue;
+      result.workplaces += (await this.prisma.workplace.updateMany({
+        where: { tenantId, id: row.id, deletedAt: null, updatedAt: row.updatedAt },
+        data: { cardAppearance: json(candidate.appearance) },
+      })).count;
+    }
+    for (const candidate of hasShared('loyalty-deposit') ? [] : programs) {
+      const row = await this.prisma.loyaltyDepositProgram.findUnique({
+        where: { tenantId_programId: { tenantId, programId: text(candidate.key) } },
+      });
+      const current = objectValue(row?.data);
+      if (!row || current.archivedAt || hasView(current.cardAppearance)) continue;
+      result.depositPrograms += (await this.prisma.loyaltyDepositProgram.updateMany({
+        where: { tenantId, id: row.id, updatedAt: row.updatedAt },
+        data: { data: json({ ...current, cardAppearance: candidate.appearance }) },
+      })).count;
+    }
+    if (alreadyShared && valid(body.personalAccount) && !hasShared('loyalty-personal-account')) {
+      const row = objectValue(alreadyShared.data);
+      await this.prisma.businessAuxiliaryState.updateMany({
+        where: { tenantId, updatedAt: alreadyShared.updatedAt },
+        data: { data: json({
+          ...row,
+          cardAppearanceTemplates: [
+            ...savedViews.filter((view) => text(view.scope) !== 'loyalty-personal-account'),
+            { scope: 'loyalty-personal-account', appearance: body.personalAccount, updatedAt: new Date().toISOString() },
+          ],
+        }) },
+      });
+    }
+    return result;
   }
 
   async updateDataset(tenantId: string, dataset: string, body: unknown) {

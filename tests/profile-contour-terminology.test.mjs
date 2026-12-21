@@ -8,6 +8,7 @@ const self = relative(root, fileURLToPath(import.meta.url)).replaceAll('\\', '/'
 const extensions = new Set(['.js', '.mjs', '.ts', '.prisma', '.html', '.json']);
 const excludedPrefixes = [
   'node_modules/',
+  'server/node_modules/',
   '.git/',
   'server/prisma/migrations/',
 ];

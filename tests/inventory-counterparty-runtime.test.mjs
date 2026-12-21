@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import {installProfessionalPlannerFixture} from './warehouse-planner-fixture.mjs';
+await installProfessionalPlannerFixture();
 
 const require = createRequire(import.meta.url);
 require('../server/node_modules/reflect-metadata');
@@ -29,9 +31,10 @@ const createCompany = async ({ data }) => {
   return item;
 };
 const findCompanies = async ({ where }) => companies.filter(row => row.tenantId === where.tenantId
-  && !row.archivedAt && (!where.name || row.name.toLocaleLowerCase('ru-RU') ===
-    String(where.name.equals).toLocaleLowerCase('ru-RU')));
+  && !row.archivedAt && (!where.name || row.name.toLocaleLowerCase('ru-RU') === String(where.name.equals).toLocaleLowerCase('ru-RU'))
+  && (!where.OR || where.OR.some(value=>row.name.toLocaleLowerCase('ru-RU')===String(value.name.equals).toLocaleLowerCase('ru-RU'))));
 const priceListRepository = {
+  findMany:async ({where={}}={})=>lists.filter(row=>Object.entries(where).every(([key,value])=>row[key]===value)),
   findFirst: async ({ where={},orderBy={revision:'desc'} } = {}) => {
     const scoped=lists.filter(row=>(!where.tenantId||row.tenantId===where.tenantId)
       &&(!where.counterpartyId||row.counterpartyId===where.counterpartyId)
@@ -56,7 +59,7 @@ const priceListRepository = {
   update:async ({where,data})=>{const value=lists.find(row=>row.id===where.id);assert.ok(value);Object.assign(value,data);return value;},
 };
 const matchingCatalogRows = (where = {}) => rows.filter(row =>
-  (!where.priceListId || row.priceListId === where.priceListId)
+  (!where.priceListId || (where.priceListId.in?where.priceListId.in.includes(row.priceListId):row.priceListId===where.priceListId))
   && (!where.supplierSku?.in || where.supplierSku.in.includes(row.supplierSku))
   && (!where.id?.in || where.id.in.includes(row.id))
   && (where.excludedAt === null ? !row.excludedAt

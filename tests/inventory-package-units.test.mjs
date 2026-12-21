@@ -1,16 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createHash as createHashForTest } from 'node:crypto';
+import {importProfessional} from './warehouse-planner-fixture.mjs';
 
-let code=readFileSync('server/src/inventory/inventory-usage.ts','utf8');
-code=code.replace(/^export type InventoryAmountUnit = .*;\n/m,'')
-  .replace(/export function /g,'function ')
-  .replace(/value: unknown/g,'value').replace(/value: number/g,'value')
-  .replace(/\): InventoryAmountUnit \| null/g,')')
-  .replace(/item: \{[\s\S]*?\}, quantity: number, enteredUnit: unknown, roundToStockPrecision = true\): number/g,
-    'item, quantity, enteredUnit, roundToStockPrecision = true)');
-const { canonicalInventoryUnit, stockQuantityForUnit } =
-  new Function(code+';return {canonicalInventoryUnit,stockQuantityForUnit};')();
+
+const {canonicalInventoryUnit,stockQuantityForUnit}=await importProfessional('core/inventory/stock-movement-quantity.js');
 
 assert.equal(canonicalInventoryUnit('уп.'),'уп.');
 assert.equal(canonicalInventoryUnit('пачка'),'уп.');
@@ -25,16 +19,39 @@ assert.equal(stockQuantityForUnit({unit:'шт.',conversionRules:[{unit:'г',stoc
 assert.throws(()=>stockQuantityForUnit({unit:'шт.',packageQuantity:null},1,'уп.'),/количество внутри упаковки/i);
 assert.throws(()=>stockQuantityForUnit({unit:'шт.',packageQuantity:100},1.5,'уп.'),/целым/i);
 assert.throws(()=>stockQuantityForUnit({unit:'г'},1,'мл'),/нельзя пересчитать/i);
-assert.match(readFileSync('server/src/inventory/inventory.service.ts','utf8'),/\['шт\.', 'уп\.'\]\.includes\(requestedUnit\)/);
+
 console.log('PASS: sale and consumption of whole packs, stock units and physical container counts');
+
+ // Known physical contents override a stale or missing conversion on a piece card.
+const actualTube={unit:'шт.',receiptUnit:'шт.',packageQuantity:1,netPackageWeight:87,nominalQuantity:87,nominalUnit:'г'};
+assert.equal(stockQuantityForUnit({...actualTube,conversionRules:[{unit:'г',stockPerUnit:1}]},1,'г',false),1/87);
+assert.equal(stockQuantityForUnit({...actualTube,conversionRules:[]},1,'г',false),1/87);
+assert.equal(stockQuantityForUnit({unit:'г',receiptUnit:'шт.',packageQuantity:1,netPackageWeight:87},2,'шт.'),174);
+assert.equal(stockQuantityForUnit({unit:'шт.',receiptUnit:'шт.',netPackageWeight:900},30,'г',false),30/900);
+assert.equal(stockQuantityForUnit({unit:'шт.',receiptUnit:'шт.',nominalUnit:'мл',nominalQuantity:100},5,'мл',false),0.05);
+assert.equal(stockQuantityForUnit({unit:'шт.',receiptUnit:'уп.',packageQuantity:100},2,'уп.'),200);
+assert.throws(()=>stockQuantityForUnit({unit:'г',receiptUnit:'шт.',packageQuantity:1},1,'шт.'),/содержимое/);
+assert.equal(Math.round(1075.25*stockQuantityForUnit(actualTube,1,'г',false)*10000)/10000,12.3592);
+
+const {projectConsumptionGroups}=await importProfessional('backend/inventory/consumption-group-plan.mjs');
+const pooled=projectConsumptionGroups({
+  groups:[{groupId:'pooled',name:'Общий материал',unit:'г',itemIds:['a','b']}],
+  stock:[
+    {itemId:'a',unit:'шт.',receiptUnit:'шт.',balance:1,grossWeight:1000,tareWeight:150,baseUnitPrice:8000,conversionRules:[{unit:'г',stockPerUnit:1}]},
+    {itemId:'b',unit:'шт.',receiptUnit:'шт.',balance:1,grossWeight:1000,tareWeight:150,baseUnitPrice:12000,conversionRules:[]},
+  ],
+}).groups[0];
+assert.equal(pooled.physicalBalance,1700);
+assert.equal(pooled.knownStockValue,20000);
+assert.equal(pooled.averageUnitCost,11.7647);
+assert.equal(pooled.costComplete,true);
+console.log('PASS: pooled material 20000 / (2000 - 300) = 11.7647 per gram');
+
 
 
 // The offer quantity is a fact; a missing pack size cannot become one.
 const pricingSource=readFileSync('server/src/inventory/inventory-pricing.ts','utf8');
-const pricingJs=pricingSource.slice(pricingSource.indexOf('function validNumber'))
-  .replace(/export function /g,'function ')
-  .replace(/: PriceValue|: OfferPrice|: number \| null|: number/g,'');
-const unitPrice=new Function(pricingJs+';return supplierOfferUnitPrice;')();
+const {offerUnitPrice:unitPrice}=await importProfessional('core/inventory/supplier-offer-pricing.js');
 assert.equal(unitPrice({actualPrice:1075.25}),null);
 assert.equal(unitPrice({actualPrice:1360,unitsPerOffer:85}),16);
 assert.doesNotMatch(pricingSource,/resolveInventoryBasePricing/);
@@ -44,7 +61,7 @@ const costingSource=readFileSync('server/src/inventory/inventory.service.ts','ut
  // actual PostgreSQL by server/scripts/check-inventory-unit-cost.mjs.
  // Do not prohibit sharing a resolver or pin the read/write implementation.
 assert.doesNotMatch(costingSource,/maxKnownUnitCostInTx/);
-assert.match(costingSource,/const keepSavedCost = preserveCosts \|\| movement.kind === 'CONSUMPTION'/);
+assert.match(costingSource,/planProfessionalPurchaseOrder\('lot-rebuild'/);
 console.log('PASS: inventory price and quantity invariants; dated amounts covered by PostgreSQL smoke');
 
 // Old deployed clients may still ask for a recovery preview. It must not

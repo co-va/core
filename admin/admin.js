@@ -360,35 +360,11 @@ function adminSectionLabel() {
   return ADMIN_SECTIONS.find((item) => item.id === state.section)?.label || 'Пользователи';
 }
 
-// Apply the Professional compact table contract to existing native registries.
-function bindCompactTables(content) {
-  function connect(table) {
-    const frame = table.parentElement;
-    if (!frame || frame.classList.contains('ui-data-table')) return;
-    frame.classList.add('ui-data-table', 'ui-data-table--compact');
-    frame.tabIndex = 0;
-    frame.setAttribute('role', 'region');
-    frame.setAttribute('aria-label', table.closest('section')?.querySelector('h2')?.textContent.trim() || adminSectionLabel());
-  }
-  const observer = new MutationObserver(records => {
-    for (const record of records) for (const node of record.addedNodes) {
-      if (node.nodeType !== 1) continue;
-      if (node.matches('table.admin-table')) connect(node);
-      node.querySelectorAll('table.admin-table').forEach(connect);
-    }
-  });
-  observer.observe(content, {childList:true, subtree:true});
-  content.querySelectorAll('table.admin-table').forEach(connect);
-  return () => observer.disconnect();
-}
-
 function watchAdminBreakpoint(dispose = () => {}) {
-  const disconnect = bindCompactTables(app.querySelector('[data-content]'));
   const breakpoint = window.matchMedia('(max-width: 760px)');
   const changed = () => { if (state.admin) renderShell(); };
   breakpoint.addEventListener('change', changed);
   cleanupMobileShell = () => {
-    disconnect();
     breakpoint.removeEventListener('change', changed);
     dispose();
     cleanupMobileShell = null;
@@ -420,33 +396,25 @@ function bindAdminSessionControls() {
 function renderMobileShell() {
   const mobileSections = ADMIN_SECTIONS.filter((item) => !item.desktopOnly);
   if (!mobileSections.some((item) => item.id === state.section)) state.section = 'overview';
-  const deck = v2CardDeck(mobileSections, { axis: 'x', active: state.section, data: 'data-section', className: 'v2-deck--root', role: 'root', level: 'f' })
+  const deck = v2CardDeck(mobileSections, { active: state.section, data: 'data-section' })
     + '<div class="admin-mobile-deck-footer"><span>' + escapeHtml(state.admin?.account?.email || '') + '</span>'
     + adminSessionIcon('push')
     + adminSessionIcon('logout') + '</div>';
   const header = v2Header({
-    a: { label: state.admin?.account?.email || 'Администратор' },
-    b: { label: adminSectionLabel(), data: 'data-admin-deck-toggle', aria: 'Открыть меню' },
+    b: { label: adminSectionLabel(), subtitle: 'Администратор' },
+    c: { kind: 'mode', data: 'data-admin-deck-toggle', aria: 'Разделы' },
   });
   app.innerHTML = v2Shell({
     header, deck,
     body: '<div class="admin-content" data-content></div>',
-    className: 'v2-app--workspace admin-mobile-app',
+    className: 'admin-mobile-app',
   });
   const root = app.querySelector('[data-v2-app]');
   const toggle = app.querySelector('[data-admin-deck-toggle]');
   const deckNode = app.querySelector('[data-v2-card-deck][data-v2-deck-level="f"]');
-  const syncMenu = open => {
-    toggle.setAttribute('aria-expanded', String(open));
-    toggle.setAttribute('aria-label', open ? 'Закрыть меню' : adminSectionLabel() + ', открыть меню');
-    toggle.querySelector('.v2-header__title-label').textContent = open ? 'Меню' : adminSectionLabel();
-    root.querySelector('[data-v2-fe]').inert = !open;
-    root.querySelector('[data-v2-front]').inert = open;
-  };
-  syncMenu(false);
   const toggleDeck = (open) => {
     const value = setV2DeckOpen(root, open);
-    syncMenu(value);
+    toggle.setAttribute('aria-expanded', String(value));
     if (value) {
       const active = deckNode?.querySelector('.is-active');
       if (active && deckNode) {
@@ -459,12 +427,11 @@ function renderMobileShell() {
     activeId: state.section,
     onRootSelect: (id) => {
       if (!mobileSections.some((item) => item.id === id)) return;
-      state.section = id;
       toggleDeck(false);
-      root.classList.add('is-z-entering');
+      state.section = id;
       renderCurrentSection();
     },
-    onDeckOpenChange: syncMenu,
+    onDeckOpenChange: (open) => toggle.setAttribute('aria-expanded', String(open)),
   });
   toggle.addEventListener('click', () => toggleDeck(!root.classList.contains('is-deck-open')));
   const keydown = (event) => { if (event.key === 'Escape') toggleDeck(false); };
@@ -509,7 +476,7 @@ function renderShell() {
 
 function setActiveSection(title) {
   const titleNode = app.querySelector('[data-toolbar-title], .admin-mobile-app .v2-header__title-label');
-  if (titleNode && !titleNode.closest('.is-deck-open')) titleNode.textContent = title;
+  if (titleNode) titleNode.textContent = title;
   app.querySelectorAll('[data-section]').forEach((button) => {
     button.classList.toggle('is-active', button.dataset.section === (state.section));
   });

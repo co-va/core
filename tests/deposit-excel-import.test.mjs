@@ -1,36 +1,12 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
-import { runInNewContext } from 'node:vm';
-import { createHash, randomUUID } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { importProfessional, installProfessionalPlannerFixture } from './warehouse-planner-fixture.mjs';
 
-const source = readFileSync(new URL('../server/src/loyalty/deposit-excel-plan.ts', import.meta.url), 'utf8')
-  .replace(/^import .+;\s*$/gm, '').replaceAll('export ', '');
-const history = readFileSync(new URL('../server/src/loyalty/deposit-history.ts', import.meta.url), 'utf8')
-  .replaceAll('export ', '');
-const { depositHistoricalLedger } = runInNewContext(
-  stripTypeScriptTypes(history, { mode: 'strip' }) + '\n({ depositHistoricalLedger })',
-  { Error, Date });
-const sourceFormat = readFileSync(new URL('../server/src/loyalty/deposit-excel-format.ts', import.meta.url), 'utf8');
-const dayPart = sourceFormat.slice(sourceFormat.indexOf('function plain('), sourceFormat.indexOf('function widths('))
-  .replaceAll('export ', '');
-const { excelDay } = runInNewContext(
-  stripTypeScriptTypes(dayPart, { mode: 'strip' }) + '\n({ excelDay })',
-  { Error, Date, BadRequestException: class extends Error {} });
-const { planDepositExcel } = runInNewContext(
-  stripTypeScriptTypes(source, { mode: 'strip' }) + '\n({ planDepositExcel })',
-  {
-    Error, Date, Math, Map, Set, Number, JSON, Object,
-    createHash, randomUUID, excelDay, depositHistoricalLedger,
-    depositTermActiveAt: (terms, at) => {
-      const t = terms || {};
-      if (t.termMode !== 'dated') return true;
-      const date = at.toISOString().slice(0, 10);
-      return date >= t.termStartDate && date <= t.termEndDate;
-    },
-    normalizePhone: p => String(p || '').replace(/\D/g, ''),
-  });
-
+const require = createRequire(import.meta.url);
+const { planDepositExcel } = require('../server/dist/loyalty/deposit-excel-plan.js');
+const { depositHistoricalLedger } = await importProfessional('backend/finance/deposit-net-ledger.mjs');
+const resetPlanner = await installProfessionalPlannerFixture();
+try {
 const row = (row, date, action, amount, more = {}) => ({
   row, programName:'Ромашка',amountMode:'',nominal:'',termMode:'',
   termStartDate:'',termEndDate:'',benefitType:'',benefitPercent:'',
@@ -108,3 +84,6 @@ assert.equal(distinctNames.errors.length,0,JSON.stringify(distinctNames.errors))
 assert.equal(distinctNames.people.length,2,'Same name with different phone must never be merged');
 assert.notEqual(distinctNames.events[0].personKey,distinctNames.events[1].personKey);
 console.log('Deposit Excel import plan: seven domain regressions PASS');
+} finally {
+  resetPlanner();
+}

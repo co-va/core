@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const self = relative(root, fileURLToPath(import.meta.url)).replaceAll('\\', '/');
 const extensions = new Set(['.js', '.mjs', '.ts', '.prisma']);
-const excludedPrefixes = ['node_modules/', '.git/', 'server/prisma/migrations/'];
+// Exclude installed third-party examples, not checked-in or built application code.
+const excludedPrefixes = ['node_modules/', 'server/node_modules/', '.git/', 'server/prisma/migrations/'];
 const retiredModel = new RegExp(['model ', 'User', ' \\{'].join(''));
 const retiredId = new RegExp(['\\buser', 'Id\\b'].join(''));
 const retiredPrisma = new RegExp(['prisma\\.', 'user\\b'].join(''));

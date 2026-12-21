@@ -1,4 +1,4 @@
-import { BadGatewayException, BadRequestException, GatewayTimeoutException, HttpException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Param, Patch, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { InventoryService } from './inventory.service';
@@ -21,12 +21,6 @@ export class InventoryController {
   @Get()
   snapshot(@Req() request: AuthenticatedRequest) {
     return this.inventory.snapshot(request.auth!.tenantId);
-  }
-
-  // Storage facts only. Professional owns warehouse analytics and unit presentation.
-  @Get('items/:itemId/stock-facts')
-  itemStockFacts(@Req() request: AuthenticatedRequest, @Param('itemId') itemId: string) {
-    return this.inventory.itemStockFacts(request.auth!.tenantId, itemId);
   }
 
   @Post('cost-repair/preview')
@@ -212,6 +206,18 @@ export class InventoryController {
     return this.inventory.updatePurchaseOrder(request.auth!.tenantId, orderId, body);
   }
 
+  @Post('orders/:orderId/defer')
+  deferOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.deferPurchaseOrder(request.auth!.tenantId, orderId, body,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
+  }
+
+  @Post('orders/:orderId/adjust-follow-up')
+  adjustLinkedOrder(@Req() request:AuthenticatedRequest,@Param('orderId') orderId:string,@Body() body:unknown) {
+    return this.inventory.adjustLinkedPurchaseOrder(request.auth!.tenantId,orderId,body,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
+  }
+
   @Post('orders/:orderId/correct')
   correctOrder(@Req() request: AuthenticatedRequest,@Param('orderId') orderId: string,@Body() body: unknown) {
     return this.inventory.correctPurchaseOrder(request.auth!.tenantId,orderId,body);
@@ -220,6 +226,11 @@ export class InventoryController {
   @Patch('orders/:orderId/note')
   updateOrderNote(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
     return this.inventory.updatePurchaseOrderNote(request.auth!.tenantId, orderId, body);
+  }
+
+  @Patch('orders/:orderId/line-availability')
+  updateOrderLineAvailability(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.updateOrderLineAvailability(request.auth!.tenantId, orderId, body);
   }
 
   @Post('orders/:orderId/counterparty')
@@ -232,60 +243,38 @@ export class InventoryController {
     return this.inventory.deletePurchaseOrder(request.auth!.tenantId, orderId);
   }
 
-  // Core owns the persisted, tenant-scoped facts; Professional owns rendering.
+  // Download/share only a saved, tenant-owned supplier document.
   @Get('orders/:orderId/export-data')
-  orderExportData(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string) {
-    return this.documents.supplierDocument(request.auth!.tenantId, orderId);
+  orderExportData(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Query('stage') stage?:string) {
+    return stage===undefined?this.documents.supplierDocument(request.auth!.tenantId, orderId):
+      this.documents.supplierDocument(request.auth!.tenantId, orderId, stage);
   }
 
-  // Preserve the published API contract for existing Professional clients.
-  // This route is transport only; there is no second PDF/XLSX renderer in Core.
   @Get('orders/:orderId/export/:format')
   async exportOrder(
     @Req() request: AuthenticatedRequest,
     @Param('orderId') orderId: string,
     @Param('format') format: string,
     @Res() response: import('express').Response,
+    @Query('stage') stage?:string,
   ) {
-    if (format !== 'pdf' && format !== 'xlsx') {
-      throw new BadRequestException('Формат: PDF или Excel');
-    }
-    const origin = new URL(process.env.PROFESSIONAL_SERVER_ORIGIN || 'https://prof.va-tools.ru');
-    if (origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash ||
-        (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['localhost','127.0.0.1'].includes(origin.hostname)))) {
-      throw new BadGatewayException('Сервер Professional недоступен.');
-    }
-    const url = new URL('/api/professional/inventory/orders/' + encodeURIComponent(orderId) + '/export/' + format, origin);
-    const contentType = format === 'pdf' ? 'application/pdf'
-      : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-    let bytes: Buffer;
-    try {
-      const upstream = await fetch(url, {
-        method: 'GET', headers: { authorization: String(request.headers.authorization || ''), accept: contentType },
-        redirect: 'error', signal: AbortSignal.timeout(50000), cache: 'no-store',
-      });
-      if (!upstream.ok) {
-        if (upstream.body) await upstream.body.cancel().catch(() => {});
-        if ([401,403,404].includes(upstream.status)) throw new HttpException('Заказ недоступен.', upstream.status);
-        if (upstream.status === 504) throw new GatewayTimeoutException('Сервер Professional не ответил.');
-        throw new BadGatewayException('Не удалось подготовить файл заказа.');
-      }
-      if (upstream.headers.get('content-type')?.split(';')[0].trim() !== contentType) {
-        if (upstream.body) await upstream.body.cancel().catch(() => {});
-        throw new BadGatewayException('Получен неверный формат заказа.');
-      }
-      bytes = Buffer.from(await upstream.arrayBuffer());
-      if (!bytes.length) throw new BadGatewayException('Получен пустой файл заказа.');
-    } catch (error) {
-      if (error instanceof HttpException) throw error;
-      if (error instanceof Error && error.name === 'TimeoutError') throw new GatewayTimeoutException('Сервер Professional не ответил.');
-      throw new BadGatewayException('Сервер Professional недоступен.');
-    }
+    if (format !== 'pdf' && format !== 'xlsx') throw new BadRequestException('Формат: PDF или Excel');
+    const file = await this.documents.download(orderId, format, request.get('authorization'),stage);
     const label = String(orderId).replaceAll('-', '').slice(0, 12).toUpperCase().replace(/[^A-Z0-9_]/g, '_');
-    response.setHeader('Content-Type', contentType);
+    response.setHeader('Content-Type', file.contentType);
     response.setHeader('Content-Disposition', `attachment; filename="zakaz_${label}.${format}"`);
     response.setHeader('Cache-Control', 'private, no-store');
-    response.send(bytes);
+    response.send(file.bytes);
+  }
+
+  @Post('orders/:orderId/cancel-receipt-and-payment')
+  cancelReceivedOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.cancelReceivedPurchaseOrder(request.auth!.tenantId,orderId,body);
+  }
+
+  @Post('orders/:orderId/cancel-payment')
+  cancelOrderPayment(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
+    return this.inventory.cancelPurchaseOrderPayment(request.auth!.tenantId,orderId,body);
   }
 
   @Post('orders/:orderId/pay')
@@ -307,7 +296,8 @@ export class InventoryController {
 
   @Post('orders/:orderId/receive')
   receiveOrder(@Req() request: AuthenticatedRequest, @Param('orderId') orderId: string, @Body() body: unknown) {
-    return this.inventory.receivePurchaseOrder(request.auth!.tenantId, orderId, body);
+    return this.inventory.receivePurchaseOrder(request.auth!.tenantId, orderId, body,
+      request.headers.origin==='https://professional-volokovykh.msk1.amvera.tech');
   }
 
   @Post('movements')

@@ -121,10 +121,20 @@ button,input,select,textarea{font:inherit}
   }
   #admin-app:has(.admin-mobile-app){position:fixed;inset:0;overflow:hidden;background:var(--surface-dark)}
   .admin-mobile-app{
-    --app-max-width:100%;
+    --app-max-width:390px;
     --v2-base:var(--surface-dark);--v2-ink:var(--text);--v2-white:var(--white);
     --v2-z-radius:34px;
-    min-width:0;max-width:100%;margin:0 auto
+    min-width:0;max-width:min(100%,390px);margin:0 auto
+  }
+  .admin-mobile-app .v2-header{
+    grid-template-columns:minmax(0,1fr) 46px;
+    gap:10px;padding:8px 10px 8px 18px
+  }
+  .admin-mobile-app .v2-header__title{grid-column:1;font-size:18px}
+  .admin-mobile-app .v2-header__slot--c{grid-column:2}
+  .admin-mobile-app .v2-header__slot--c .v2-header__control{
+    box-sizing:border-box;width:44px;height:44px;padding:0;
+    background:var(--white);color:var(--text);border:0;border-radius:12px
   }
   .admin-mobile-app .admin-mobile-deck-footer{
     position:absolute;left:18px;right:18px;
@@ -139,7 +149,7 @@ button,input,select,textarea{font:inherit}
   .admin-mobile-app .admin-mobile-deck-footer .admin-session-icon{
     width:42px;height:42px;border-radius:10px
   }
-  .admin-mobile-app .v2-header__title-control{min-height:44px;grid-column:2/-1}
+  .admin-mobile-app .v2-card-deck--x{bottom:95px}
   .admin-mobile-app .admin-content{
     display:block;width:100%;max-width:none;min-width:0;
     padding:0;margin:0;background:transparent;
@@ -178,6 +188,28 @@ button,input,select,textarea{font:inherit}
     width:100%;min-width:0;font-size:16px;border-radius:0
   }
   .admin-mobile-app .admin-card{background:var(--white);border:1px solid var(--border);border-radius:var(--radius-card);box-shadow:0 2px 6px rgba(17,17,17,.035);overflow:visible;min-width:0}
+  .admin-mobile-app .admin-table{display:block;min-width:0;width:100%}
+  .admin-mobile-app .admin-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+  .admin-mobile-app .admin-table tbody{display:block;min-width:0}
+  .admin-mobile-app .admin-table tbody tr{
+    display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;
+    min-width:0;padding:15px 0;border-bottom:1px solid var(--border);background:transparent
+  }
+  .admin-mobile-app .admin-table td{
+    display:block;min-width:0;padding:0;border:0;
+    font-size:13px;overflow-wrap:anywhere;line-height:1.3
+  }
+  .admin-mobile-app .admin-table td:first-child{grid-column:1/-1;font-size:15px}
+  .admin-mobile-app .admin-table td:nth-child(2){
+    grid-column:1/-1;color:var(--text-secondary);font-size:12px
+  }
+  .admin-mobile-app .admin-table td:nth-child(3){grid-column:1}
+  .admin-mobile-app .admin-table td:nth-child(4){
+    grid-column:2;display:flex;justify-content:flex-end;align-items:center;
+    gap:6px;flex-wrap:wrap
+  }
+  .admin-mobile-app .admin-table td[colspan]{grid-column:1/-1}
+  .admin-mobile-app .admin-table .admin-button{padding:6px 8px;min-height:34px;font-size:11px;border-radius:8px}
   .admin-mobile-app .admin-pill{font-size:10px}
   .admin-mobile-app .admin-tool-area-body{padding:10px 0 0 0;min-width:0}
   .admin-mobile-app .admin-tool-areas,.admin-mobile-app .admin-tool-map,
@@ -188,6 +220,13 @@ button,input,select,textarea{font:inherit}
   .admin-mobile-app .admin-drawer-backdrop{z-index:80;background:var(--surface-dark)}
   .admin-mobile-app .admin-drawer{width:calc(100% - 16px);height:100%;padding:24px 18px;border:0;border-radius:34px 0 0 0;box-shadow:none}
 }
+@media(max-width:360px){
+  .admin-mobile-app .admin-table tbody tr{grid-template-columns:1fr}
+  .admin-mobile-app .admin-table td:nth-child(3),.admin-mobile-app .admin-table td:nth-child(4){grid-column:1}
+  .admin-mobile-app .admin-table td:nth-child(4){justify-content:space-between}
+}
+
+
 /* Q and document-style account dialogs share the canonical V2 shell. */
 .admin-delete-x{--v2-ink:var(--text)}
 .admin-delete-x.modal-sheet.v2-layer--bottom{
@@ -556,7 +595,7 @@ html:has(.admin-shell){background:var(--surface-dark)}
 @media(max-width:760px){
   .admin-mobile-app .admin-users-layout{gap:20px}
   .admin-mobile-app .admin-users-section-title{font-size:18px;margin-bottom:10px}
-  .admin-mobile-app .admin-users-section>.admin-card{padding:0;border-radius:0;box-shadow:none}
+  .admin-mobile-app .admin-users-section>.admin-card{padding:4px 14px;border-radius:var(--radius-card);overflow:hidden}
   .admin-mobile-app .admin-users-section>.admin-invite-panel{padding:0 10px;margin:0;background:var(--white);border:1px solid var(--border);border-radius:var(--radius-card);box-shadow:0 2px 6px rgba(17,17,17,.035)}
 }
 
@@ -612,6 +651,15 @@ html:has(.admin-shell){background:var(--surface-dark)}
 .admin-users-section .admin-accounts-table tbody tr:focus-visible{outline:2px solid var(--white);outline-offset:-3px}
 .admin-danger-zone{display:flex;justify-content:flex-end}
 @media(max-width:760px){
+  .admin-mobile-app .admin-users-section .admin-accounts-table tbody tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}
+  .admin-mobile-app .admin-users-section .admin-accounts-table td{display:block;grid-column:auto;min-width:0;overflow-wrap:anywhere}
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:first-child,
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:nth-child(5),
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:nth-child(6){grid-column:1/-1;width:auto;min-width:0}
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:nth-child(2),
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:nth-child(3),
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:nth-child(4){grid-column:auto;display:block;justify-content:initial}
+  .admin-mobile-app .admin-users-section .admin-accounts-table td:not(:first-child)::before{content:attr(data-label);display:block;margin-bottom:4px;font-size:11px;font-weight:650;color:var(--text-secondary)}
 }
 
 
@@ -1175,6 +1223,29 @@ html:has(.admin-shell){background:var(--surface-dark)}
 .admin-tool-register-footer{display:flex;align-items:center;flex-wrap:wrap;gap:14px;color:var(--admin-pearl);font-size:12px}
 .admin-tool-register-footer [data-commercial-publish]{min-height:28px;padding:5px 11px}
 @media(max-width:760px){
+  .admin-mobile-app .admin-tool-register-card{padding:0;overflow:hidden}
+  .admin-mobile-app .admin-tool-register-table{display:table;min-width:860px;table-layout:fixed}
+  .admin-mobile-app .admin-tool-register-table thead{display:table-header-group}
+  .admin-mobile-app .admin-tool-register-table tbody{display:table-row-group}
+  .admin-mobile-app .admin-tool-register-table tbody tr{display:table-row;height:44px}
+  .admin-mobile-app .admin-tool-register-table th,
+  .admin-mobile-app .admin-tool-register-table td{
+    display:table-cell;grid-column:auto;grid-row:auto;padding:4px 12px!important;
+    height:44px;white-space:nowrap;line-height:1.2
+  }
+  .admin-mobile-app .admin-tool-register-table :is(th,td):first-child,
+  .admin-mobile-app .admin-tool-register-table :is(th,td):nth-child(3){
+    padding:4px 0!important
+  }
+  .admin-mobile-app .admin-tool-register-table :is(th,td):nth-child(2){
+    padding:4px 12px!important
+  }
+  .admin-mobile-app .admin-tool-register-table :is(th,td):nth-child(3){
+    padding-left:22px!important
+  }
+  .admin-mobile-app .admin-tool-register-table :is(th,td):nth-child(n+4){
+    padding-inline:8px!important
+  }
   .admin-mobile-app .admin-registry-section .admin-registry-history-table tbody tr,
   .admin-mobile-app .admin-registry-section .admin-registry-history-table tbody td{height:44px;min-height:44px}
 }
@@ -1481,75 +1552,3 @@ html:has(.admin-shell){background:var(--surface-dark)}
 .development-detail-table p{margin:0;color:var(--text);font-size:12px;line-height:1.25}
 .development-detail-link{padding:2px 0;border:0;background:transparent;color:var(--text);text-decoration:underline;font:inherit;cursor:pointer}
 @media(max-width:900px){.development-control-row{gap:3px}.development-nav-step{font-size:12px;padding-inline:3px}.development-control-row nav{gap:2px}.development-control-actions{gap:2px}}
-
-/* Responsive Admin navigation, account lists and tariff matrix. */
-@media(min-width:761px){
-  .admin-shell .admin-nav button{min-height:48px;padding:12px 14px;color:var(--admin-pearl)}
-  .admin-shell .admin-nav button.is-active{background:#484e54;color:var(--white)}
-  .admin-shell .admin-sidebar{min-height:0;overflow-y:auto}
-  .admin-shell .admin-main{padding:20px 24px 36px}
-  .admin-shell .admin-toolbar{padding-inline:24px}
-  .admin-shell .admin-toolbar-user{min-width:0}
-  .admin-shell .admin-toolbar-user>span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .admin-shell .admin-tool-register-table col.admin-tool-col-expand{width:52px}
-  .admin-shell .admin-tool-register-table col.admin-tool-col-name{width:auto}
-  .admin-shell .admin-tool-register-table col.admin-tool-col-kind{width:64px}
-  .admin-shell .admin-tool-register-table col.admin-tool-col-tier{width:76px}
-  .admin-shell .admin-tool-register-table col.admin-tool-col-status{width:144px}
-  .admin-shell .admin-tool-register-table{min-width:680px}
-  .admin-shell .admin-tool-register-table :is(th,td):nth-child(2){width:auto}
-  .admin-shell .admin-tool-register-table .admin-tool-registry-expand{width:36px;height:36px;margin:auto}
-}
-.admin-content .admin-button:not(.danger){min-height:36px;padding:7px 12px;border-radius:10px;background:var(--active);border-color:var(--active);color:var(--text)}
-.admin-content .admin-button.secondary:not(.danger){background:var(--white);border-color:var(--border)}
-@media(max-width:760px){
-  .admin-auth-screen{width:100%;max-width:100%}
-  .admin-mobile-app .v2-z{padding-inline:12px}
-  .admin-mobile-app .admin-users-section-title,.admin-mobile-app .admin-registry-app,.admin-mobile-app .admin-tool-register-footer{color:var(--text)}
-  .admin-mobile-app .admin-overview{padding:12px 0 24px}
-  .admin-mobile-app .admin-overview-metric{background:var(--white);padding:12px}
-  .admin-mobile-app .admin-overview-metric-label{font-size:14px}
-  .admin-mobile-app .admin-overview-metric-hint{font-size:12px;color:var(--text)}
-}
-
-/* Professional ui/page/page.css — compact native table cells. */
-.admin-content{--h-list-row:44px}
-.admin-content .ui-data-table{overflow-x:auto;max-width:100%;min-width:0;overscroll-behavior-x:contain}
- .ui-data-table--compact{border-color:var(--border);background:var(--white)}
- .ui-data-table--compact th,.ui-data-table--compact td{min-width:0;padding:8px 10px;vertical-align:middle;border-color:var(--border);font-size:14px}
- .ui-data-table--compact th{white-space:nowrap;background:var(--app-bg);font-weight:650}
- .ui-data-table--compact tbody tr:not([data-table-group-level])>td{box-sizing:border-box;height:var(--h-list-row);min-height:var(--h-list-row);max-height:var(--h-list-row);background:var(--white);padding-block:4px;line-height:16px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal;word-break:normal}
- .ui-data-table--compact [data-table-narrow]{width:1%;white-space:nowrap}
-
-@media(max-width:760px){
-  .admin-mobile-app .admin-mobile-deck-footer{display:flex;align-items:center;justify-content:center;bottom:calc(6px + env(safe-area-inset-bottom))}
-  .admin-mobile-app .admin-mobile-deck-footer>span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .admin-mobile-app .admin-mobile-deck-footer .admin-session-icon{flex:none}
-  .admin-mobile-app .admin-users-section>.admin-card.ui-data-table{overflow-x:auto}
-  .admin-mobile-app .admin-users-section .ui-data-table .admin-table{display:table;table-layout:fixed;border-collapse:separate;border-spacing:0;width:100%}
-  .admin-mobile-app .admin-users-section .ui-data-table .admin-table :is(th,td){height:44px;box-sizing:border-box;font-size:14px;line-height:16px;vertical-align:middle;padding:4px 8px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;border-bottom:1px solid var(--border)}
-  .admin-mobile-app .admin-users-section .ui-data-table .admin-table th{background:var(--app-bg);color:var(--text);text-transform:none;letter-spacing:0;font-weight:650}
-  .admin-mobile-app .ui-data-table .admin-table :is(th,td):first-child:not([colspan]),
-  .admin-mobile-app .ui-data-table .admin-tool-register-table :is(th,td):nth-child(2){position:sticky;left:0;z-index:2;box-shadow:4px 0 6px rgba(0,0,0,.09)}
-  .admin-mobile-app .ui-data-table .admin-table td:first-child:not([colspan]),
-  .admin-mobile-app .ui-data-table .admin-tool-register-table td:nth-child(2){background:var(--white)}
-  .admin-mobile-app .admin-users-section .ui-data-table .admin-accounts-table{min-width:870px}
-  .admin-mobile-app .admin-users-section .admin-accounts-table :is(th,td):first-child{width:clamp(128px,42vw,192px);min-width:0}
-  .admin-mobile-app .admin-accounts-table :is(th,td):nth-child(2){width:165px}
-  .admin-mobile-app .admin-accounts-table :is(th,td):nth-child(6){width:182px}
-  .admin-mobile-app .admin-accounts-table :is(strong,small){display:block;font-size:13px;line-height:16px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;margin:0}
-  .admin-mobile-app .admin-users-section .ui-data-table .admin-registry-table :is(th,td):first-child{width:clamp(128px,42vw,198px)}
-  .admin-mobile-app .admin-users-section .ui-data-table .admin-tool-register-table{min-width:568px}
-  .admin-mobile-app .admin-tool-register-table col.admin-tool-col-expand{width:36px}
-  .admin-mobile-app .admin-tool-register-table col.admin-tool-col-name{width:clamp(112px,36vw,192px)}
-  .admin-mobile-app .admin-tool-register-table col.admin-tool-col-kind{width:48px}
-  .admin-mobile-app .admin-tool-register-table col.admin-tool-col-tier{width:70px}
-  .admin-mobile-app .admin-tool-register-table col.admin-tool-col-status{width:134px}
-  .admin-mobile-app .admin-users-section .ui-data-table .admin-tool-register-table :is(th,td):first-child{padding:0;box-shadow:none}
-  .admin-mobile-app .ui-data-table .admin-tool-register-table :is(th,td):nth-child(2){left:36px}
-  .admin-mobile-app .admin-tool-register-table .admin-tool-registry-expand{margin:0;width:36px;height:36px}
-  .admin-mobile-app .admin-tool-registry-name{padding-left:calc(var(--tool-depth) * 6px)}
-  .admin-mobile-app .admin-tool-registry-name[data-tool-depth]:before{display:none}
-  .admin-mobile-app .admin-tool-register-table .admin-tool-tier-check{width:36px;height:36px}
-  .admin-mobile-app .admin-tool-register-table .admin-tool-readiness-editor .admin-tool-readiness-select{height:36px;border-radius:10px}
-}

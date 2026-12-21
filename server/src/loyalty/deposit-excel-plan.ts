@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { normalizePhone } from '../../../core/phone/index.js';
-import { depositTermActiveAt } from './deposit-state';
-import { depositHistoricalLedger } from './deposit-history';
+import { planProfessionalDepositNet, planProfessionalExcelDepositRules } from '../finance/professional-payment-plan';
 import { excelDay, DepositExcelRawRow } from './deposit-excel-format';
 
 type Row = Record<string, any>;
@@ -18,7 +17,6 @@ const words=(x:string)=>x.trim().toLocaleLowerCase('ru-RU');
 const money=(x:unknown)=>Math.round(Number(String(x??'0').replace(/\s/g,'').replace(',','.'))*100)/100;
 const hash=(x:string)=>createHash('sha256').update(x).digest('hex');
 const amountOk=(x:number)=>Number.isFinite(x)&&x>0&&x<=1_000_000_000;
-const num=(x:number,y:number)=>Math.round((x+y)*100)/100;
 const AMOUNTS:Row={'фиксированная':'fixed','фиксированная сумма':'fixed',fixed:'fixed','свободная':'free','свободная сумма':'free',free:'free'};
 const TERMS:Row={'бессрочно':'indefinite',indefinite:'indefinite','период':'dated',dated:'dated'};
 const BENEFITS:Row={'нет':'none',none:'none','без дополнительной выгоды':'none','на обслуживание':'discount',discount:'discount','выгода на обслуживание':'discount','начисление сразу':'accrual',accrual:'accrual','выгода сразу':'accrual'};
@@ -198,8 +196,7 @@ export async function planDepositExcel(db:any,tenantId:string,lines:DepositExcel
           terms:{...program,...(cardKey?{importCardKey:cardKey}:{})},initialAmount:0,status:'active',fundedAt:date};
         deposit.depositId=deposit.id;deposits.push(deposit);
       }
-      if(text(deposit.status)==='closed')throw Error('Депозит закрыт возвратом');
-      if(!depositTermActiveAt(deposit.terms,date))throw Error('Дата вне срока действия депозита');
+      await planProfessionalExcelDepositRules('term',deposit,date);
       const externalOperationId=line.externalOperationId||'auto:'+batchId+':'+line.row;
       // Export-only canonical IDs retain the identity of imported operations.
       // Application-owned operations must NEVER be imported again as new cash.
@@ -230,13 +227,11 @@ export async function planDepositExcel(db:any,tenantId:string,lines:DepositExcel
         walletId=text(resolved[0].id);walletName=text(resolved[0].name);
       }
       if(kind==='deposit-funding') {
-        const total=num(money(deposit.initialAmount),amount);
-        if(text(obj(deposit.terms).amountMode)==='fixed'&&total>money(obj(deposit.terms).amount)+0.009)throw Error('Пополнение превышает номинал');
-        deposit.initialAmount=total;
+        deposit.initialAmount=(await planProfessionalExcelDepositRules('funding',deposit,date,amount)).initialAmount;
       }
       let principalAmount=0,benefitAmount=0;
       if(kind==='deposit-import-spend') {
-        const result=depositHistoricalLedger(simulated,text(deposit.depositId),deposit.terms,date,amount);
+        const result=await planProfessionalDepositNet(deposit,simulated,date,amount);
         if(!result.allocation)throw Error('Не удалось проверить списание');
         principalAmount=result.allocation.principalAmount;benefitAmount=result.allocation.benefitAmount;
       }
@@ -253,7 +248,7 @@ export async function planDepositExcel(db:any,tenantId:string,lines:DepositExcel
   for(const id of new Set(events.map(e=>e.depositId))) {
     try {
       const deposit=deposits.find(d=>text(d.depositId)===id)!;
-      depositHistoricalLedger(simulated,id,deposit.terms,new Date('9999-12-31T23:59:59Z'));
+      await planProfessionalDepositNet(deposit,simulated,new Date('9999-12-31T23:59:59Z'));
     }catch(e){errors.push({row:events.find(x=>x.depositId===id)?.row||0,message:(e as Error).message});}
   }
   return {programs:newPrograms,people:newPeople,identity,events,errors,skipped,selected};

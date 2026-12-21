@@ -1,9 +1,10 @@
+// Core resolves the authenticated contact identity; financial precedence is provided by Professional.
+import { BadRequestException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { personalReminderInstant, personalReminderPayload, savePersonalReminder } from '../notification/personal-reminder';
-import { BadRequestException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { DepositService } from '../loyalty/deposit.service';
-import { depositPriceSourcesFromRows, expireDepositInstances } from '../loyalty/deposit-state';
-import { resolvePersonPriceCondition } from '../../../core/loyalty/price-condition.js';
+import { expireDepositInstances } from '../loyalty/deposit-state';
+import { planProfessionalPriceCondition } from '../finance/professional-payment-plan';
 import { PersonalAccountService } from '../loyalty/personal-account.service';
 import { PrismaService } from '../prisma.service';
 import { RecordService } from '../record/record.service';
@@ -310,33 +311,17 @@ function personBelongsToAccount(personValue: unknown, accountId: string, account
   return Boolean(phone && [person.phone, ...arrayValue(person.phones)].map(canonicalPhone).includes(phone));
 }
 
-// Presentation contract only: percent and source are resolved by Core's existing
-// shared loyalty price rules; no separate discount calculation is performed here.
-function effectiveDiscountForPerson(personValue: unknown, depositRows: any[], at: Date) {
+// An authorized contact identity is resolved in Core; price precedence is not.
+async function effectiveDiscountForPerson(personValue: unknown, depositRows: any[], at: Date) {
   const person = objectValue(personValue);
   const personKey = text(person.key || person.id);
   if (!personKey) return null;
-  // A newly issued deposit supersedes a Personal discount granted before it.
-  // Keep historical deposits in this read so the old manual percentage cannot
-  // silently return when the program expires. An explicit later manual grant
-  // has discountAssignedAt and is independent until the next deposit.
-  const assignedAt = Date.parse(text(person.discountAssignedAt));
-  const superseded = depositRows.some((row) => {
-    if (text(row.personKey) !== personKey) return false;
-    const fundedAt = row.fundedAt instanceof Date ? row.fundedAt.getTime() : Date.parse(text(row.fundedAt));
-    return !Number.isFinite(assignedAt) || !Number.isFinite(fundedAt) || fundedAt >= assignedAt;
-  });
-  const effectivePerson = superseded ? { ...person, discountPercent: 0, discount: 0 } : person;
-  const condition = resolvePersonPriceCondition(
-    effectivePerson, depositPriceSourcesFromRows(depositRows, personKey, at),
-  );
+  const condition = await planProfessionalPriceCondition('account', at,
+    depositRows.filter(row => text(row.personKey) === personKey), [], person);
   if (condition.conflict || !condition.source || condition.percent <= 0) return null;
   const source = condition.source;
-  return {
-    percent: condition.percent,
-    source: source.type,
-    programName: source.type === 'program' ? text(source.name) : '',
-  };
+  return { percent: condition.percent, source: source.type,
+    programName: source.type === 'program' ? text(source.name) : '' };
 }
 
 function completedRecord(record: Record<string, any>) {
@@ -466,12 +451,12 @@ export class AccountContactsService {
     ].filter(Boolean))];
   }
 
-  private async explicitlyRemoved(accountId: string, tenantId: string, knownLink?: boolean) {
-    const linked = knownLink ?? Boolean(await this.prisma.accountTenantLink.findUnique({
+  private async explicitlyRemoved(accountId: string, tenantId: string) {
+    const link = await this.prisma.accountTenantLink.findUnique({
       where: { accountId_tenantId: { accountId, tenantId } },
       select: { id: true },
-    }));
-    if (linked) return false;
+    });
+    if (link) return false;
     try {
       const state = await this.consentPolicy.accountConsentState(tenantId, accountId);
       const pdn = arrayValue(state?.consents).find((item) => text(item?.documentId) === 'pdn-consent');
@@ -494,16 +479,15 @@ export class AccountContactsService {
     const tenantId = text(tenantIdValue);
     if (!tenantId) throw new BadRequestException('Контакт не выбран');
     const account = await this.account(accountId);
-    const [profile, link, records] = await Promise.all([
+    const [profile, link, records, removed] = await Promise.all([
       this.profileForTenant(tenantId),
       this.prisma.accountTenantLink.findUnique({
         where: { accountId_tenantId: { accountId: account.id, tenantId } },
       }),
       this.matchingRecords(account.id, account.phone, tenantId),
+      this.explicitlyRemoved(account.id, tenantId),
     ]);
-    if (!link && (!records.length || await this.explicitlyRemoved(account.id, tenantId, false))) {
-      throw new NotFoundException('Контакт не найден');
-    }
+    if (removed || (!link && !records.length)) throw new NotFoundException('Контакт не найден');
     const person = await this.professionalPerson(tenantId, account.id, account.phone, records);
     return { tenantId, account, profile, link, records, person };
   }
@@ -544,21 +528,20 @@ export class AccountContactsService {
     });
   }
 
-  private async programSummaries(tenantId: string, personValue: unknown) {
+  private async programSummaries(tenantId: string, personValue: unknown, savedAppearances?: unknown) {
     const person = objectValue(personValue);
     const personKey = text(person.key || person.id);
     if (!personKey) return [];
-    const [personalAccount, deposits, auxiliary, ueiState] = await Promise.all([
+    const templates = savedAppearances ?? await this.prisma.businessAuxiliaryState.findUnique({
+      where: { tenantId }, select: { data: true },
+    }).then((row) => objectValue(row?.data).cardAppearanceTemplates);
+    const [personalAccount, deposits, ueiState] = await Promise.all([
       this.personalAccounts.endUserSummary(tenantId, personKey).catch(() => null),
       this.visibleDepositSummaries(tenantId, personKey).catch(() => []),
-      this.prisma.businessAuxiliaryState.findUnique({
-        where: { tenantId }, select: { data: true },
-      }),
       this.prisma.ueiState.findUnique({
         where: { tenantId }, select: { data: true },
       }),
     ]);
-    const templates = objectValue(auxiliary?.data).cardAppearanceTemplates;
     const relations = objectValue(objectValue(ueiState?.data).relations);
     const name = [text(person.name), text(person.surname)].filter(Boolean).join(' ') || 'Без имени';
     return [
@@ -609,7 +592,7 @@ export class AccountContactsService {
   // Both list and detail use one batched read of canonical Person and deposit
   // sources. This does not expose another contact's discount by phone collision.
   private async accountDiscounts(accountId: string, accountPhone: string, tenantIds: string[]) {
-    const result = new Map<string, ReturnType<typeof effectiveDiscountForPerson>>();
+    const result = new Map<string, Awaited<ReturnType<typeof effectiveDiscountForPerson>>>();
     if (!tenantIds.length) return result;
     const [rows, deposits] = await Promise.all([
       this.prisma.person.findMany({
@@ -641,16 +624,16 @@ export class AccountContactsService {
       byTenant.set(deposit.tenantId, set);
     }
     const now = new Date();
-    for (const tenantId of tenantIds) {
+    await Promise.all(tenantIds.map(async tenantId => {
       const people = candidates.get(tenantId) || [];
       const linked = people.filter((item) => item.linked);
       const matches = linked.length ? linked : people;
       // An ambiguous identity must not leak a percentage from someone else.
       const person = matches.length === 1 ? matches[0].person : null;
-      result.set(tenantId, effectiveDiscountForPerson(
+      result.set(tenantId, await effectiveDiscountForPerson(
         person, byTenant.get(tenantId) || [], now,
       ));
-    }
+    }));
     return result;
   }
 
@@ -671,15 +654,10 @@ export class AccountContactsService {
     const tenantIds = await this.candidateTenantIds(account.id, account.phone);
     if (!tenantIds.length) return [];
 
-    const allowed = new Array<boolean>(tenantIds.length);
-    let nextTenant = 0;
-    await Promise.all(Array.from({ length: Math.min(4, tenantIds.length) }, async () => {
-      while (nextTenant < tenantIds.length) {
-        const index = nextTenant++;
-        allowed[index] = !(await this.explicitlyRemoved(account.id, tenantIds[index]));
-      }
-    }));
-    const visible = tenantIds.filter((_, index) => allowed[index]);
+    const visible = [] as string[];
+    for (const tenantId of tenantIds) {
+      if (!(await this.explicitlyRemoved(account.id, tenantId))) visible.push(tenantId);
+    }
     if (!visible.length) return [];
 
     const profiles = await this.prisma.profile.findMany({
@@ -740,6 +718,53 @@ export class AccountContactsService {
     return result;
   }
 
+  private async deletedInteractionWorkplaceKeys(context: Awaited<ReturnType<AccountContactsService['contactContext']>>) {
+    const { tenantId, account, person } = context;
+    const personKey = text(person?.key || person?.id);
+    const phone = canonicalPhone(account.phone);
+    const confirmedPhone = account.contacts.some((item) => item.type === 'PHONE' && canonicalPhone(item.value) === phone)
+      ? phone : '';
+    const rawPhone = confirmedPhone ? text(account.phone) : '';
+    const domesticPhone = /^7\d{10}$/.test(confirmedPhone) ? `8${confirmedPhone.slice(1)}` : confirmedPhone;
+    // Recover only the workspace key from the existing record history. This does
+    // not restore a booking or return the deleted snapshot to User.
+    const rows = await this.prisma.$queryRaw<Array<{ workplaceKey: string }>>`
+      SELECT DISTINCT place."workplaceKey"
+      FROM "BusinessHistoryEvent" h
+      CROSS JOIN LATERAL (
+        SELECT h."data"->'deleted' AS snapshot
+      ) deleted
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(NULLIF(deleted.snapshot->>'workplaceId', ''),
+          NULLIF(deleted.snapshot->>'workplaceKey', ''), NULLIF(h."workplaceKey", '')) AS "workplaceKey"
+      ) place
+      WHERE h."tenantId" = ${tenantId}
+        AND h."entityType" = 'record'
+        AND h."eventType" = 'delete'
+        AND place."workplaceKey" IS NOT NULL
+        AND EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+            jsonb_build_array(deleted.snapshot->'person') ||
+            CASE WHEN jsonb_typeof(deleted.snapshot #> '{group,participants}') = 'array'
+              THEN deleted.snapshot #> '{group,participants}' ELSE '[]'::jsonb END
+          ) participant
+          WHERE participant->>'accountId' = ${account.id}
+            OR (
+              COALESCE(participant->>'accountId', '') = ''
+              AND (
+                (${personKey} <> '' AND COALESCE(NULLIF(participant->>'key', ''), participant->>'id') = ${personKey})
+                OR (${confirmedPhone} <> '' AND participant->>'phone' IN (
+                  ${rawPhone}, ${confirmedPhone}, '+' || ${confirmedPhone},
+                  ${domesticPhone}
+                ))
+              )
+            )
+        )
+    `;
+    return rows.map(({ workplaceKey }) => workplaceKey);
+  }
+
   async detail(accountId: string, tenantIdValue: unknown) {
     const context = await this.contactContext(accountId, tenantIdValue);
     const workplaceKeys = [...new Set(context.records
@@ -748,22 +773,36 @@ export class AccountContactsService {
         return text(data.workplaceId || data.workplaceKey);
       })
       .filter(Boolean))];
-    const [allWorkplaces, programs, discounts] = await Promise.all([
+    const savedViews = this.prisma.businessAuxiliaryState.findUnique({ where: { tenantId: context.tenantId }, select: { data: true } })
+      .then((row) => arrayValue(objectValue(row?.data).cardAppearanceTemplates));
+    const [allWorkplaces, programs, discounts, appearances, historicalWorkplaces] = await Promise.all([
       this.prisma.workplace.findMany({
         where: { tenantId: context.tenantId, deletedAt: null },
         orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
       }),
-      this.programSummaries(context.tenantId, context.person),
+      savedViews.then((views) => this.programSummaries(context.tenantId, context.person, views)),
       this.accountDiscounts(context.account.id, context.account.phone, [context.tenantId]),
+      savedViews,
+      this.deletedInteractionWorkplaceKeys(context),
     ]);
     const discount = discounts.get(context.tenantId) || null;
-    const connectedKeys = new Set(workplaceKeys);
+    const connectedKeys = new Set([...workplaceKeys, ...historicalWorkplaces]);
+    const sharedWorkplace = arrayValue(appearances).map(objectValue)
+      .find((view) => text(view.scope) === 'workplace');
+    const attachSavedWorkplaceView = (workplace: typeof allWorkplaces[number]) => {
+      const own = objectValue(workplace.cardAppearance);
+      const hasOwn = Array.isArray(own.lines)
+        || (own.gradient != null && typeof own.gradient === 'object' && !Array.isArray(own.gradient));
+      return hasOwn || !sharedWorkplace ? workplace
+        : { ...workplace, cardAppearance: objectValue(sharedWorkplace.appearance) };
+    };
     return {
       ...profileCard(context.profile, allWorkplaces, discount),
       connected: true,
       discount,
       workplaces: allWorkplaces
         .filter((workplace) => connectedKeys.has(text(workplace.key)))
+        .map(attachSavedWorkplaceView)
         .map((workplace) => workplaceCard(workplace, context.profile, discount)),
       programs,
     };
@@ -774,7 +813,18 @@ export class AccountContactsService {
     if (!workplaceKey) throw new BadRequestException('Пространство не выбрано');
     const context = await this.contactContext(accountId, tenantIdValue);
     const allowed = context.records.some((row) => text(objectValue(row.data).workplaceId || objectValue(row.data).workplaceKey) === workplaceKey);
-    if (!allowed) throw new NotFoundException('Пространство не найдено в истории контакта');
+    if (!allowed) {
+      const [historicalWorkplaces, workplace] = await Promise.all([
+        this.deletedInteractionWorkplaceKeys(context),
+        this.prisma.workplace.findFirst({
+          where: { tenantId: context.tenantId, key: workplaceKey, deletedAt: null },
+          select: { key: true },
+        }),
+      ]);
+      if (!workplace || !historicalWorkplaces.includes(workplaceKey)) {
+        throw new NotFoundException('Пространство не найдено в истории контакта');
+      }
+    }
     const rows = await this.projectedRecords(context);
     return arrayValue(rows)
       .filter((record) => text(record.workplaceId) === workplaceKey && completedRecord(objectValue(record)))
@@ -877,21 +927,33 @@ export class AccountContactsService {
     const context = await this.contactContext(accountId, tenantIdValue);
     const personKey = text(objectValue(context.person).key || objectValue(context.person).id);
     if (!personKey) throw new NotFoundException('Депозит недоступен');
-    // Eligibility depends only on the exact assignment and publication settings.
-    // Do not project the ledger for every deposit to decide access to one.
-    const row = await this.prisma.loyaltyDepositInstance.findFirst({
-      where: { tenantId: context.tenantId, personKey, depositId },
-      select: { programId: true, terms: true },
-    });
-    if (!row) throw new NotFoundException('Депозит недоступен');
-    const cardVisibility = objectValue(objectValue(row.terms).presentation).visibleToPerson;
-    const visible = typeof cardVisibility === 'boolean' ? cardVisibility
-      : objectValue((await this.prisma.loyaltyDepositProgram.findUnique({
-        where: { tenantId_programId: { tenantId: context.tenantId, programId: row.programId } },
-        select: { data: true },
-      }))?.data).showToAll !== false;
-    if (!visible) throw new NotFoundException('Депозит недоступен');
+    const summaries = await this.visibleDepositSummaries(context.tenantId, personKey);
+    if (!summaries.some((item) => text(item.depositId) === depositId)) throw new NotFoundException('Депозит недоступен');
     return this.deposits.get(context.tenantId, depositId);
+  }
+
+  async notificationChannels(accountId: string, tenantIdValue: unknown) {
+    const { tenantId } = await this.contactContext(accountId, tenantIdValue);
+    const rows = await this.prisma.contactNotificationOptOut.findMany({
+      where: { accountId, tenantId },
+      select: { channel: true },
+    });
+    const disabled = new Set(rows.map(({ channel }) => channel));
+    return { push: !disabled.has('PUSH'), email: !disabled.has('EMAIL') };
+  }
+
+  async setNotificationChannel(accountId: string, tenantIdValue: unknown, channel: string, enabled: unknown) {
+    if ((channel !== 'PUSH' && channel !== 'EMAIL') || typeof enabled !== 'boolean') {
+      throw new BadRequestException('Укажите канал Push или Email и состояние уведомлений');
+    }
+    const { tenantId } = await this.contactContext(accountId, tenantIdValue);
+    const scope = { tenantId, accountId, channel };
+    if (enabled) {
+      await this.prisma.contactNotificationOptOut.deleteMany({ where: scope });
+    } else {
+      await this.prisma.contactNotificationOptOut.createMany({ data: [scope], skipDuplicates: true });
+    }
+    return { enabled };
   }
 
   async consentState(accountId: string, tenantIdValue: unknown) {

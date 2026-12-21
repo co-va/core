@@ -114,6 +114,7 @@ try {
 } finally {
   // Isolated tenant: no global mutations, no persisted test items.
   await prisma.inventoryItem.deleteMany({where:{tenantId}});
+  await prisma.inventoryCostRefresh.deleteMany({where:{tenantId}});
   await prisma.inventoryClassificationGroup.deleteMany({where:{tenantId}});
   await prisma.inventoryCriteriaCatalog.deleteMany({where:{tenantId}});
   await prisma.tenant.deleteMany({where:{id:tenantId}});

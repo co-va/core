@@ -1,3 +1,5 @@
+import {installProfessionalPlannerFixture} from './warehouse-planner-fixture.mjs';
+await installProfessionalPlannerFixture();
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
@@ -23,7 +25,8 @@ const places = [
   { locationId:'work-2', tenantId:'tenant-A', archivedAt:null },
 ];
 const db = {
-  $queryRaw: async()=>[{id:item.id}],
+  $queryRaw: async (sql,...args)=>String(sql).includes('InventoryStorageLocation')
+    ? places.filter(place=>args[1]?.values?.includes(place.locationId)) : [{id:item.id}],
   inventoryItem: {
     findFirst: async({where}) => where.tenantId===item.tenantId
       && where.itemId===item.itemId ? item : null,

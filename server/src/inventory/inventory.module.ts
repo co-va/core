@@ -13,12 +13,13 @@ import { InventoryExcelService } from './inventory-excel-final.service';
 import { InventoryService } from './inventory.service';
 import { InventoryCriteriaService } from './inventory-criteria.service';
 import { InventoryCriteriaRecoveryService } from './inventory-criteria-recovery.service';
+import { ProfessionalWarehouseCostWorker } from './professional-warehouse-cost-worker';
 import { InventoryOrderExportService } from './inventory-order-export.service';
 
 @Module({
   imports: [AuthModule, forwardRef(() => FinanceModule), SaasAccessModule],
   controllers: [InventoryController, InventoryExcelController, InventoryCounterpartyController, InventoryConsumptionGroupsController],
-  providers: [InventoryService, InventoryExcelService, InventoryOrderExportService, InventoryCounterpartyService, InventoryConsumptionGroupsService, InventoryCriteriaService, InventoryCriteriaRecoveryService, PrismaService],
+  providers: [InventoryService, InventoryExcelService, InventoryOrderExportService, InventoryCounterpartyService, InventoryConsumptionGroupsService, InventoryCriteriaService, InventoryCriteriaRecoveryService, ProfessionalWarehouseCostWorker, PrismaService],
   exports: [InventoryService],
 })
 export class InventoryModule {}

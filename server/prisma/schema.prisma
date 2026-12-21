@@ -57,6 +57,7 @@ model Tenant {
   bookingPublicRoutes      BookingPublicRoute[]
   createdAccounts          Account[]                  @relation("AccountCreatedViaTenant")
   accountLinks             AccountTenantLink[]
+  notificationChannelOptOuts ContactNotificationOptOut[]
   bookingRequests          BookingRequest[]
   people                   Person[]
   contactImportBatches     ContactImportBatch[]
@@ -268,6 +269,7 @@ model Account {
   createdViaTenant Tenant?             @relation("AccountCreatedViaTenant", fields: [createdViaTenantId], references: [id], onDelete: SetNull)
   contacts            AccountContact[]
   tenantLinks         AccountTenantLink[]
+  notificationChannelOptOuts ContactNotificationOptOut[]
   requests            BookingRequest[]
   journalHiddenRecords AccountJournalHiddenRecord[]
   calendarConnections AccountCalendarConnection[]
@@ -365,6 +367,18 @@ model AccountCalendarItemLink {
   @@unique([bindingId, externalId])
   @@unique([connectionId, localType, localId])
   @@index([connectionId, localType])
+}
+
+model ContactNotificationOptOut {
+  tenantId  String
+  accountId String
+  channel   String
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  account Account @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, accountId, channel])
+  @@index([accountId])
 }
 
 model AccountTenantLink {
@@ -947,10 +961,20 @@ model CommercialTariffLimit {
 }
 
 // Procurement owns a planned purchase; InventoryMovement alone owns stock changes.
+model InventoryPurchaseOrderCounter {
+  tenantId String @id
+  nextSequence Int
+}
+
 model InventoryPurchaseOrder {
   id                 String   @id @default(cuid())
   tenantId           String
   orderId            String
+  displaySequence    Int?
+  parentOrderId      String?
+  receiptDetails     Json?
+  deferredDetails    Json?
+  stageLifecycle     Json?
   status             String   @default("formed")
   supplier           String   @default("")
   note               String   @default("")
@@ -965,6 +989,8 @@ model InventoryPurchaseOrder {
   lines InventoryPurchaseOrderLine[]
 
   @@unique([tenantId, orderId])
+  @@unique([tenantId, displaySequence])
+  @@unique([tenantId, parentOrderId])
   @@index([tenantId, status, createdAt])
 }
 
@@ -1022,6 +1048,7 @@ model InventoryPurchaseOrderLine {
   sku              String?
   barcode          String?
   position         Int      @default(0)
+  availability     String   @default("active")
 
   order InventoryPurchaseOrder @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
 
@@ -1225,6 +1252,16 @@ model InventoryCounterparty {
   priceLists InventoryCounterpartyPriceList[]
   @@index([tenantId, archivedAt, name])
 }
+model InventoryCostRefresh {
+  tenantId        String
+  inventoryItemId String
+  generation      Int      @default(1)
+  queuedAt        DateTime @default(now()) @db.Timestamp(3)
+  @@id([tenantId,inventoryItemId])
+  @@index([tenantId,queuedAt])
+  @@index([queuedAt,tenantId,inventoryItemId], map: "InventoryCostRefresh_queuedAt_tenant_item_idx")
+}
+
 model InventoryUnitCostPeriod {
   id                String @id @default(cuid())
   tenantId          String
@@ -1342,6 +1379,7 @@ model InventoryMovement {
   tenantId           String
   movementId         String
   kind               String
+  orderReturnSequence Int?
   status             String   @default("completed")
   sourceType         String   @default("")
   sourceId           String   @default("")
@@ -1359,6 +1397,7 @@ model InventoryMovement {
   lines InventoryMovementLine[]
 
   @@unique([tenantId, movementId])
+  @@unique([tenantId, sourceId, orderReturnSequence])
   @@index([tenantId, occurredAt])
   @@index([tenantId, sourceType, sourceId])
   @@index([tenantId, recordId])

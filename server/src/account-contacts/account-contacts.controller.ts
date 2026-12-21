@@ -72,6 +72,21 @@ export class AccountContactsController {
     return this.contacts.detail(request.accountAuth!.accountId, tenantId);
   }
 
+  @Get(':tenantId/notification-channels')
+  notificationChannels(@Req() request: AccountRequest, @Param('tenantId') tenantId: string) {
+    return this.contacts.notificationChannels(request.accountAuth!.accountId, tenantId);
+  }
+
+  @Put(':tenantId/notification-channels/:channel')
+  setNotificationChannel(
+    @Req() request: AccountRequest,
+    @Param('tenantId') tenantId: string,
+    @Param('channel') channel: string,
+    @Body() body: { enabled?: unknown },
+  ) {
+    return this.contacts.setNotificationChannel(request.accountAuth!.accountId, tenantId, channel, body?.enabled);
+  }
+
   @Get(':tenantId/consents')
   consents(@Req() request: AccountRequest, @Param('tenantId') tenantId: string) {
     return this.contacts.consentState(request.accountAuth!.accountId, tenantId);

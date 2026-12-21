@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
-const {planManualWalletDocuments}=await import('data:text/javascript;base64,'+Buffer.from(stripTypeScriptTypes(readFileSync(new URL('../server/src/finance/manual-operation.ts',import.meta.url),'utf8'))).toString('base64'));
+import { importProfessional } from './warehouse-planner-fixture.mjs';
+const { planManualFinance } = await importProfessional('backend/finance/manual-finance-plan.mjs');
+function planManualWalletDocuments(lines,wallets){
+  const walletKeys=[...new Set(wallets.map(row=>row.walletId))];
+  const result=planManualFinance({
+    lines:lines.map((row,i)=>({ref:'i'+i,quantity:row.quantity??1,unitPrice:row.unitPrice??row.total})),
+    allocations:wallets.map(row=>({ref:'w'+walletKeys.indexOf(row.walletId),amount:row.amount})),
+  });
+  return result.documents.map(({ref,total,lines:parts})=>({
+    walletId:walletKeys[Number(ref.slice(1))],total,lines:parts.map(row=>({...row,lineName:lines[row.positionIndex].lineName})),
+  }));
+}
 const lines=[{lineName:'Молоко',quantity:1,unitPrice:20,total:20},{lineName:'Кофе',quantity:1,unitPrice:40,total:40},{lineName:'Сахар',quantity:1,unitPrice:60,total:60}];
 const wallets=[{walletId:'cash',amount:50},{walletId:'bank',amount:70}];
 const docs=planManualWalletDocuments(lines,wallets);

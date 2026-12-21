@@ -11,6 +11,7 @@ type JsonObject = Record<string, any>;
 const READ_SCOPES: Record<string, string[]> = {
   people: ['tags', 'cardAppearanceTemplates'],
   loyalty: ['wallets', 'cardAppearanceTemplates', 'depositPrograms'],
+  'card-views': ['cardAppearanceTemplates', 'depositPrograms'],
   service: ['products', 'productHistory', 'cardAppearanceTemplates'],
   finance: ['wallets', 'investments', 'loans'],
   tags: ['tags'],
@@ -51,6 +52,12 @@ export class AuxiliaryStateController {
   async getScope(@Req() request: AuthenticatedRequest, @Param('scope') scope: string) {
     const bundle = await this.auxiliaryState.get(request.auth!.tenantId);
     return scopedBundle(bundle as AuxiliaryBundle, String(scope || '').trim());
+  }
+
+  @Post('card-views/initialize')
+  initializeUnsetCardViews(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
+    const { tenantId, platformAccountId } = request.auth!;
+    return this.auxiliaryState.initializeUnsetCardViews(tenantId, platformAccountId, body);
   }
 
   @Post('wallets/recover')
