@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { randomUUID } from 'node:crypto';
+
+const fixture = process.env.NOTIFICATION_DELIVERY_TEST === 'isolated-postgres';
+
+test('authenticated Professional table returns tenant-scoped delivery facts over HTTP', {skip:!fixture},async () => {
+  const dbUrl = new URL(process.env.DATABASE_URL);
+  assert.equal(dbUrl.hostname,'127.0.0.1');
+  assert.equal(dbUrl.port,'54329');
+  assert.equal(dbUrl.pathname,'/book_staging');
+  const req = createRequire(new URL('../server/package.json', import.meta.url));
+  const {PrismaService} = req('./dist/prisma.service.js');
+  const {NotificationDeliveryLogService} = req('./dist/notification/notification-delivery-log.service.js');
+  const {NotificationController} = req('./dist/notification/notification.controller.js');
+  const {NotificationEventService} = req('./dist/notification/notification-event.service.js');
+  const {ProfessionalServiceNoticeService} = req('./dist/notification/professional-service-notice.service.js');
+  const {JwtAuthGuard} = req('./dist/auth/jwt-auth.guard.js');
+  const {Module} = req('@nestjs/common');
+  const {NestFactory} = req('@nestjs/core');
+  const {JwtModule, JwtService} = req('@nestjs/jwt');
+  class FixtureApp {}
+  Module({
+    imports:[JwtModule.register({secret:randomUUID()})], controllers:[NotificationController],
+    providers:[PrismaService, JwtAuthGuard, NotificationDeliveryLogService,
+      {provide:NotificationEventService,useValue:{}},{provide:ProfessionalServiceNoticeService,useValue:{}}],
+  })(FixtureApp);
+  const api = await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
+  const tenantIds = [], accountIds = [];
+  try {
+    await api.listen(0,'127.0.0.1');
+    const db = api.get(PrismaService), jwt = api.get(JwtService);
+    const seed = async (label, status, channel, address, time) => {
+      const t = await db.tenant.create({data:{name:'Delivery table test ' + randomUUID()}});
+      tenantIds.push(t.id);
+      const account = await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
+      accountIds.push(account.id);
+      await db.membership.create({data:{tenantId:t.id,platformAccountId:account.id,role:'OWNER'}});
+      await db.person.create({data:{tenantId:t.id,key:'client',data:{name:label,phone:'+7 (999) 555-01-02'}}});
+      const n = randomUUID();
+      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title") VALUES
+        (${n},${t.id},'79995550102','booking.reminder','SERVICE','Напоминание о записи')`;
+      await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","sentAt","deliveredAt","error") VALUES
+        (${randomUUID()},${t.id},${n},${channel},${address},${status},${time},${time},NULL,'')`;
+      return {id:t.id, accountId:account.id};
+    };
+    const time = new Date('2026-12-21T11:24:00.193Z');
+    const own = await seed('Вера','sent','PUSH','https://push.invalid/secret',time);
+    const other = await seed('Чужая карточка','sent','EMAIL','unrelated@example.invalid',time);
+    const service = api.get(NotificationDeliveryLogService);
+    await service.recordSkipped(own.id, {eventType:'finance.payment', personKey:'client', reason:'EVENT_DISABLED', dedupKey:'test-1'});
+    await service.recordSkipped(own.id, {eventType:'finance.payment', personKey:'client', reason:'EVENT_DISABLED', dedupKey:'test-1'});
+    const url = await api.getUrl() + '/notifications/delivery-log';
+    const token = (t, a) => jwt.signAsync({sub:a,tenantId:t,role:'OWNER'});
+    const headers = {authorization:'Bearer '+await token(own.id,own.accountId)};
+    assert.equal((await fetch(url)).status,401);
+    const falseOwner = {authorization:'Bearer '+await token(own.id,other.accountId)};
+    assert.equal((await fetch(url,{headers:falseOwner})).status,403);
+    const first = await fetch(url+'?limit=1&q='+encodeURIComponent('Вера'),{headers});
+    assert.equal(first.status,200,await (first.ok?Promise.resolve(''):first.clone().text()));
+    const a = await first.json();
+    assert.equal(a.items[0].status,'skipped');
+    assert.match(a.items[0].reason,/выключен/);
+    const b = await (await fetch(url+'?limit=1&cursor='+a.nextCursor,{headers})).json();
+    assert.equal(b.items.length,1);
+    assert.equal(b.items[0].status,'sent');
+    assert.equal(b.items[0].deliveredAt,null);
+    assert.equal(b.items[0].recipientName,'Вера');
+    assert.equal(b.nextCursor,null);
+    assert.doesNotMatch(JSON.stringify(b),/secret|Чужая карточка|unrelated/);
+    assert.deepEqual((await (await fetch(url+'?status=delivered',{headers})).json()).items,[]);
+    const oldestFirst=await (await fetch(url+'?sort=oldest&limit=1',{headers})).json();
+    assert.equal(oldestFirst.items[0].id,b.items[0].id);
+    assert.ok(oldestFirst.nextCursor);
+    const oldestNext=await (await fetch(url+'?sort=oldest&limit=1&cursor='+oldestFirst.nextCursor,{headers})).json();
+    assert.equal(oldestNext.items[0].id,a.items[0].id);
+    assert.equal(oldestNext.nextCursor,null);
+    assert.equal((await fetch(url+'?sort=invalid',{headers})).status,400);
+    const jobId=randomUUID();
+    const later=new Date(Date.now()+3600_000);
+    await db.$executeRaw`INSERT INTO "NotificationDelayedEventOutbox"
+      ("id","tenantId","dedupeKey","audience","eventType","entityType","entityId","personKey","payload","scheduledFor","nextAttemptAt")
+      VALUES (${jobId},${own.id},${'test:'+jobId},'CLIENT','finance.refund','finance','refund-a','client','{}'::jsonb,${later},${later})`;
+    const pending = await (await fetch(url+'?status=pending',{headers})).json();
+    assert.equal(pending.items.length,1);
+    assert.equal(pending.items[0].eventType,'finance.refund');
+    assert.equal(pending.items[0].recipientName,'Вера');
+    assert.equal(pending.items[0].sentAt,null);
+    assert.equal(new Date(pending.items[0].scheduledAt).getTime(),later.getTime());
+    const nonexistent = await fetch(url+'?cursor=garbage',{headers});
+    assert.equal(nonexistent.status,400);
+  } finally {
+    const db = api.get(PrismaService);
+    for (const id of tenantIds) await db.tenant.delete({where:{id}});
+    for (const id of accountIds) await db.platformAccount.delete({where:{id}});
+    await api.close();
+  }
+});

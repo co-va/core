@@ -114,11 +114,12 @@ export class AccountRecordService {
     const time = String(created?.from || '');
     const workplaceKey = String(created?.workplaceKey || '');
 
-    void Promise.allSettled([
+    await Promise.allSettled([
       this.notificationEvents.createEventForTenantOwner(tenantId, {
         type: 'booking.created',
         entityType: 'record',
         entityId: recordId,
+        factKey: recordId ? 'record:' + recordId : undefined,
         context: { date, time, workplace: workplaceKey },
         metadata: { recordId, recordIds, date, time, workplaceKey, source: 'account-journal' },
       }),
@@ -126,6 +127,7 @@ export class AccountRecordService {
         type: 'booking.created',
         entityType: 'record',
         entityId: recordId,
+        factKey: recordId ? 'record:' + recordId : undefined,
         context: { date, time, workplace: workplaceKey, record: { id: recordId } },
       }),
     ]);

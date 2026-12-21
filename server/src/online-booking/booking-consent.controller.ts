@@ -67,10 +67,14 @@ export class BookingConsentController {
     }
     const documents = acceptedDocumentIds(body?.consents);
     if (documents.length) {
+      const acceptedEventIds = consentState.consents
+        .filter((document) => documents.includes(document.documentId) && document.accepted)
+        .map((document) => document.eventId).filter(Boolean).sort();
       await this.notifications.createEventForTenantOwner(auth.tenantId, {
         type: 'consent.accepted',
         entityType: 'account',
         entityId: auth.accountId,
+        factKey: acceptedEventIds.length ? 'consent:' + acceptedEventIds.join(':') : undefined,
         context: {
           document: documents.join(', '),
           date: new Date().toISOString().slice(0, 10),
@@ -100,6 +104,7 @@ export class BookingConsentController {
       type: 'consent.revoked',
       entityType: 'account',
       entityId: auth.accountId,
+      factKey: result.consents.find((document) => document.documentId === documentId && document.status === 'revoked')?.eventId,
       context: {
         document: documentId,
         date: new Date().toISOString().slice(0, 10),
