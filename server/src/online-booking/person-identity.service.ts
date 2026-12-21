@@ -278,9 +278,17 @@ export class PersonIdentityService {
     return { person: enriched, personExisted: true };
   }
 
-  async boundPersonForBooking(tenantId: string, accountId: string) {
+  async pricePersonForBooking(tenantId: string, accountId: string) {
     const identity = await this.businessState.bookingIdentityForAccount(tenantId, accountId);
-    return identity.matchedPerson || identity.person || null;
+    const bound = identity.matchedPerson || identity.person;
+    if (bound) return bound;
+    const account = await this.prisma.account.findUnique({ where: { id: accountId } });
+    if (!account) return null;
+    // A genuinely new client has no existing price condition. If personal
+    // data match an unlinked person, do not disclose that person's prices.
+    const contacts = await this.contactsForAccount(account);
+    const { matches } = await this.stateForContacts(tenantId, contacts);
+    return matches.length ? null : {};
   }
 
   async bindFirstAccess(tenantId: string, account: Record<string, any>): Promise<PersonBinding> {

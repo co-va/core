@@ -163,7 +163,7 @@ export class AccountContactRecordService {
     const [workplace, person] = await Promise.all([
       this.prisma.workplace.findFirst({ where: { tenantId, key: workplaceKey, deletedAt: null },
         select: { visibleInPublicBooking: true } }),
-      this.personIdentity.boundPersonForBooking(tenantId, accountId),
+      this.personIdentity.pricePersonForBooking(tenantId, accountId),
     ]);
     if (!workplace || workplace.visibleInPublicBooking === false) throw new BadRequestException('Рабочее пространство недоступно');
     // Do not guess or disclose another person's discount using a phone match.
