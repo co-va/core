@@ -203,11 +203,12 @@ export class AccountContactRecordService {
     });
     const recordId = text(record?.id);
 
-    void Promise.allSettled([
+    await Promise.allSettled([
       this.notificationEvents.createEventForTenantOwner(tenantId, {
         type: 'booking.created',
         entityType: 'record',
         entityId: recordId,
+        factKey: recordId ? 'record:' + recordId : undefined,
         context: { date, time: from, workplace: workplaceKey },
         metadata: { recordId, recordIds: recordId ? [recordId] : [], date, time: from, workplaceKey, source: 'account-journal' },
       }),
@@ -215,6 +216,7 @@ export class AccountContactRecordService {
         type: 'booking.created',
         entityType: 'record',
         entityId: recordId,
+        factKey: recordId ? 'record:' + recordId : undefined,
         context: { date, time: from, workplace: workplaceKey, record: { id: recordId } },
       }),
     ]);

@@ -24,11 +24,12 @@ export class BookingFlowController {
     const recordIds = records.map((record: any) => String(record?.id || '')).filter(Boolean);
     const firstRecordId = recordIds[0] || '';
 
-    void Promise.allSettled([
+    await Promise.allSettled([
       this.notifications.createEventForTenantOwner(tenantId, {
         type: 'booking.created',
         entityType: 'record',
         entityId: firstRecordId,
+        factKey: firstRecordId ? 'record:' + firstRecordId : undefined,
         context: { date, time, workplace: workplaceKey },
         metadata: {
           bookingSessionId: String(result?.bookingSessionId || ''),
@@ -43,6 +44,7 @@ export class BookingFlowController {
         type: 'booking.created',
         entityType: 'record',
         entityId: String(record?.id || ''),
+        factKey: record?.id ? 'record:' + String(record.id) : undefined,
         context: {
           date,
           time: String(record?.from || time),

@@ -30,7 +30,7 @@ export class LoyaltyController {
     private readonly saas: SaasAccessService,
   ) {}
 
-  private async notifyLoyalty(tenantId: string, resultValue: unknown) {
+  private async notifyLoyalty(tenantId: string, resultValue: unknown, kind: 'funding' | 'settings') {
     const result = objectValue(resultValue);
     const person = objectValue(result.person);
     if (!text(person.key) && !text(person.phone) && !text(person.accountId) && !Array.isArray(person.accounts)) return;
@@ -38,6 +38,7 @@ export class LoyaltyController {
       type: 'loyalty.changed',
       entityType: 'loyalty',
       entityId: text(result.depositId || result.programId),
+      factKey: kind === 'funding' && result.fundingOperationId ? 'operation:' + text(result.fundingOperationId) : undefined,
       context: {
         program: text(result.programName),
         date: new Date().toISOString().slice(0, 10),
@@ -88,7 +89,7 @@ export class LoyaltyController {
   async fundDeposit(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     const tenantId = request.auth!.tenantId;
     const result = await this.deposits.fund(tenantId, body);
-    await this.notifyLoyalty(tenantId, result);
+    await this.notifyLoyalty(tenantId, result, 'funding');
     return result;
   }
 
@@ -128,7 +129,7 @@ export class LoyaltyController {
   ) {
     const tenantId = request.auth!.tenantId;
     const result = await this.deposits.updateSettings(tenantId, depositId, body);
-    await this.notifyLoyalty(tenantId, result);
+    await this.notifyLoyalty(tenantId, result, 'settings');
     return result;
   }
 

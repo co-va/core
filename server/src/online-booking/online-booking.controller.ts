@@ -162,6 +162,7 @@ export class OnlineBookingController {
       type: 'investment.participation',
       entityType: 'investment',
       entityId: investmentId,
+      factKey: JSON.stringify(['investment-response', investmentId, request.accountAuth!.accountId, (result as any)?.status]),
       context: {
         investment: investmentId,
         status: String((result as any)?.status || ''),
