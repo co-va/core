@@ -1,3 +1,4 @@
+import { serializableTransaction } from './serializable-transaction';
 import { InventoryService } from '../inventory/inventory.service';
 import { planProfessionalStock } from '../inventory/professional-record-stock-plan';
 import { readProfessionalRecordStockFacts } from '../inventory/professional-record-stock-facts';
@@ -66,10 +67,6 @@ function requiredOccurredAt(value: unknown) {
   return date;
 }
 
-function isRetryableTransactionError(error: unknown) {
-  const code = text(objectValue(error).code);
-  return code === 'P2034' || code === '40001';
-}
 
 function sourceValue(value: unknown): Source {
   const source = objectValue(value);
@@ -92,21 +89,7 @@ export class PaymentSettlementService {
   ) {}
 
   private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>, timeout?: number) {
-    let lastError: unknown = null;
-    const maxAttempts = 5;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      try {
-        return await this.prisma.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, ...(timeout?{timeout}:{}) });
-      } catch (error) {
-        lastError = error;
-        if (!isRetryableTransactionError(error) || attempt === maxAttempts - 1) throw error;
-        // Retry only confirmed aborted serializable transactions. A short
-        // jittered delay lets the competing writer commit, avoiding repeated
-        // synchronized conflict. Operation IDs are allocated outside this loop.
-        await new Promise(resolve => setTimeout(resolve, 25 * (2 ** attempt) + Math.floor(Math.random() * 25)));
-      }
-    }
-    throw lastError;
+    return serializableTransaction(this.prisma,work,timeout);
   }
 
   private async serviceNet(tx: Prisma.TransactionClient, tenantId: string, source: Source) {

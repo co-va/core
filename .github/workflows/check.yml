@@ -959,6 +959,7 @@ jobs:
           UEI_PROFILE_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/uei-profile-postgres.test.mjs
           PURCHASE_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/purchase-idempotency-postgres.test.mjs
           PASSWORD_RECOVERY_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/password-recovery-postgres.test.mjs
+          node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/deposit-assignment-storage.test.mjs
           docker compose -f docker-compose.staging.yml up -d backend
           for attempt in $(seq 1 60); do
             if curl -fsS http://localhost:3000/health >/dev/null 2>&1; then exit 0; fi

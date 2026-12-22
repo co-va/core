@@ -1,3 +1,4 @@
+import { notificationAccountOwner } from '../notification/notification-account-owner';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
 
@@ -122,14 +123,11 @@ export class AccountUnreadService {
       INNER JOIN "AccountTenantLink" l
         ON l."accountId" = ${accountId}
        AND l."tenantId" = n."tenantId"
-      INNER JOIN "AccountContact" c
-        ON c."accountId" = ${accountId}
-       AND c."type" = 'PHONE'
-       AND c."value" = d."recipientKey"
       LEFT JOIN "BusinessRecord" r
         ON r."tenantId" = n."tenantId"
        AND r."recordId" = n."entityId"
-      WHERE n."purpose" = 'SERVICE'
+      WHERE ${notificationAccountOwner('n')} = ${accountId}
+        AND n."purpose" = 'SERVICE'
         AND n."entityType" = 'record'
         AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
         AND d."readAt" IS NULL
@@ -275,11 +273,8 @@ export class AccountUnreadService {
       INNER JOIN "AccountTenantLink" l
         ON l."accountId" = ${accountId}
        AND l."tenantId" = n."tenantId"
-      INNER JOIN "AccountContact" c
-        ON c."accountId" = ${accountId}
-       AND c."type" = 'PHONE'
-       AND c."value" = d."recipientKey"
-      WHERE n."purpose" = 'SERVICE'
+      WHERE ${notificationAccountOwner('n')} = ${accountId}
+        AND n."purpose" = 'SERVICE'
         AND n."type" = 'booking.deleted'
         AND n."entityType" = 'record'
         AND n."entityId" <> ''
@@ -343,7 +338,7 @@ export class AccountUnreadService {
         UPDATE "NotificationDelivery" d
         SET "status" = 'read',
             "readAt" = COALESCE(d."readAt", CURRENT_TIMESTAMP)
-        FROM "Notification" n, "AccountTenantLink" l, "AccountContact" c
+        FROM "Notification" n, "AccountTenantLink" l
         WHERE d."notificationId" = n."id"
           AND d."tenantId" = n."tenantId"
           AND d."channel" = 'IN_APP'
@@ -365,11 +360,8 @@ export class AccountUnreadService {
             JOIN "AccountTenantLink" otherLink
               ON otherLink."accountId" = ${accountId}
              AND otherLink."tenantId" = other."tenantId"
-            JOIN "AccountContact" otherContact
-              ON otherContact."accountId" = ${accountId}
-             AND otherContact."type" = 'PHONE'
-             AND otherContact."value" = otherDelivery."recipientKey"
-            WHERE other."purpose" = 'SERVICE'
+            WHERE ${notificationAccountOwner('other')} = ${accountId}
+              AND other."purpose" = 'SERVICE'
               AND other."entityType" = 'record'
               AND other."entityId" = ${recordId}
               AND other."tenantId" <> n."tenantId"
@@ -386,9 +378,7 @@ export class AccountUnreadService {
           AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
           AND l."accountId" = ${accountId}
           AND l."tenantId" = n."tenantId"
-          AND c."accountId" = ${accountId}
-          AND c."type" = 'PHONE'
-          AND c."value" = d."recipientKey"
+          AND ${notificationAccountOwner('n')} = ${accountId}
       `;
     }
     return { seen: updated, ...(tenantId ? { tenantId } : {}), recordIds };

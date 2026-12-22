@@ -12,6 +12,11 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
   const AccountRuntimeController=service('account/account-runtime.controller','AccountRuntimeController');
   const AccountGuard=service('account/account.guard','AccountGuard');
   const BusinessStateController=service('business-state/business-state.controller','BusinessStateController');
+  const AccountApiUnreadController=service('account-unread/account-unread.controller','AccountApiUnreadController');
+  const AccountUnreadService=service('account-unread/account-unread.service','AccountUnreadService');
+  const NotificationService=service('notification/notification.service','NotificationService');
+  const NotificationDeliveryLogService=service('notification/notification-delivery-log.service','NotificationDeliveryLogService');
+  const WebPushService=service('notification/web-push.service','WebPushService');
   const JwtAuthGuard=service('auth/jwt-auth.guard','JwtAuthGuard');
   const BusinessStateService=service('business-state/business-state.service','BusinessStateService');
   const OnlineBookingService=service('online-booking/online-booking.service','OnlineBookingService');
@@ -32,7 +37,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     ['saas-access/saas-access.service','SaasAccessService'],['time/time.service','TimeService'],
   ];
   class FixtureApp {}
-  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountRuntimeController,BusinessStateController],providers:[
+  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountRuntimeController,BusinessStateController,AccountApiUnreadController],providers:[AccountUnreadService,
     JwtAuthGuard,AccountGuard,{provide:PrismaService,useValue:db},{provide:BusinessStateService,useValue:business},
     {provide:OnlineBookingService,useValue:online},{provide:AccountDocumentService,useValue:documents},
     ...stubs.map(([file,name])=>({provide:service(file,name),useValue:{}})),
@@ -107,6 +112,9 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     const registration={email,phone,name:'Synthetic Profile',password:'isolated-password',accountTerms:{key:'fixture-terms',version:1,accepted:true},
       profileData:{photo:realPhoto,telegrams:['@fixture_one','@fixture_two','@fixture_one',42]}};
     const post=body=>fetch(base+'/account/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const forged=await post({...registration,telegramId:'987654321'});
+    assert.equal(forged.status,400);assert.equal(await db.account.count({where:{email}}),0);
+    assert.equal(await db.accountContact.count({where:{type:'TELEGRAM',value:'987654321'}}),0);
     const invalid=await post({...registration,profileData:{photo:tooBig}});
     assert.equal(invalid.status,400);assert.equal(await db.account.count({where:{email}}),0);
     const registered=await post(registration);
@@ -119,12 +127,15 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     assert.equal((await me()).profileData.photo,realPhoto);
     await db.account.update({where:{id:accountId},data:{telegramId:'123456789'}});
     const update=body=>fetch(base+'/account/me',{method:'PUT',headers,body:JSON.stringify(body)});
-    const saved=await update({profileData:{telegrams:['@extra_3','@extra_4'],photo:realPhoto}});
+    const saved=await update({telegramId:'123456789',profileData:{telegrams:['@extra_3','@extra_4'],photo:realPhoto}});
     assert.equal(saved.status,200,await (saved.ok?Promise.resolve(''):saved.clone().text()));
     assert.deepEqual((await saved.json()).profileData.telegrams,['@extra_3','@extra_4']);
     const actualContacts=await db.accountContact.findMany({where:{accountId},orderBy:{type:'asc'}});
     assert.deepEqual(actualContacts.filter(row=>row.type==='TELEGRAM').map(row=>row.value),['123456789']);
     const before=await me();
+    assert.equal((await update({telegramId:'987654321',name:'Must Not Claim'})).status,400);
+    assert.equal(await db.accountContact.count({where:{type:'TELEGRAM',value:'987654321'}}),0);
+    assert.deepEqual(await me(),before);
     assert.equal((await update({name:'Must Not Change',profileData:{photo:tooBig,telegrams:['@must_not_change']}})).status,400);
     assert.deepEqual(await me(),before);
     assert.deepEqual(await db.accountContact.findMany({where:{accountId},orderBy:{type:'asc'}}),actualContacts);
@@ -180,6 +191,115 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     assert.deepEqual(combined.links,[{type:'site',url:'https://example.invalid'}]);
     assert.equal(combined.photo,photo2);
     console.log('PASS: PostgreSQL linked User profile and explicit Professional contacts atomic rollback/retry, independent card preservation and disjoint concurrent patches');
+    // Exact account notification ownership survives a genuine phone change,
+    // even if another account later acquires that same old number.
+    await db.accountTenantLink.create({data:{tenantId:tid,accountId}});
+    const oldPhone=(await me()).phone,oldDigits=oldPhone.replace(/\\D/g,'');
+    const duplicateKey='older-unrelated-same-phone';
+    await db.person.create({data:{tenantId:tid,key:duplicateKey,position:0,data:{key:duplicateKey,name:'Wrong older same-phone',
+      phones:[oldPhone],accounts:[]}}});
+    const aliasKey='explicit-linked-alias';
+    await db.person.create({data:{tenantId:tid,key:aliasKey,position:9,data:{key:aliasKey,name:'Explicit linked alias',
+      phones:[oldPhone],accounts:[accountId]}}});
+    const priorUei=await get();
+    const groupA={...entity('E001','profile-link-a'),members:['person:profile-link-a','person:'+aliasKey]};
+    const routeUei={entities:{...priorUei.entities,E001:groupA,F001:entity('F001',duplicateKey)},
+      relations:{...priorUei.relations,'person:profile-link-a':'E001',['person:'+aliasKey]:'E001',['person:'+duplicateKey]:'F001'},revoked:priorUei.revoked};
+    assert.equal((await save(routeUei,priorUei)).status,200);
+    for(const [code,chat,verifiedAt] of [['E001','1234002',new Date('2026-12-20T10:00:00Z')],
+      ['F001','1234001',new Date('2026-12-21T10:00:00Z')],['E001','1234003',null]]){
+      await db.$executeRaw`INSERT INTO "CommunicationIdentity"
+        ("id","tenantId","personPhone","uei","channel","externalUserId","display","verifiedAt","createdAt","updatedAt")
+        VALUES (${randomUUID()},${tid},${oldDigits},${code},'TELEGRAM',${chat},'fixture',${verifiedAt},CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`;
+    }
+    const deliveryLog=new NotificationDeliveryLogService(db);
+    const notifications=new NotificationService(db,{}, {},deliveryLog);
+    const matched=await notifications.accountIdentity(tid,accountId);
+    assert.equal(matched.personKey,'profile-link-a');assert.equal(matched.uei,'E001');assert.equal(matched.telegramId,'1234002');
+    assert.equal(await notifications.resolveEventAccount(tid,{key:duplicateKey,phones:[oldPhone],accounts:[]}), '');
+    const exact1=await notifications.createInAppForAccount(tid,accountId,{type:'booking.reminder',purpose:'SERVICE',uei:'F001',
+      title:'Exact private reminder',entityType:'record',entityId:'exact-record'});
+    assert.equal(exact1.uei,'E001');
+    const exact2=await notifications.createInAppForAccount(tid,accountId,{type:'booking.deleted',purpose:'SERVICE',
+      title:'Exact private deletion',entityType:'record',entityId:'exact-deletion'});
+    assert.equal((await db.$queryRaw`SELECT "accountId" FROM "Notification" WHERE id=${exact1.id}`)[0].accountId,accountId);
+    const queue=async(channel,recipient)=>{
+      const id=randomUUID();
+      await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status")
+        VALUES (${id},${tid},${exact1.id},${channel},${recipient},'created')`;
+      return id;
+    };
+    const wrongMail=await queue('EMAIL','old-address@example.invalid'),rightMail=await queue('EMAIL',(await me()).email);
+    assert.deepEqual(await notifications.emailDeliveryEligibility(tid,exact1.id,rightMail),{allowed:false,reason:'EMAIL_NOT_VERIFIED'});
+    await db.$executeRaw`UPDATE "Account" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE id=${accountId}`;
+    const wrongChat=await queue('TELEGRAM','1234001'),rightChat=await queue('TELEGRAM','1234002');
+    assert.deepEqual(await notifications.emailDeliveryEligibility(tid,exact1.id,wrongMail),{allowed:false,reason:'RECIPIENT_CHANGED'});
+    assert.deepEqual(await notifications.emailDeliveryEligibility(tid,exact1.id,rightMail),{allowed:true,reason:''});
+    assert.deepEqual(await notifications.telegramDeliveryEligibility(tid,exact1.id,wrongChat),{allowed:false,reason:'RECIPIENT_CHANGED'});
+    assert.deepEqual(await notifications.telegramDeliveryEligibility(tid,exact1.id,rightChat),{allowed:true,reason:''});
+    const inspected=await deliveryLog.list(tid,platform.id,{q:'Exact private reminder'});
+    assert.equal(inspected.items[0].recipientName,'Independent profile-link-a');
+
+    const legacy=async(recordId,createdAt)=>{
+      const id=randomUUID();
+      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title","entityType","entityId","createdAt")
+        VALUES (${id},${tid},${oldDigits},'booking.reminder','SERVICE','Legacy notice','record',${recordId},${createdAt})`;
+      await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","deliveredAt")
+        VALUES (${randomUUID()},${tid},${id},'IN_APP',${oldDigits},'delivered',${createdAt},${createdAt})`;
+      return id;
+    };
+    const stableLegacy=await legacy('stable-legacy',new Date(Date.now()+50));
+    const ambiguousLegacy=await legacy('ambiguous-legacy',new Date(Date.now()-86400000));
+    const oldAccount=await db.account.findUnique({where:{id:accountId}});
+    const delayedLegacy=await legacy('delayed-provenance',new Date(oldAccount.createdAt.getTime()+1));
+    await db.$executeRaw`INSERT INTO "NotificationDelayedEventOutbox"
+      ("id","tenantId","dedupeKey","audience","eventType","entityType","entityId","accountId","payload","scheduledFor","status","nextAttemptAt","notificationId")
+      VALUES (${randomUUID()},${tid},${randomUUID()},'CLIENT','booking.reminder','record','delayed-provenance',${accountId},
+        '{}'::jsonb,CURRENT_TIMESTAMP,'PROCESSED',CURRENT_TIMESTAMP,${delayedLegacy})`;
+    const notificationIds=new Set([exact1.id,exact2.id,stableLegacy,delayedLegacy]);
+    async function unreadFor(auth){
+      const response=await fetch(base+'/account/service-unseen',{headers:auth});assert.equal(response.status,200);
+      return new Set((await response.json()).items.map(row=>row.id));
+    }
+    assert.deepEqual(await unreadFor(headers),notificationIds);
+    const nextPhone='+797'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
+    assert.equal((await update({phone:nextPhone})).status,200);
+    assert.equal((await db.$queryRaw`SELECT "accountId" FROM "Notification" WHERE id=${stableLegacy}`)[0].accountId,accountId);
+    const otherRegistration=await post({...registration,email:randomUUID()+'@example.invalid',phone:oldPhone,
+      name:'Other account now owns old phone',profileData:{}});
+    assert.equal(otherRegistration.status,201,await (otherRegistration.ok?Promise.resolve(''):otherRegistration.clone().text()));
+    const otherSession=await otherRegistration.json();const otherId=otherSession.account.id;accounts.push(otherId);
+    const otherHeaders={authorization:'Bearer '+otherSession.accessToken,'Content-Type':'application/json'};
+    await db.accountTenantLink.create({data:{tenantId:tid,accountId:otherId}});
+    // Execute the previous actual join against real PostgreSQL: it leaks
+    // someone else's notices that were sent before phone reassignment.
+    const oldJoin=await db.$queryRaw`SELECT n.id FROM "Notification" n
+      JOIN "NotificationDelivery" d ON d."tenantId"=n."tenantId" AND d."notificationId"=n.id AND d."channel"='IN_APP'
+      JOIN "AccountTenantLink" l ON l."accountId"=${otherId} AND l."tenantId"=n."tenantId"
+      JOIN "AccountContact" c ON c."accountId"=${otherId} AND c."type"='PHONE' AND c."value"=d."recipientKey"
+      WHERE n."purpose"='SERVICE' AND n."entityType"='record' AND d."readAt" IS NULL`;
+    assert.ok(oldJoin.some(row=>row.id===exact1.id));assert.ok(oldJoin.some(row=>row.id===ambiguousLegacy));
+    assert.deepEqual(await unreadFor(headers),notificationIds);
+    assert.deepEqual(await unreadFor(otherHeaders),new Set());
+    const deletionList=async auth=>(await (await fetch(base+'/account/deleted-record-history',{headers:auth})).json()).items.map(row=>row.id);
+    assert.deepEqual(await deletionList(headers),[exact2.id]);assert.deepEqual(await deletionList(otherHeaders),[]);
+    assert.deepEqual(new Set((await notifications.listForAccount(tid,accountId)).items.map(row=>row.id)),notificationIds);
+    assert.deepEqual((await notifications.listForAccount(tid,otherId)).items,[]);
+    await assert.rejects(()=>notifications.getForAccount(tid,otherId,stableLegacy),/Уведомление не найдено/);
+    const push=new WebPushService(db);
+    assert.equal(await push.globalUnreadCount(accountId),4);assert.equal(await push.globalUnreadCount(otherId),0);
+    const seen=async auth=>(await (await fetch(base+'/account/service-unseen/seen',{method:'POST',headers:auth,
+      body:JSON.stringify({tenantId:tid,recordIds:['exact-record','exact-deletion','stable-legacy','delayed-provenance','ambiguous-legacy']})})).json()).seen;
+    assert.equal(await seen(otherHeaders),0);
+    assert.equal((await db.$queryRaw`SELECT "readAt" FROM "NotificationDelivery" WHERE "notificationId"=${exact1.id} AND "channel"='IN_APP'`)[0].readAt,null);
+    assert.equal(await seen(headers),4);
+    assert.equal(await push.globalUnreadCount(accountId),0);
+    // Professional audit keeps the historical unresolved fact, without exposing
+    // it as the later phone owner's User notification.
+    const audited=await deliveryLog.list(tid,platform.id,{q:'Legacy notice'});
+    assert.ok(audited.items.some(row=>row.id==='n:'+ambiguousLegacy));
+    console.log('PASS: PostgreSQL previous phone-key route leaked on actual phone reuse; exact recipient Account, stable/outbox provenance, deleted history/seen and badge retain only rightful owner; verified Telegram/queued destination/forged ID protected');
+
     console.log('PASS: PostgreSQL owner UEI concurrent link, import and exact deletion CAS plus User account extra Telegram and lossless bounded photo');
   } finally {
     await api.close();

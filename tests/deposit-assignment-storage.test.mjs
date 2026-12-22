@@ -51,8 +51,17 @@ test('assigning an unpaid program is durable, idempotent and adds no ledger entr
     await assert.rejects(deposits.assign(tenantId, { ...input, programId: 'overlapping' }), /на этот срок/i);
 
     const now = new Date();
+    const actualFunding=deposits.createFundingOperation.bind(deposits);
+    let attempts=0;const attemptedIds=new Set();
+    deposits.createFundingOperation=async(...args)=>{
+      attemptedIds.add(args[3]);
+      await actualFunding(...args);
+      if(++attempts<=3)throw Object.assign(Error('Isolated aborted serializable deposit funding after real ledger insert'),{code:'P2034'});
+    };
     const funded = await deposits.fund(tenantId, { programId, person: { key: personKey },
       amount: 600, walletId: 'cash', walletName: 'Касса', occurredAt: now.toISOString() });
+    deposits.createFundingOperation=actualFunding;
+    assert.equal(attempts,4);assert.equal(attemptedIds.size,1);
     assert.equal(funded.depositId, assigned.depositId);
     assert.equal(funded.status, 'active');
     assert.equal(funded.fundedAt, now.toISOString());
@@ -62,6 +71,15 @@ test('assigning an unpaid program is durable, idempotent and adds no ledger entr
     assert.equal((await deposits.assign(tenantId, input)).depositId, assigned.depositId);
     assert.deepEqual(await money(), [1, 1]);
     assert.equal(await db.loyaltyDepositInstance.count({ where: { tenantId, personKey } }), 1);
+    // Two actual funding transactions can contend for the same deposit; each
+    // independent accepted request must post once and no aborted extra ledger.
+    const add={amount:100,walletId:'cash',walletName:'Касса',occurredAt:new Date().toISOString()};
+    await Promise.all([deposits.fundExisting(tenantId,assigned.depositId,add),deposits.fundExisting(tenantId,assigned.depositId,add)]);
+    const after=await deposits.get(tenantId,assigned.depositId);
+    assert.equal(after.fundedAmount,800);assert.equal(after.balance,800);
+    assert.deepEqual(await money(),[3,3]);
+    await assert.rejects(()=>deposits.fundExisting(tenantId,assigned.depositId,{...add,amount:0}),/сумму пополнения/);
+    assert.deepEqual(await money(),[3,3]);
   } finally {
     await db.tenant.delete({ where: { id: tenantId } });
     await db.$disconnect();

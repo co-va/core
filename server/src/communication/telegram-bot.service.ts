@@ -338,12 +338,19 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
       const deliveries = await this.notifications.pendingTelegramDeliveries(tenantId, limit);
       for (const delivery of deliveries) {
         try {
-          const allowed = await this.notifications.canSendTelegramDelivery(tenantId, delivery.notificationId);
           // The database, not an in-memory Set, owns the single external attempt.
           if (!await this.notifications.claimTelegramDelivery(tenantId, delivery.deliveryId)) continue;
-          if (!allowed) {
-            if (await this.notifications.markTelegramFailed(tenantId, delivery.deliveryId, 'Отправка запрещена для purpose/канала'))
-              failed += 1;
+          let eligibility;
+          try { eligibility=await this.notifications.telegramDeliveryEligibility(tenantId,delivery.notificationId,delivery.deliveryId); }
+          catch(error) {
+            await this.notifications.releaseUnsentDelivery(tenantId,delivery.deliveryId,'TELEGRAM');
+            throw error;
+          }
+          if(!eligibility.allowed){
+            if(eligibility.reason==='RECIPIENT_CHANGED')
+              await this.notifications.skipChangedDelivery(tenantId,delivery.deliveryId,'TELEGRAM');
+            else if(await this.notifications.markTelegramFailed(tenantId,delivery.deliveryId,'Отправка запрещена для purpose/канала'))
+              failed+=1;
             continue;
           }
           try {

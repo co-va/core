@@ -40,6 +40,7 @@ export function deliveryReason(code: string | null, error: string | null, status
     case 'OWNER_REQUIRED': return 'Владелец рабочей области не найден';
     case 'ATTEMPTS_EXHAUSTED': return 'Попытки отправки исчерпаны';
     case 'DELIVERY_UNAVAILABLE': return 'Канал отправки недоступен';
+    case 'EMAIL_NOT_VERIFIED': return 'Email клиента не подтверждён';
     case 'DELIVERY_RESULT_UNCONFIRMED': return 'Нет подтверждения результата отправки';
   }
   if (status === 'failed' || status === 'skipped') {

@@ -1,0 +1,24 @@
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma.service';
+
+function retryable(error: unknown) {
+  const code=error && typeof error==='object' && 'code' in error ? String(error.code) : '';
+  return code==='P2034'||code==='40001';
+}
+
+// Replay only an entire, definitely rolled-back serializable DB transaction;
+// never an external transport or an uncertain commit acknowledgement.
+export async function serializableTransaction<T>(prisma:PrismaService, work:(tx:Prisma.TransactionClient)=>Promise<T>, timeout?:number) {
+  let lastError:unknown=null;
+  const maxAttempts=5;
+  for(let attempt=0;attempt<maxAttempts;attempt++){
+    try {
+      return await prisma.$transaction(work,{isolationLevel:Prisma.TransactionIsolationLevel.Serializable,...(timeout?{timeout}:{})});
+    } catch(error) {
+      lastError=error;
+      if(!retryable(error)||attempt===maxAttempts-1)throw error;
+      await new Promise(resolve=>setTimeout(resolve,25*(2**attempt)+Math.floor(Math.random()*25)));
+    }
+  }
+  throw lastError;
+}

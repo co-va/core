@@ -1,4 +1,5 @@
-import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery } from './notification-delivery-claim';
+import { notificationAccountOwner } from './notification-account-owner';
+import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery, skipExternalDelivery, releaseUnsentExternalClaim } from './notification-delivery-claim';
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { AccountContactType } from '@prisma/client';
@@ -165,57 +166,61 @@ export class NotificationService {
   ) {}
 
   private async accountIdentity(tenantId: string, accountId: string) {
-    const [account, personRows, identityRow] = await Promise.all([
-      this.prisma.account.findUnique({
-        where: { id: accountId },
-        select: { phone: true, email: true },
-      }),
-      this.prisma.person.findMany({ where: { tenantId }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] }),
-      this.prisma.ueiState.findUnique({ where: { tenantId } }),
+    const [accounts, personRows, identityRow] = await Promise.all([
+      this.prisma.$queryRaw<Array<{phone:string;email:string;emailVerifiedAt:Date|null}>>`
+        SELECT "phone","email","emailVerifiedAt" FROM "Account" WHERE id=${accountId} LIMIT 1
+      `,
+      this.prisma.person.findMany({where:{tenantId},orderBy:[{position:'asc'},{createdAt:'asc'}]}),
+      this.prisma.ueiState.findUnique({where:{tenantId}}),
     ]);
-    if (!account) throw new NotFoundException('Аккаунт не найден');
-    const personPhone = canonicalPhone(account.phone);
-    if (!personPhone) throw new NotFoundException('У человека не определён номер телефона');
-
-    const matched = personRows.find((row) => {
-      const person = objectValue(row.data);
-      return accountIdsFromPerson(person).includes(accountId)
-        || phonesMatch(person.phone, account.phone)
-        || arrayValue(person.phones).some((phone) => phonesMatch(phone, account.phone));
-    }) || null;
-    const person = objectValue(matched?.data);
-    const personKey = text(person.key || matched?.key);
-    const identity = objectValue(identityRow?.data);
-    const relations = objectValue(identity.relations);
-    const uei = personKey ? text(relations[`person:${personKey}`]) : '';
-    const telegramRows = await this.prisma.$queryRaw<Array<{ externalUserId: string }>>`
+    const account=accounts[0];
+    if(!account)throw new NotFoundException('Аккаунт не найден');
+    const personPhone=canonicalPhone(account.phone);
+    if(!personPhone)throw new NotFoundException('У человека не определён номер телефона');
+    const people=personRows.map(row=>({key:text(row.key),person:objectValue(row.data)}));
+    const identity=objectValue(identityRow?.data),relations=objectValue(identity.relations),entities=objectValue(identity.entities);
+    const byKey=new Map(people.map(row=>[row.key,row]));
+    const group=(key:string)=>{
+      const uei=text(relations['person:'+key]);
+      if(!uei||uei==='0000')return null;
+      const entity=objectValue(entities[uei]),owner=objectValue(entity.owner);
+      const ownerKey=text(owner.id),members=new Set(arrayValue(entity.members).map(text));
+      if(owner.type!=='person'||!byKey.has(ownerKey)||text(relations['person:'+ownerKey])!==uei||
+        !members.has('person:'+key)||!members.has('person:'+ownerKey))return null;
+      const personKeys=people.filter(row=>members.has('person:'+row.key)&&text(relations['person:'+row.key])===uei).map(row=>row.key);
+      return {personKey:ownerKey,uei,personKeys};
+    };
+    const explicit=people.filter(row=>accountIdsFromPerson(row.person).includes(accountId));
+    const phoneMatches=people.filter(row=>phonesMatch(row.person.phone,account.phone)||
+      arrayValue(row.person.phones).some(phone=>phonesMatch(phone,account.phone)));
+    let selected:{personKey:string;uei:string;personKeys:string[]}|null=null;
+    if(explicit.length===1)selected=group(explicit[0].key)||{personKey:explicit[0].key,uei:'',personKeys:[explicit[0].key]};
+    else if(explicit.length>1){
+      const groups=explicit.map(row=>group(row.key));
+      if(groups[0]&&groups.every(item=>item?.uei===groups[0]!.uei&&item?.personKey===groups[0]!.personKey))
+        selected=groups[0];
+    }else if(phoneMatches.length===1&&!accountIdsFromPerson(phoneMatches[0].person).length){
+      selected=group(phoneMatches[0].key)||{personKey:phoneMatches[0].key,uei:'',personKeys:[phoneMatches[0].key]};
+    }
+    const personKey=selected?.personKey||'',uei=selected?.uei||'';
+    const personKeys=selected?.personKeys||[];
+    // A verified, exact UEI binding is stronger than a phone. An ambiguous
+    // phone or another UEI must never be allowed to pick a different chat.
+    const phoneFallback=phoneMatches.length===1&&personKeys.includes(phoneMatches[0].key);
+    const telegramRows = await this.prisma.$queryRaw<Array<{externalUserId:string}>>`
       SELECT "externalUserId"
       FROM "CommunicationIdentity"
-      WHERE "tenantId" = ${tenantId}
-        AND "channel" = 'TELEGRAM'
-        AND ("personPhone" = ${personPhone} OR (${uei} <> '' AND "uei" = ${uei}))
-      ORDER BY "verifiedAt" DESC NULLS LAST, "updatedAt" DESC
+      WHERE "tenantId"=${tenantId} AND "channel"='TELEGRAM' AND "verifiedAt" IS NOT NULL
+        AND ((${uei}<>'' AND "uei"=${uei}) OR
+          (${phoneFallback} AND "personPhone"=${personPhone} AND COALESCE("uei",'') IN ('',${uei})))
+      ORDER BY CASE WHEN ${uei}<>'' AND "uei"=${uei} THEN 0 ELSE 1 END,
+        "verifiedAt" DESC, "updatedAt" DESC, "externalUserId"
       LIMIT 1
     `;
-    return {
-      accountId,
-      personPhone,
-      personKey,
-      uei,
-      email: canonicalEmail(account.email),
-      telegramId: text(telegramRows[0]?.externalUserId),
-    };
+    return {accountId,personPhone,personKey,personKeys,uei,email:account.emailVerifiedAt?canonicalEmail(account.email):'',emailUnverified:Boolean(canonicalEmail(account.email)&&!account.emailVerifiedAt),
+      telegramId:text(telegramRows[0]?.externalUserId)};
   }
 
-  private async accountIdentityByPhone(tenantId: string, personPhone: string) {
-    const phone = canonicalPhone(personPhone);
-    if (!phone) return null;
-    const contact = await this.prisma.accountContact.findUnique({
-      where: { type_value: { type: AccountContactType.PHONE, value: phone } },
-      select: { accountId: true },
-    });
-    return contact ? this.accountIdentity(tenantId, contact.accountId) : null;
-  }
 
   private project(row: NotificationRow) {
     return {
@@ -437,7 +442,8 @@ export class NotificationService {
     if (!ACTIVE_EXTERNAL_CHANNELS.has(channel)) return [];
     const recipient = this.recipientForChannel(identity, channel);
     if (!recipient || !(await this.externalAllowed(tenantId, identity, channel, purpose))) {
-      await this.recordSkippedChannel(tenantId, notificationId, channel, recipient ? 'CHANNEL_NOT_ALLOWED' : 'CONTACT_REQUIRED');
+      const reason=channel==='EMAIL'&&identity.emailUnverified?'EMAIL_NOT_VERIFIED':recipient?'CHANNEL_NOT_ALLOWED':'CONTACT_REQUIRED';
+      await this.recordSkippedChannel(tenantId, notificationId, channel, reason);
       return [];
     }
     const queued = await this.queueDelivery(tenantId, notificationId, channel, recipient);
@@ -512,15 +518,15 @@ export class NotificationService {
     const body = text(input.body);
     const entityType = text(input.entityType);
     const entityId = text(input.entityId);
-    const uei = text(input.uei) || identity.uei;
+    const uei = identity.uei || text(input.uei);
 
     const reminderKey = type === 'booking.reminder' ? text(input.reminderKey) || null : null;
     const created = await this.prisma.$transaction(async (tx) => {
       const inserted = await tx.$executeRaw`
         INSERT INTO "Notification" (
-          "id", "tenantId", "personPhone", "uei", "type", "purpose", "title", "body", "entityType", "entityId", "createdAt", "reminderKey"
+          "id", "tenantId", "accountId", "personPhone", "uei", "type", "purpose", "title", "body", "entityType", "entityId", "createdAt", "reminderKey"
         ) VALUES (
-          ${notificationId}, ${tenantId}, ${identity.personPhone}, ${uei}, ${type}, ${purpose}, ${title}, ${body}, ${entityType}, ${entityId}, ${now}, ${reminderKey}
+          ${notificationId}, ${tenantId}, ${accountId}, ${identity.personPhone}, ${uei}, ${type}, ${purpose}, ${title}, ${body}, ${entityType}, ${entityId}, ${now}, ${reminderKey}
         )
         ON CONFLICT DO NOTHING
       `;
@@ -572,8 +578,18 @@ export class NotificationService {
 
   async resolveEventAccount(tenantId: string, personValue: unknown) {
     const person = objectValue(personValue);
-    const accountId = accountIdsFromPerson(person)[0];
-    return accountId || text((await this.accountIdentityByPhone(tenantId, text(person.phone)))?.accountId);
+    const linked=accountIdsFromPerson(person);
+    if(linked.length===1)return linked[0];
+    if(linked.length>1)return '';
+    const phones=[...new Set([person.phone,...arrayValue(person.phones)].map(canonicalPhone).filter(Boolean))];
+    if(!phones.length)return '';
+    const contacts=await this.prisma.accountContact.findMany({where:{type:AccountContactType.PHONE,value:{in:phones}},select:{accountId:true}});
+    const accounts=[...new Set(contacts.map(row=>row.accountId))];
+    if(accounts.length!==1)return '';
+    const identity=await this.accountIdentity(tenantId,accounts[0]);
+    // Do not deliver a same-phone, unrelated client's event to an Account
+    // with an explicit different card. A verified group is the only link.
+    return identity.personKeys.includes(text(person.key))?accounts[0]:'';
   }
 
   async createEventForPerson(
@@ -621,7 +637,6 @@ export class NotificationService {
   }
 
   async listForAccount(tenantId: string, accountId: string) {
-    const { personPhone } = await this.accountIdentity(tenantId, accountId);
     const rows = await this.prisma.$queryRaw<NotificationRow[]>`
       SELECT
         n."id", n."tenantId", n."personPhone", n."uei", n."type", n."purpose", n."title", n."body",
@@ -633,9 +648,8 @@ export class NotificationService {
         ON d."notificationId" = n."id"
        AND d."tenantId" = n."tenantId"
        AND d."channel" = 'IN_APP'
-       AND d."recipientKey" = ${personPhone}
       WHERE n."tenantId" = ${tenantId}
-        AND n."personPhone" = ${personPhone}
+        AND ${notificationAccountOwner('n')} = ${accountId}
       ORDER BY n."createdAt" DESC, n."id" DESC
       LIMIT 200
     `;
@@ -644,7 +658,6 @@ export class NotificationService {
   }
 
   async getForAccount(tenantId: string, accountId: string, notificationId: string) {
-    const { personPhone } = await this.accountIdentity(tenantId, accountId);
     const rows = await this.prisma.$queryRaw<NotificationRow[]>`
       SELECT
         n."id", n."tenantId", n."personPhone", n."uei", n."type", n."purpose", n."title", n."body",
@@ -656,9 +669,8 @@ export class NotificationService {
         ON d."notificationId" = n."id"
        AND d."tenantId" = n."tenantId"
        AND d."channel" = 'IN_APP'
-       AND d."recipientKey" = ${personPhone}
       WHERE n."tenantId" = ${tenantId}
-        AND n."personPhone" = ${personPhone}
+        AND ${notificationAccountOwner('n')} = ${accountId}
         AND n."id" = ${notificationId}
       LIMIT 1
     `;
@@ -668,17 +680,17 @@ export class NotificationService {
   }
 
   async markReadForAccount(tenantId: string, accountId: string, notificationId: string) {
-    const { personPhone } = await this.accountIdentity(tenantId, accountId);
     const current = await this.getForAccount(tenantId, accountId, notificationId);
     if (!current.read) {
       const now = new Date();
       await this.prisma.$executeRaw`
-        UPDATE "NotificationDelivery"
+        UPDATE "NotificationDelivery" d
         SET "status" = 'read', "readAt" = ${now}
-        WHERE "tenantId" = ${tenantId}
-          AND "notificationId" = ${notificationId}
-          AND "channel" = 'IN_APP'
-          AND "recipientKey" = ${personPhone}
+        FROM "Notification" n
+        WHERE d."tenantId" = ${tenantId} AND n."tenantId"=d."tenantId"
+          AND d."notificationId" = ${notificationId} AND n."id"=d."notificationId"
+          AND d."channel" = 'IN_APP'
+          AND ${notificationAccountOwner('n')}=${accountId}
       `;
     }
     return this.getForAccount(tenantId, accountId, notificationId);
@@ -729,28 +741,48 @@ export class NotificationService {
     return markExternalDeliveryUnknown(this.prisma, tenantId, deliveryId, 'TELEGRAM');
   }
 
-  private async canSendDelivery(tenantId: string, notificationId: string, channel: 'EMAIL' | 'TELEGRAM') {
-    const rows = await this.prisma.$queryRaw<Array<{ personPhone: string; purpose: string | null }>>`
-      SELECT n."personPhone", n."purpose"
+  private async externalDeliveryEligibility(tenantId:string, notificationId:string, deliveryId:string, channel:'EMAIL'|'TELEGRAM') {
+    const rows=await this.prisma.$queryRaw<Array<{accountId:string|null;purpose:string|null;recipientKey:string}>>`
+      SELECT ${notificationAccountOwner('n')} AS "accountId",n."purpose",d."recipientKey"
       FROM "Notification" n
-      INNER JOIN "NotificationDelivery" d
-        ON d."notificationId" = n."id"
-       AND d."tenantId" = n."tenantId"
-       AND d."channel" = ${channel}
-      WHERE n."tenantId" = ${tenantId}
-        AND n."id" = ${notificationId}
-      LIMIT 1
+      INNER JOIN "NotificationDelivery" d ON d."notificationId"=n.id AND d."tenantId"=n."tenantId"
+      WHERE n."tenantId"=${tenantId} AND n.id=${notificationId} AND d."channel"=${channel}
+        AND (${deliveryId}='' OR d.id=${deliveryId})
+      LIMIT 2
     `;
-    const identity = rows[0]?.personPhone ? await this.accountIdentityByPhone(tenantId, rows[0].personPhone) : null;
-    return Boolean(identity && await this.externalAllowed(tenantId, identity, channel, rows[0]?.purpose));
+    const stale={allowed:false,reason:'RECIPIENT_CHANGED'} as const;
+    if(rows.length!==1||!rows[0].accountId)return stale;
+    let identity:AccountIdentity;
+    try{identity=await this.accountIdentity(tenantId,rows[0].accountId);}
+    catch(error){if(error instanceof NotFoundException)return stale;throw error;}
+    if(channel==='EMAIL'&&identity.emailUnverified)return {allowed:false,reason:'EMAIL_NOT_VERIFIED'} as const;
+    if(this.recipientForChannel(identity,channel)!==rows[0].recipientKey)return stale;
+    return await this.externalAllowed(tenantId,identity,channel,rows[0].purpose)
+      ? {allowed:true,reason:''} as const : {allowed:false,reason:'CHANNEL_NOT_ALLOWED'} as const;
+  }
+
+  async telegramDeliveryEligibility(tenantId:string,notificationId:string,deliveryId:string) {
+    return this.externalDeliveryEligibility(tenantId,notificationId,deliveryId,'TELEGRAM');
+  }
+
+  async emailDeliveryEligibility(tenantId:string,notificationId:string,deliveryId:string) {
+    return this.externalDeliveryEligibility(tenantId,notificationId,deliveryId,'EMAIL');
   }
 
   async canSendEmailDelivery(tenantId: string, notificationId: string) {
-    return this.canSendDelivery(tenantId, notificationId, 'EMAIL');
+    return (await this.externalDeliveryEligibility(tenantId,notificationId,'','EMAIL')).allowed;
   }
 
   async canSendTelegramDelivery(tenantId: string, notificationId: string) {
-    return this.canSendDelivery(tenantId, notificationId, 'TELEGRAM');
+    return (await this.externalDeliveryEligibility(tenantId,notificationId,'','TELEGRAM')).allowed;
+  }
+
+  async skipChangedDelivery(tenantId:string,deliveryId:string,channel:'EMAIL'|'TELEGRAM',reason:'RECIPIENT_CHANGED'|'EMAIL_NOT_VERIFIED'='RECIPIENT_CHANGED') {
+    return skipExternalDelivery(this.prisma,tenantId,deliveryId,channel,reason);
+  }
+
+  async releaseUnsentDelivery(tenantId:string,deliveryId:string,channel:'EMAIL'|'TELEGRAM') {
+    return releaseUnsentExternalClaim(this.prisma,tenantId,deliveryId,channel);
   }
 
   private async markDeliverySent(tenantId: string, deliveryId: string, channel: 'EMAIL' | 'TELEGRAM') {
@@ -770,8 +802,8 @@ export class NotificationService {
   }
 
   private async markDeliveryFailed(tenantId: string, deliveryId: string, channel: 'EMAIL' | 'TELEGRAM', error: unknown) {
-    const rows = await this.prisma.$queryRaw<Array<{ notificationId: string; channel: string; personPhone: string; type: string; purpose: string | null }>>`
-      SELECT d."notificationId", d."channel", n."personPhone", n."type", n."purpose"
+    const rows = await this.prisma.$queryRaw<Array<{ notificationId: string; channel: string; accountId:string|null; recipientKey:string; type: string; purpose: string | null }>>`
+      SELECT d."notificationId", d."channel", d."recipientKey", ${notificationAccountOwner('n')} AS "accountId", n."type", n."purpose"
       FROM "NotificationDelivery" d
       INNER JOIN "Notification" n ON n."id" = d."notificationId" AND n."tenantId" = d."tenantId"
       WHERE d."tenantId" = ${tenantId} AND d."id" = ${deliveryId} AND d."channel" = ${channel}
@@ -782,9 +814,11 @@ export class NotificationService {
     const message = text(error).slice(0, 2000);
     if (!await settleExternalDelivery(this.prisma, tenantId, deliveryId, channel, 'failed', now, message)) return null;
 
-    if (current) {
-      const identity = await this.accountIdentityByPhone(tenantId, current.personPhone);
-      if (identity) {
+    if (current?.accountId) {
+      let identity:AccountIdentity|null=null;
+      try{identity=await this.accountIdentity(tenantId,current.accountId);}
+      catch(error){if(!(error instanceof NotFoundException))throw error;}
+      if (identity && this.recipientForChannel(identity,current.channel)===current.recipientKey) {
         await this.queueFallbackAfter(
           tenantId,
           current.notificationId,

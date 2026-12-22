@@ -231,7 +231,7 @@ export class NotificationEventService {
         return { notification: null, routed: [], blocked: 'ACCOUNT_REQUIRED' };
       }
       const row = await this.clientPerson(tenantId, key);
-      if (!row || await this.notifications.resolveEventAccount(tenantId, row.data) !== accountId) {
+      if (!row || await this.notifications.resolveEventAccount(tenantId, { ...objectValue(row.data), key: row.key }) !== accountId) {
         await this.deliveryLog.recordSkipped(tenantId, {
           eventType: checked.type, personKey: row?.key, reason: 'RECIPIENT_CHANGED',
         }).catch(() => this.deliveryAuditLogger.warn('Could not record unverified notification recipient'));
@@ -256,7 +256,7 @@ export class NotificationEventService {
     if (checked.type !== 'booking.reminder' && delayMinutes > 0) {
       const person = input.entityType === 'record' ? await this.personForRecord(tenantId, text(input.entityId)) : {};
       const row = await this.clientPerson(tenantId, text(person.key));
-      const subjectAccountId = row ? await this.notifications.resolveEventAccount(tenantId, row.data) : '';
+      const subjectAccountId = row ? await this.notifications.resolveEventAccount(tenantId, { ...objectValue(row.data), key: row.key }) : '';
       return { notice: null, ...await this.schedule(tenantId, 'OWNER', input, delayMinutes, row?.key || null, subjectAccountId || null) };
     }
     return this.deliverOwner(tenantId, input, policy);
@@ -271,7 +271,7 @@ export class NotificationEventService {
     };
     if (job.audience === 'CLIENT') {
       const row = await this.clientPerson(job.tenantId, text(job.personKey));
-      const person = objectValue(row?.data);
+      const person = { ...objectValue(row?.data), key: row?.key };
       if (!row || !job.accountId || await this.notifications.resolveEventAccount(job.tenantId, person) !== job.accountId) {
         return { blocked: 'RECIPIENT_CHANGED' };
       }

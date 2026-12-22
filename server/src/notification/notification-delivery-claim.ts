@@ -47,3 +47,19 @@ export async function settleExternalDelivery(prisma: PrismaService, tenantId: st
       AND "processingAt" IS NOT NULL AND "status" IN ('processing','unknown')
   `) === 1;
 }
+
+export async function skipExternalDelivery(prisma:PrismaService,tenantId:string,deliveryId:string,channel:ExternalDeliveryChannel,
+  reason:'RECIPIENT_CHANGED'|'CHANNEL_NOT_ALLOWED'|'PUSH_SUBSCRIPTION_REQUIRED'|'EMAIL_NOT_VERIFIED') {
+  return (await prisma.$executeRaw`
+    UPDATE "NotificationDelivery" SET "status"='skipped',"error"=${reason}
+    WHERE "tenantId"=${tenantId} AND "id"=${deliveryId} AND "channel"=${channel} AND "status"='processing'
+  `)===1;
+}
+
+// Only before any transport call, when permission/recipient lookup itself fails.
+export async function releaseUnsentExternalClaim(prisma:PrismaService,tenantId:string,deliveryId:string,channel:ExternalDeliveryChannel) {
+  await prisma.$executeRaw`
+    UPDATE "NotificationDelivery" SET "status"='created',"processingAt"=NULL
+    WHERE "tenantId"=${tenantId} AND "id"=${deliveryId} AND "channel"=${channel} AND "status"='processing'
+  `;
+}

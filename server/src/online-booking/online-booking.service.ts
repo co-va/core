@@ -1,3 +1,4 @@
+import { bindStableLegacyNotificationsInTx } from '../notification/notification-account-owner';
 import {
   BadRequestException,
   ConflictException,
@@ -564,7 +565,8 @@ export class OnlineBookingService {
     const password = text(body.password);
     const name = text(body.name);
     const phone = text(body.phone);
-    const telegramId = text(body.telegramId);
+    if (text(body.telegramId)) throw new BadRequestException('Telegram подключается только через подтверждённую связь.');
+    const telegramId = '';
     assertAccountPhotoSize(body.profileData);
     const profileData = normalizeProfileData(body.profileData);
     const accountTerms = objectValue(body.accountTerms);
@@ -831,7 +833,8 @@ export class OnlineBookingService {
     const password = text(body.password);
     const name = text(body.name);
     const phone = text(body.phone);
-    const telegramId = text(body.telegramId);
+    if (text(body.telegramId)) throw new BadRequestException('Telegram подключается только через подтверждённую связь.');
+    const telegramId = '';
     assertAccountPhotoSize(body.profileData);
     const profileData = normalizeProfileData(body.profileData);
     const accountTerms = objectValue(body.accountTerms);
@@ -922,9 +925,12 @@ export class OnlineBookingService {
       const profileData = body.profileData == null
         ? normalizeProfileData(account.profileData)
         : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });
-      const telegramId = text(body.telegramId) || account.telegramId;
+      if (text(body.telegramId) && text(body.telegramId)!==text(account.telegramId))
+        throw new BadRequestException('Telegram подключается только через подтверждённую связь.');
+      const telegramId = account.telegramId;
       const contacts = accountContactFacts({ email: account.email, phone, telegramId, profileData });
       await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
+      await bindStableLegacyNotificationsInTx(tx,account.id,canonicalPhone(account.phone));
       await this.replaceAccountContacts(tx, account.id, contacts);
       const updated=await tx.account.update({
         where: { id: account.id },
@@ -971,6 +977,7 @@ export class OnlineBookingService {
     const deletedAt = new Date().toISOString();
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
+      await bindStableLegacyNotificationsInTx(tx,account.id,canonicalPhone(account.phone));
       await tx.accountContact.deleteMany({ where: { accountId: account.id } });
       await tx.accountTenantLink.deleteMany({ where: { accountId: account.id } });
       await tx.account.update({

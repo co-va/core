@@ -27,10 +27,12 @@ test('External notification claims and uncertain delivery are durable across wor
     const account=await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
     accounts.push(account.id);
     await db.membership.create({data:{tenantId,platformAccountId:account.id,role:'OWNER'}});
-    const seed=async(id=tenantId, channel='TELEGRAM', recipientKey='fixture-chat')=>{
+    const recipient=await db.account.create({data:{email:randomUUID()+'@example.invalid',phone:'+79990000001',passwordHash:'fixture'}});
+    clientAccounts.push(recipient.id);
+    const seed=async(id=tenantId, channel='TELEGRAM', recipientKey='fixture-chat',recipientAccountId=recipient.id)=>{
       const n=randomUUID(),d=randomUUID();
-      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title")
-        VALUES (${n},${id},'79990000001','booking.reminder','SERVICE','Fixture notification')`;
+      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","accountId","personPhone","type","purpose","title")
+        VALUES (${n},${id},${recipientAccountId},'79990000001','booking.reminder','SERVICE','Fixture notification')`;
       await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status")
         VALUES (${d},${id},${n},${channel},${recipientKey},'created')`;
       return {id:d,notificationId:n};
@@ -51,8 +53,8 @@ test('External notification claims and uncertain delivery are durable across wor
     };
     const worker=()=>{
       const notifications=new NotificationService(db,{}, {},new NotificationDeliveryLogService(db));
-      notifications.canSendTelegramDelivery=async()=>true;
-      notifications.accountIdentityByPhone=async()=>({accountId:'fixture'});
+      notifications.telegramDeliveryEligibility=async()=>({allowed:true,reason:''});
+      notifications.accountIdentity=async()=>({accountId:recipient.id,email:'fixture-chat',telegramId:'fixture-chat'});
       notifications.queueFallbackAfter=async()=>{fallback++;return [];};
       const bot=new TelegramBotService(db,{},notifications);
       bot.rowForTenant=async()=>({});
@@ -133,6 +135,7 @@ test('External notification claims and uncertain delivery are durable across wor
     const mailEvents=[];let mailMode='success';
     const mailWorker=()=>{
       const notifications=worker().notifications;
+      notifications.emailDeliveryEligibility=async()=>({allowed:true,reason:''});
       const mail=new EmailChannelService(db,{}, {},notifications,{
         send:async(_tenant,request)=>{
           mailEvents.push(mailMode);
@@ -183,7 +186,7 @@ test('External notification claims and uncertain delivery are durable across wor
     for(const endpoint of [endpoint1,endpoint2])await db.$executeRaw`INSERT INTO "WebPushSubscription"
       ("id","accountId","endpoint","p256dh","auth","userAgent","createdAt","updatedAt")
       VALUES (${randomUUID()},${pushAccount.id},${endpoint},'fixture','fixture','fixture',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`;
-    const pushOne=await seed(tenantId,'PUSH',endpoint1),pushTwo={id:randomUUID(),notificationId:pushOne.notificationId};
+    const pushOne=await seed(tenantId,'PUSH',endpoint1,pushAccount.id),pushTwo={id:randomUUID(),notificationId:pushOne.notificationId};
     await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status")
       VALUES (${pushTwo.id},${tenantId},${pushOne.notificationId},'PUSH',${endpoint2},'created')`;
     const pushEvents=[];let pushMode='success';
@@ -214,10 +217,10 @@ test('External notification claims and uncertain delivery are durable across wor
     assert.equal(pushRace.reduce((sum,row)=>sum+row.sent,0),2);
     assert.deepEqual([...pushEvents].sort(),[endpoint1,endpoint2].sort());
     assert.equal((await get(pushOne)).status,'sent');assert.equal((await get(pushTwo)).status,'sent');
-    const pushUnknown=await seed(tenantId,'PUSH',endpoint1);pushMode='uncertain';
+    const pushUnknown=await seed(tenantId,'PUSH',endpoint1,pushAccount.id);pushMode='uncertain';
     await pushWorker().dispatchNotification(tenantId,pushUnknown.notificationId);
     assert.equal((await get(pushUnknown)).status,'unknown');
-    const pushLost=await seed(tenantId,'PUSH',endpoint1);pushMode='success';
+    const pushLost=await seed(tenantId,'PUSH',endpoint1,pushAccount.id);pushMode='success';
     const pushLostWorker=pushWorker();pushLostWorker.markSent=async()=>{throw Error('fixture lost DB acknowledgement')};
     await pushLostWorker.dispatchNotification(tenantId,pushLost.notificationId);
     assert.equal((await get(pushLost)).status,'processing');
@@ -227,9 +230,29 @@ test('External notification claims and uncertain delivery are durable across wor
     const pushBefore=pushEvents.length;
     await pushWorker().dispatchNotification(tenantId,pushLost.notificationId);
     assert.equal((await get(pushLost)).status,'unknown');assert.equal(pushEvents.length,pushBefore);
-    pushMode='reject';const pushReject=await seed(tenantId,'PUSH',endpoint2);
+    pushMode='reject';const pushReject=await seed(tenantId,'PUSH',endpoint2,pushAccount.id);
     await pushWorker().dispatchNotification(tenantId,pushReject.notificationId);
     assert.equal((await get(pushReject)).status,'failed');
+    const reassigned=await seed(tenantId,'PUSH',endpoint1,pushAccount.id);
+    await db.$executeRaw`UPDATE "WebPushSubscription" SET "accountId"=${recipient.id} WHERE endpoint=${endpoint1}`;
+    const beforeReassigned=pushEvents.length;
+    await pushWorker().dispatchNotification(tenantId,reassigned.notificationId);
+    assert.equal(pushEvents.length,beforeReassigned);
+    assert.equal((await get(reassigned)).status,'skipped');assert.equal((await get(reassigned)).error,'RECIPIENT_CHANGED');
+    await db.$executeRaw`UPDATE "WebPushSubscription" SET "accountId"=${pushAccount.id} WHERE endpoint=${endpoint1}`;
+    const staleMail=await seed(tenantId,'EMAIL');
+    const beforeMailStale=mailEvents.length;
+    const staleMailWorker=mailWorker();
+    staleMailWorker.notifications.emailDeliveryEligibility=async()=>({allowed:false,reason:'RECIPIENT_CHANGED'});
+    await staleMailWorker.mail.dispatchPendingNotifications();
+    assert.equal(mailEvents.length,beforeMailStale);assert.equal((await get(staleMail)).status,'skipped');assert.equal((await get(staleMail)).error,'RECIPIENT_CHANGED');
+    const staleTelegram=await seed(tenantId);
+    const beforeTelegramStale=results.length;
+    const staleTelegramWorker=worker();
+    staleTelegramWorker.notifications.telegramDeliveryEligibility=async()=>({allowed:false,reason:'RECIPIENT_CHANGED'});
+    await staleTelegramWorker.bot.dispatchTenant(tenantId);
+    assert.equal(results.length,beforeTelegramStale);assert.equal((await get(staleTelegram)).status,'skipped');
+    assert.equal((await get(staleTelegram)).error,'RECIPIENT_CHANGED');
     const remaining=await db.$queryRaw`SELECT endpoint FROM "WebPushSubscription" WHERE "accountId"=${pushAccount.id}`;
     assert.deepEqual(remaining.map(row=>row.endpoint),[endpoint1]);
     console.log('PASS: PostgreSQL Email and Push distinct endpoint single claims, definitive rejects, uncertain sends, worker crash/stale state and no replay');

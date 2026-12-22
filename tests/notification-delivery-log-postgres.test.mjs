@@ -204,8 +204,8 @@ test('User reads only the selected tenant record, even when both share one recor
     await api.listen(0,'127.0.0.1');
     const db=api.get(PrismaService),jwt=api.get(JwtService);
     const phone='799'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
-    account=await db.account.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
-    await db.accountContact.create({data:{accountId:account.id,type:'PHONE',value:phone}});
+    account=await db.account.create({data:{email:randomUUID()+'@example.invalid',phone:'+'+phone,passwordHash:'fixture'}});
+    await db.accountContact.create({data:{accountId:account.id,type:'PHONE',value:phone,isPrimary:true}});
     const seed=async(link=true)=>{
       const t=await db.tenant.create({data:{name:'Unread test '+randomUUID()}});
       tenants.push(t.id);
@@ -216,8 +216,8 @@ test('User reads only the selected tenant record, even when both share one recor
     const shared=randomUUID(),unique=randomUUID();
     const notice=async(tenantId,recordId)=>{
       const id=randomUUID(),createdAt=new Date();
-      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title","entityType","entityId","createdAt")
-        VALUES (${id},${tenantId},${phone},'booking.reminder','SERVICE','Fixture','record',${recordId},${createdAt})`;
+      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","accountId","personPhone","type","purpose","title","entityType","entityId","createdAt")
+        VALUES (${id},${tenantId},${account.id},${phone},'booking.reminder','SERVICE','Fixture','record',${recordId},${createdAt})`;
       await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","sentAt","error")
         VALUES (${randomUUID()},${tenantId},${id},'IN_APP',${phone},'sent',${createdAt},${createdAt},'')`;
       return id;

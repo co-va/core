@@ -1,4 +1,5 @@
-import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery } from './notification-delivery-claim';
+import { notificationAccountOwner } from './notification-account-owner';
+import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery, skipExternalDelivery, releaseUnsentExternalClaim } from './notification-delivery-claim';
 import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import * as webpush from 'web-push';
@@ -175,11 +176,8 @@ export class WebPushService {
           INNER JOIN "AccountTenantLink" l
             ON l."accountId" = ${accountId}
            AND l."tenantId" = n."tenantId"
-          INNER JOIN "AccountContact" c
-            ON c."accountId" = ${accountId}
-           AND c."type" = 'PHONE'
-           AND c."value" = d."recipientKey"
-          WHERE n."purpose" = 'SERVICE'
+          WHERE ${notificationAccountOwner('n')} = ${accountId}
+            AND n."purpose" = 'SERVICE'
             AND n."entityType" = 'record'
             AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
             AND d."readAt" IS NULL
@@ -199,8 +197,9 @@ export class WebPushService {
     return settleExternalDelivery(this.prisma, tenantId, deliveryId, 'PUSH', 'failed', new Date(), message);
   }
 
-  private async removeEndpoint(endpoint: string) {
-    await this.prisma.$executeRaw`DELETE FROM "WebPushSubscription" WHERE "endpoint" = ${endpoint}`;
+  private async removeEndpoint(endpoint: string, accountId:string, keys:{p256dh:string;auth:string}) {
+    await this.prisma.$executeRaw`DELETE FROM "WebPushSubscription" WHERE "endpoint"=${endpoint}
+      AND "accountId"=${accountId} AND "p256dh"=${keys.p256dh} AND "auth"=${keys.auth}`;
   }
 
   async dispatchPersonalReminder(accountId: string, reminder: {
@@ -253,6 +252,27 @@ export class WebPushService {
     await expireExternalDeliveryClaims(this.prisma, tenantId, 'PUSH');
     if (!this.vapid().enabled) return { sent: 0, failed: 0 };
     this.configureSender();
+    // Pending endpoints may have been reassigned to another signed-in Account
+    // or preference disabled since queueing. Record why, never send to them.
+    await this.prisma.$executeRaw`
+      UPDATE "NotificationDelivery" d
+      SET "status"='skipped',"error"=CASE
+        WHEN EXISTS (SELECT 1 FROM "WebPushSubscription" s WHERE s.endpoint=d."recipientKey") THEN 'RECIPIENT_CHANGED'
+        ELSE 'PUSH_SUBSCRIPTION_REQUIRED' END
+      FROM "Notification" n
+      WHERE n.id=d."notificationId" AND n."tenantId"=d."tenantId"
+        AND d."tenantId"=${tenantId} AND d."notificationId"=${notificationId} AND d."channel"='PUSH' AND d."status"='created'
+        AND NOT EXISTS (SELECT 1 FROM "WebPushSubscription" s WHERE s.endpoint=d."recipientKey"
+          AND s."accountId"=${notificationAccountOwner('n')})
+    `;
+    await this.prisma.$executeRaw`
+      UPDATE "NotificationDelivery" d SET "status"='skipped',"error"='CHANNEL_NOT_ALLOWED'
+      FROM "Notification" n
+      WHERE n.id=d."notificationId" AND n."tenantId"=d."tenantId"
+        AND d."tenantId"=${tenantId} AND d."notificationId"=${notificationId} AND d."channel"='PUSH' AND d."status"='created'
+        AND EXISTS(SELECT 1 FROM "ContactNotificationOptOut" o
+          WHERE o."tenantId"=d."tenantId" AND o."accountId"=${notificationAccountOwner('n')} AND o."channel"='PUSH')
+    `;
     const rows = await this.prisma.$queryRaw<PushDeliveryRow[]>`
       SELECT
         d."id" AS "deliveryId", d."notificationId", d."tenantId", d."recipientKey",
@@ -262,7 +282,7 @@ export class WebPushService {
       INNER JOIN "Notification" n
         ON n."id" = d."notificationId" AND n."tenantId" = d."tenantId"
       INNER JOIN "WebPushSubscription" s
-        ON s."endpoint" = d."recipientKey"
+        ON s."endpoint" = d."recipientKey" AND s."accountId"=${notificationAccountOwner('n')}
       WHERE d."tenantId" = ${tenantId}
         AND d."notificationId" = ${notificationId}
         AND d."channel" = 'PUSH'
@@ -294,16 +314,29 @@ export class WebPushService {
       });
       if (!await claimExternalDelivery(this.prisma, tenantId, row.deliveryId, 'PUSH')) continue;
       try {
+        let current:Array<{endpoint:string;p256dh:string;auth:string;optedOut:boolean}>;
+        try{
+          current=await this.prisma.$queryRaw<Array<{endpoint:string;p256dh:string;auth:string;optedOut:boolean}>>`
+            SELECT s.endpoint,s.p256dh,s.auth, EXISTS(SELECT 1 FROM "ContactNotificationOptOut" o
+              WHERE o."tenantId"=d."tenantId" AND o."accountId"=s."accountId" AND o."channel"='PUSH') AS "optedOut"
+            FROM "NotificationDelivery" d JOIN "Notification" n ON n.id=d."notificationId" AND n."tenantId"=d."tenantId"
+            JOIN "WebPushSubscription" s ON s.endpoint=d."recipientKey" AND s."accountId"=${notificationAccountOwner('n')}
+            WHERE d.id=${row.deliveryId} AND d."tenantId"=${tenantId} AND d."channel"='PUSH' AND d."status"='processing'
+          `;
+        }catch(error){await releaseUnsentExternalClaim(this.prisma,tenantId,row.deliveryId,'PUSH');throw error;}
+        if(!current.length){await skipExternalDelivery(this.prisma,tenantId,row.deliveryId,'PUSH','RECIPIENT_CHANGED');continue;}
+        if(current[0].optedOut){await skipExternalDelivery(this.prisma,tenantId,row.deliveryId,'PUSH','CHANNEL_NOT_ALLOWED');continue;}
+        const subscription=current[0];
         try {
           await webpush.sendNotification({
-            endpoint: row.endpoint,
-            keys: { p256dh: row.p256dh, auth: row.auth },
+            endpoint: subscription.endpoint,
+            keys: { p256dh: subscription.p256dh, auth: subscription.auth },
           }, payload, { TTL: 86400, urgency: 'normal', timeout: 10_000 });
         } catch (error) {
           const statusCode = Number((error as { statusCode?: unknown })?.statusCode || 0);
           if (statusCode >= 400 && statusCode < 500) {
             if (await this.markFailed(tenantId, row.deliveryId, error)) failed += 1;
-            if (statusCode === 404 || statusCode === 410) await this.removeEndpoint(row.endpoint);
+            if (statusCode === 404 || statusCode === 410) await this.removeEndpoint(row.endpoint,row.accountId,subscription);
           } else {
             await markExternalDeliveryUnknown(this.prisma, tenantId, row.deliveryId, 'PUSH');
           }

@@ -136,11 +136,18 @@ export class EmailChannelService implements OnModuleInit, OnModuleDestroy {
         const deliveries = await this.notifications.pendingEmailDeliveries(tenantId, limit);
         for (const delivery of deliveries) {
           try {
-            const allowed = await this.notifications.canSendEmailDelivery(tenantId, delivery.notificationId);
             if (!await this.notifications.claimEmailDelivery(tenantId, delivery.deliveryId)) continue;
-            if (!allowed) {
-              if (await this.notifications.markEmailFailed(tenantId, delivery.deliveryId, 'Отправка запрещена для purpose/канала'))
-                failed += 1;
+            let eligibility;
+            try { eligibility=await this.notifications.emailDeliveryEligibility(tenantId,delivery.notificationId,delivery.deliveryId); }
+            catch(error) {
+              await this.notifications.releaseUnsentDelivery(tenantId,delivery.deliveryId,'EMAIL');
+              throw error;
+            }
+            if(!eligibility.allowed){
+              if(eligibility.reason==='RECIPIENT_CHANGED'||eligibility.reason==='EMAIL_NOT_VERIFIED')
+                await this.notifications.skipChangedDelivery(tenantId,delivery.deliveryId,'EMAIL',eligibility.reason);
+              else if(await this.notifications.markEmailFailed(tenantId,delivery.deliveryId,'Отправка запрещена для purpose/канала'))
+                failed+=1;
               continue;
             }
             try {

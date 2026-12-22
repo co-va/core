@@ -109,6 +109,13 @@ export async function deletePersonChainInTx(
       AND "entityId" IN (${Prisma.join(recordIds)})`;
   }
   if (accountIds.length) {
+    // The account IDs here exclude any still-linked retained person. Remove
+    // service history/future jobs for that exact account in this tenant only.
+    await tx.$executeRaw`DELETE FROM "Notification" n WHERE n."tenantId"=${tenantId}
+      AND COALESCE(n."accountId",notification_legacy_account_id(n."tenantId",n.id,n."personPhone",n."createdAt"))
+        IN (${Prisma.join(accountIds)})`;
+    await tx.$executeRaw`DELETE FROM "NotificationDelayedEventOutbox" WHERE "tenantId"=${tenantId}
+      AND "accountId" IN (${Prisma.join(accountIds)})`;
     await tx.bookingRequest.deleteMany({ where: { ...tenant, accountId: { in: accountIds }, importedRecordId: '' } });
     await tx.contactNotificationOptOut.deleteMany({ where: { ...tenant, accountId: { in: accountIds } } });
     await tx.accountTenantLink.deleteMany({ where: { ...tenant, accountId: { in: accountIds } } });
