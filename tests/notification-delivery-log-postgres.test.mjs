@@ -142,6 +142,19 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
     assert.deepEqual(new Set([firstGroup.items[0].id,nextGroup.items[0].id]),new Set(['n:'+own.notificationId,'n:'+distinct]));
     assert.equal(nextGroup.nextCursor,null);
     assert.doesNotMatch(JSON.stringify(email),/unrelated|secret/);
+    const params=new URLSearchParams({client:'Вера',eventType:'booking.reminder',dateFrom:'2026-12-21T11:24:00.000Z',dateTo:'2026-12-21T11:25:00.000Z',channel:'PUSH',status:'failed'});
+    const filter=async p=>(await (await fetch(url+'?'+p,{headers})).json()).items;
+    const filtered=await filter(params);
+    assert.deepEqual(filtered.map(r=>r.id),['n:'+own.notificationId]);
+    assert.equal(filtered[0].deliveries.length,4);
+    for(const [name,value] of [['client','Чужая карточка'],['eventType','finance.payment'],['dateFrom','2026-12-21T11:24:01.000Z'],['dateTo','2026-12-21T11:24:00.100Z'],['channel','EMAIL']]){
+      const other=new URLSearchParams(params);other.set(name,value);
+      assert.deepEqual(await filter(other),[],name);
+    }
+    const byEmail=new URLSearchParams(params);byEmail.set('client','daria@example.invalid');
+    assert.deepEqual((await filter(byEmail)).map(row=>row.id),['n:'+own.notificationId]);
+    const invalid=await fetch(url+'?dateFrom=invalid',{headers});
+    assert.equal(invalid.status,400);
     const nonexistent = await fetch(url+'?cursor=garbage',{headers});
     assert.equal(nonexistent.status,400);
   } finally {
