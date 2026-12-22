@@ -173,3 +173,73 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
     await api.close();
   }
 });
+
+test('User reads only the selected tenant record, even when both share one record ID',{skip:!fixture},async()=>{
+  const dbUrl=new URL(process.env.DATABASE_URL);
+  assert.equal(dbUrl.hostname,'127.0.0.1');
+  assert.equal(dbUrl.port,'54329');
+  assert.equal(dbUrl.pathname,'/book_staging');
+  const req=createRequire(new URL('../server/package.json',import.meta.url));
+  const {PrismaService}=req('./dist/prisma.service.js');
+  const {AccountApiUnreadController}=req('./dist/account-unread/account-unread.controller.js');
+  const {AccountUnreadService}=req('./dist/account-unread/account-unread.service.js');
+  const {AccountGuard}=req('./dist/account/account.guard.js');
+  const {Module}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
+  class FixtureApp {}
+  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountApiUnreadController],
+    providers:[PrismaService,AccountGuard,AccountUnreadService]})(FixtureApp);
+  const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
+  const tenants=[];
+  let account;
+  try {
+    await api.listen(0,'127.0.0.1');
+    const db=api.get(PrismaService),jwt=api.get(JwtService);
+    const phone='799'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
+    account=await db.account.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
+    await db.accountContact.create({data:{accountId:account.id,type:'PHONE',value:phone}});
+    const seed=async(link=true)=>{
+      const t=await db.tenant.create({data:{name:'Unread test '+randomUUID()}});
+      tenants.push(t.id);
+      if(link)await db.accountTenantLink.create({data:{tenantId:t.id,accountId:account.id}});
+      return t.id;
+    };
+    const x=await seed(),y=await seed(),foreign=await seed(false);
+    const shared=randomUUID(),unique=randomUUID();
+    const notice=async(tenantId,recordId)=>{
+      const id=randomUUID(),createdAt=new Date();
+      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title","entityType","entityId","createdAt")
+        VALUES (${id},${tenantId},${phone},'booking.reminder','SERVICE','Fixture','record',${recordId},${createdAt})`;
+      await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","sentAt","error")
+        VALUES (${randomUUID()},${tenantId},${id},'IN_APP',${phone},'sent',${createdAt},${createdAt},'')`;
+      return id;
+    };
+    const nx=await notice(x,shared),ny=await notice(y,shared),nf=await notice(foreign,shared),nu=await notice(y,unique);
+    const url=await api.getUrl()+'/account/service-unseen';
+    const headers={'Content-Type':'application/json',authorization:'Bearer '+await jwt.signAsync({sub:account.id,kind:'account'})};
+    async function seen(data){
+      const response=await fetch(url+'/seen',{method:'POST',headers,body:JSON.stringify(data)});
+      assert.equal(response.status,201,await (response.ok?Promise.resolve(''):response.clone().text()));
+      const result=await response.json();
+      if(data.tenantId)assert.equal(result.tenantId,data.tenantId);
+      assert.deepEqual(result.recordIds,data.recordIds);
+      return result.seen;
+    }
+    const unread=async()=>new Set((await (await fetch(url,{headers})).json()).items.map(row=>row.id));
+    assert.deepEqual(await unread(),new Set([nx,ny,nu]));
+    assert.equal(await seen({recordIds:[shared]}),0);
+    assert.equal(await seen({tenantId:x,recordIds:[shared]}),1);
+    assert.deepEqual(await unread(),new Set([ny,nu]));
+    assert.equal(await seen({recordIds:[shared]}),0);
+    assert.equal((await fetch(url+'/seen',{method:'POST',headers,body:JSON.stringify({tenantId:foreign,recordIds:[shared]})})).status,403);
+    assert.equal(await seen({recordIds:[unique]}),1);
+    assert.equal(await seen({tenantId:y,recordIds:[shared]}),1);
+    assert.deepEqual(await unread(),new Set());
+    const otherDelivery=await db.$queryRaw`SELECT "readAt" FROM "NotificationDelivery" WHERE "notificationId"=${nf}`;
+    assert.equal(otherDelivery[0].readAt,null);
+  } finally{
+    const db=api.get(PrismaService);
+    await db.tenant.deleteMany({where:{id:{in:tenants}}});
+    if(account)await db.account.delete({where:{id:account.id}});
+    await api.close();
+  }
+});

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
 
-test('User contact quote is the persisted visit and prepayment settlement', {skip:process.env.BOOKING_QUOTE_TEST!=='isolated-postgres'}, async()=>{
+test('User contact quote is the persisted visit and settlement and lawful prepayment', {skip:process.env.BOOKING_QUOTE_TEST!=='isolated-postgres'}, async(t)=>{
   const url = new URL(process.env.DATABASE_URL);
   assert.equal(url.hostname,'127.0.0.1');
   assert.equal(url.port,'54329');
@@ -30,7 +30,10 @@ test('User contact quote is the persisted visit and prepayment settlement', {ski
     {get:async()=>({data:{documents:[{id:'pdn-consent',version:1,personConsent:true,required:true}],history:[]}})},db,business);
   const accountRecords=new AccountRecordService({}, {}, notice,db,consent);
   const contact=new AccountContactRecordService(accountRecords,notice,db,records,procedures,time,access,identity);
+  const refundNotices=[];
   const payment=new (service('finance/payment-settlement.service','PaymentSettlementService'))(db,finance,inventory);
+  const refundController=new (service('finance/finance.controller','FinanceController'))(finance,payment,
+    {createEventForPerson:async(_tenant,_person,event)=>{refundNotices.push(event)}},db);
   const {Module}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
   class FixtureApp {}
   Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountRuntimeController],providers:[
@@ -71,6 +74,8 @@ test('User contact quote is the persisted visit and prepayment settlement', {ski
     await db.loyaltyDepositInstance.create({data:{id:randomUUID(),tenantId,depositId:randomUUID(),programId:'fixture-deposit',personKey:deposit.key,
       person:{key:deposit.key},terms:{termMode:'dated',termStartDate:'2000-01-01',termEndDate:'2099-12-31',benefitType:'discount',benefitValue:20},
       initialAmount:10000,principalBalance:10000,benefitBalance:0,balance:10000,status:'active',fundedAt:new Date(),fundingOperationId:randomUUID()}});
+    await db.event.create({data:{id:randomUUID(),tenantId,ownerType:'professional',ownerId:platform.id,workplaceId:'studio',
+      date,from:'14:00',to:'15:00',title:'Fixture planned event'}});
     const base=await api.getUrl()+'/account/contacts/'+tenantId;
     const body={workplaceKey:'studio',date,procedureIds:['haircut']};
     const post=async(path,client,data=body)=>{
@@ -79,6 +84,9 @@ test('User contact quote is the persisted visit and prepayment settlement', {ski
     };
     assert.equal((await post('/record-quote',null)).status,401);
     assert.equal((await post('/record-quote',stranger)).status,403);
+    const blocked=await post('/records',manual,{...body,from:'14:30'});
+    assert.equal(blocked.status,409,JSON.stringify(blocked.body));
+    assert.equal(await db.record.count({where:{tenantId}}),0);
     for(const [client,from,total,discount] of [[manual,'10:00',6300,700],[deposit,'12:00',5600,1400]]){
       const quote=await post('/record-quote',client);
       assert.equal(quote.status,201,JSON.stringify(quote.body));
@@ -92,11 +100,40 @@ test('User contact quote is the persisted visit and prepayment settlement', {ski
       const history=await records.listForPeople(tenantId,[{key:client.key,id:client.key}]);
       const row=history.find(x=>x.id===id);
       assert.equal(row.finance.planTotal,total);
-      await payment.recordPayment(tenantId,{source:{type:'record',id},person:{key:client.key},workplace:'studio',occurredAt:new Date().toISOString(),
-        paymentTiming:'prepayment',settlement:row.finance,allocations:[{walletId:'cash',walletName:'Касса',amount:total}],serviceAmount:total});
-      const paid=await db.financeOperation.findMany({where:{tenantId,sourceType:'record',sourceId:id}});
-      assert.ok(paid.length>0);
-      assert.equal((await records.listForPeople(tenantId,[{key:client.key,id:client.key}])).find(x=>x.id===id).finance.planTotal,total);
+      const pay=(serviceAmount,paymentTiming,occurredAt=new Date().toISOString())=>payment.recordPayment(tenantId,{source:{type:'record',id},person:{key:client.key},
+        workplace:'studio',occurredAt,paymentTiming,settlement:row.finance,allocations:[{walletId:'cash',walletName:'Касса',amount:serviceAmount}],serviceAmount});
+      let remaining=total;
+      if(client===manual){
+        await assert.rejects(pay(total,'prepayment'),/Предоплата должна быть частичной оплатой/);
+        await pay(1000,'prepayment',new Date(Date.now()-10800000).toISOString());
+        const paid=await db.financeOperation.findMany({where:{tenantId,sourceType:'record',sourceId:id,kind:'payment'}});
+        assert.equal(paid.length,1);
+        assert.equal(paid[0].data.serviceAmount,1000);
+        const original=paid[0];
+        const first=await refundController.refund({auth:{tenantId}},original.operationId,
+          {occurredAt:new Date(Date.now()-3600000).toISOString(),walletId:'cash',walletName:'Касса',amount:100});
+        const second=await refundController.refund({auth:{tenantId}},original.operationId,
+          {occurredAt:new Date(Date.now()-7200000).toISOString(),walletId:'cash',walletName:'Касса',amount:200});
+        assert.ok(second.refundOperationId);
+        assert.notEqual(first.refundOperationId,second.refundOperationId);
+        const exact=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:second.refundOperationId}}});
+        assert.equal(exact.originalOperationId,original.operationId);
+        assert.equal(exact.sourceId,id);
+        assert.equal(exact.data.serviceAmount,200);
+        assert.equal(refundNotices.at(-1).entityId,second.refundOperationId);
+        remaining=total-700;
+      }else{
+        await assert.rejects(pay(1000,'prepayment'),/Предоплата должна быть частичной оплатой/);
+      }
+      // Move only the test clock beyond the actual booked visit. Do not
+      // weaken the Professional policy or change the persisted visit date.
+      t.mock.timers.enable({apis:['Date'],now:new Date(date+'T15:00:00Z')});
+      try{
+        await pay(remaining,'settlement');
+        const final=await db.financeOperation.findMany({where:{tenantId,sourceType:'record',sourceId:id,kind:'payment'}});
+        assert.equal(final.reduce((sum,o)=>sum+o.data.serviceAmount,0),client===manual?total+300:total);
+        assert.equal((await records.listForPeople(tenantId,[{key:client.key,id:client.key}])).find(x=>x.id===id).finance.planTotal,total);
+      }finally{t.mock.timers.reset();}
     }
   } finally{
     if(tenant)await db.tenant.delete({where:{id:tenant.id}});

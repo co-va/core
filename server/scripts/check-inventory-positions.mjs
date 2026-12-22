@@ -110,9 +110,30 @@ try {
   const healthy=await service.repairItemPositions(tenantId);
   assert.deepEqual(healthy.repairedManufacturers,[]);
   assert.deepEqual(healthy.positions,[]);
+  // A stocktake is the observed physical amount, not any arbitrary delta.
+  await service.createItem(tenantId,{itemId:'COUNT',manufacturer:'COUNT',name:'COUNT',unit:'г'});
+  const internal=(await prisma.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'COUNT'}}})).id;
+  const count=async(line)=>prisma.$transaction(tx=>service.createMovementInTx(tx,tenantId,{
+    kind:'ADJUSTMENT',sourceType:'inventory-count',lines:[{itemId:'COUNT',...line}],occurredAt:new Date().toISOString(),
+  }));
+  const balance=async()=>{const lines=await prisma.inventoryMovementLine.findMany({where:{tenantId,inventoryItemId:internal}});
+    return lines.reduce((sum,row)=>sum+(row.direction==='OUT'?-1:1)*Number(row.quantity),0);
+  };
+  await assert.rejects(()=>count({direction:'IN',expectedQuantity:0,actualQuantity:10,quantity:1}),/инвентаризац/i);
+  await assert.rejects(()=>count({direction:'IN',expectedQuantity:0,actualQuantity:-1,quantity:1}),/инвентаризац/i);
+  await assert.rejects(()=>count({direction:'OUT',expectedQuantity:0,actualQuantity:10,quantity:10}),/инвентаризац/i);
+  assert.equal(await balance(),0);
+  await count({direction:'IN',expectedQuantity:0,actualQuantity:10,quantity:10});
+  assert.equal(await balance(),10);
+  await count({direction:'OUT',expectedQuantity:10,actualQuantity:4,quantity:6});
+  assert.equal(await balance(),4);
+  await assert.rejects(()=>count({direction:'IN',expectedQuantity:0,actualQuantity:1,quantity:1}),/Учётные граммы изменились/);
+  assert.equal(await balance(),4);
+  console.log('PASS: actual inventory stocktake persists observed balance and rejects malformed/stale counts');
   console.log('PASS: PostgreSQL inventory ranks create/insert/move/clear/mass/archive/constraint');
 } finally {
   // Isolated tenant: no global mutations, no persisted test items.
+  await prisma.inventoryMovement.deleteMany({where:{tenantId}});
   await prisma.inventoryItem.deleteMany({where:{tenantId}});
   await prisma.inventoryCostRefresh.deleteMany({where:{tenantId}});
   await prisma.inventoryClassificationGroup.deleteMany({where:{tenantId}});

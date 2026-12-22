@@ -2850,7 +2850,8 @@ export class InventoryService {
     const items=await tx.inventoryItem.findMany({where:scope});
     const itemById=new Map<string,AnyRecord>(items.map((item:AnyRecord)=>[item.itemId,item]));
     const plan=await planProfessionalPurchaseOrder('physical-movement',{
-      kind,rows:raw.lines,items:items.map((item:AnyRecord)=>({itemId:item.itemId,unit:item.unit,receiptUnit:item.receiptUnit,
+      kind,sourceType:text(raw.sourceType),historical:Boolean(raw.historicalTransfer),rows:raw.lines,
+      items:items.map((item:AnyRecord)=>({itemId:item.itemId,unit:item.unit,receiptUnit:item.receiptUnit,
         grossWeight:item.grossWeight,tareWeight:item.tareWeight,packageQuantity:item.packageQuantity,nominalQuantity:item.nominalQuantity,
         nominalUnit:item.nominalUnit,conversionRules:item.conversionRules,containerCount:item.containerCount})),
     });
@@ -2863,6 +2864,25 @@ export class InventoryService {
         (line.nextContainers!==null&&(!Number.isSafeInteger(line.nextContainers)||line.nextContainers<0))||
         (line.plannedContainerDelta!==null&&!Number.isSafeInteger(line.plannedContainerDelta)))
         throw new BadRequestException('Некорректный план движения.');
+    }
+    // The Professional count planner receives exact stocktake facts. Before
+    // persisting, verify the returned movement describes the observed count.
+    // Generic and historical movements keep their established contract.
+    if(kind==='ADJUSTMENT'&&text(raw.sourceType)==='inventory-count'&&!raw.historicalTransfer){
+      const requested=Array.isArray(raw.lines)?raw.lines:[];
+      const byId=new Map<string,AnyRecord>(requested.map((row:AnyRecord)=>[text(row?.itemId),row]));
+      const finite=(value:unknown)=>value!=null&&String(value).trim()!==''&&Number.isFinite(numberValue(value,NaN));
+      if(byId.size!==requested.length||lines.length!==requested.length||
+        new Set(lines.map(line=>line.itemId)).size!==lines.length||
+        lines.some(line=>{
+          const row=byId.get(line.itemId);
+          if(!row||!finite(row.expectedQuantity)||!finite(row.actualQuantity)||!finite(row.quantity)||
+            !Number.isFinite(line.expectedQuantity)||!Number.isFinite(line.actualQuantity)||Number(line.actualQuantity)<0||
+            Math.abs(numberValue(row.expectedQuantity)-Number(line.expectedQuantity))>EPSILON||
+            Math.abs(numberValue(row.actualQuantity)-Number(line.actualQuantity))>EPSILON) return true;
+          const observedDelta=Math.round((Number(line.actualQuantity)-Number(line.expectedQuantity))*1000)/1000;
+          return Math.abs(observedDelta-(line.direction==='OUT'?-line.quantity:line.quantity))>EPSILON;
+        }))throw new BadRequestException('Некорректный план инвентаризации.');
     }
     const pricedConsumption=kind==='CONSUMPTION'&&!raw.historicalTransfer;
     await this.assertStorageLocations(tx, tenantId, lines.map((line) => line.storageLocationId));

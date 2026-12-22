@@ -152,7 +152,7 @@ export class RecordService {
   private async validateAvailability(
     tenantId: string,
     { date, workplaceId, from, to }: { date: string; workplaceId: string; from: string; to: string },
-    { excludeRecordId = '', excludeRequestId = '' } = {},
+    { excludeRecordId = '', excludeRequestId = '', publicBooking = false } = {},
   ) {
     const operationalRow = await this.prisma.businessOperationalState.findUnique({ where: { tenantId } });
     const operational = objectValue(operationalRow?.data);
@@ -164,7 +164,7 @@ export class RecordService {
     const planFrom = text(day?.from) || text(workplace?.from);
     const planTo = text(day?.to) || text(workplace?.to);
 
-    const [records, events, pending] = await Promise.all([
+    const [records, events, pending, calendarEvents] = await Promise.all([
       this.prisma.record.findMany({ where: { tenantId } }),
       this.prisma.recordEvent.findMany({ where: { tenantId } }),
       this.prisma.bookingRequest.findMany({
@@ -177,6 +177,8 @@ export class RecordService {
         },
         select: { id: true, from: true, to: true },
       }),
+      publicBooking ? this.prisma.event.findMany({ where: { tenantId, workplaceId, date },
+        select: { id: true, from: true, to: true } }) : Promise.resolve([]),
     ]);
     const cancelled = new Set(events
       .filter((row) => text(objectValue(row.data).type) === 'cancelled')
@@ -205,7 +207,7 @@ export class RecordService {
       planTo,
       from,
       to,
-      usages: [...recordUsages, ...breaks, ...pendingUsages],
+      usages: [...recordUsages, ...breaks, ...pendingUsages, ...calendarEvents],
     });
     if (!result.ok) {
       if (result.reason === 'outside-working-time') throw new ConflictException('Время находится вне рабочего графика');
@@ -267,7 +269,7 @@ export class RecordService {
     // working schedule. Public booking still follows ordinary availability.
     const historicalOwnerEntry = !publicBooking && date < new Date().toISOString().slice(0, 10);
     if (!historicalOwnerEntry) {
-      await this.validateAvailability(tenantId, { date, workplaceId, from, to }, { excludeRequestId: sourceRequestId });
+      await this.validateAvailability(tenantId, { date, workplaceId, from, to }, { excludeRequestId: sourceRequestId, publicBooking });
     }
 
     const products = arrayValue(input.products).map((item) => clone(objectValue(item)));
@@ -783,7 +785,7 @@ export class RecordService {
           workplaceId: incomingWorkplaceId,
           from,
           to,
-        }, { excludeRecordId: id });
+        }, { excludeRecordId: id, publicBooking });
       }
     }
 
