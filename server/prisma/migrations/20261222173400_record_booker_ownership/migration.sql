@@ -25,18 +25,18 @@ CREATE INDEX "BusinessRecord_legacy_booker_email_idx"
 
 CREATE OR REPLACE FUNCTION record_legacy_booker_account_id(record_data JSONB,created TIMESTAMP)
 RETURNS TEXT STABLE LANGUAGE plpgsql AS $$
-DECLARE phone TEXT; mail TEXT; owner_id TEXT; owners INTEGER;
+DECLARE v_phone TEXT; v_mail TEXT; owner_id TEXT; owners INTEGER;
 BEGIN
   IF btrim(COALESCE(record_data#>>'{createdBy,accountId}',''))<>''
     OR btrim(COALESCE(record_data#>>'{createdBy,booker,accountId}',''))<>'' THEN RETURN NULL; END IF;
-  phone=record_booker_phone(record_data#>>'{createdBy,booker,phone}');
-  mail=lower(btrim(COALESCE(record_data#>>'{createdBy,booker,email}','')));
-  IF phone='' AND mail='' THEN RETURN NULL; END IF;
+  v_phone=record_booker_phone(record_data#>>'{createdBy,booker,phone}');
+  v_mail=lower(btrim(COALESCE(record_data#>>'{createdBy,booker,email}','')));
+  IF v_phone='' AND v_mail='' THEN RETURN NULL; END IF;
   SELECT COUNT(DISTINCT a.id)::int,MIN(a.id) INTO owners,owner_id
   FROM "AccountContact" c JOIN "Account" a ON a.id=c."accountId"
   WHERE c."isPrimary" AND a."createdAt"<=created AND c."createdAt"<=created AND c."updatedAt"<=created
-    AND ((c."type"='PHONE' AND phone<>'' AND c."value"=phone AND record_booker_phone(a."phone")=phone)
-      OR (c."type"='EMAIL' AND mail<>'' AND c."value"=mail AND lower(btrim(a."email"))=mail
+    AND ((c."type"='PHONE' AND v_phone<>'' AND c."value"=v_phone AND record_booker_phone(a."phone")=v_phone)
+      OR (c."type"='EMAIL' AND v_mail<>'' AND c."value"=v_mail AND lower(btrim(a."email"))=v_mail
         AND a."emailVerifiedAt" IS NOT NULL AND a."emailVerifiedAt"<=created));
   IF owners=1 THEN RETURN owner_id; END IF;
   -- Conflicting contact owners are not evidence of who created the visit.

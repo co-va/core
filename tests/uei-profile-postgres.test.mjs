@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
+import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 
 test('authenticated UEI writes preserve concurrent links and User profile data survives reload', {skip:process.env.UEI_PROFILE_TEST!=='isolated-postgres',timeout:60_000}, async()=>{
@@ -283,6 +284,34 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     const aConversations=await ownConversationResponse.json();assert.equal(aConversations.length,1);
     const aConversation=aConversations[0].id;
     const aMessage=await messenger.sendToConversation(chatTid,aConversation,'professional',{}, {body:'Private exact original account message'});
+    // Replay the actual upgrade DML on populated synthetic pre-upgrade rows.
+    // These are distinct from the subsequent profile-change pin fixture.
+    const upgradeTenant=await db.tenant.create({data:{name:'Isolated populated communication upgrade'}});
+    tenants.push(upgradeTenant.id);const upgradeTid=upgradeTenant.id;
+    await db.person.create({data:{tenantId:upgradeTid,key:'upgrade-owner',data:{key:'upgrade-owner',accounts:[accountId],phones:[oldPhone]}}});
+    const oldConversation=randomUUID(),unresolvedConversation=randomUUID();
+    await db.$executeRaw`INSERT INTO "MessengerConversation" ("id","tenantId","type","personPhone","uei")
+      VALUES (${oldConversation},${upgradeTid},'DIRECT',${oldDigits},''),(${unresolvedConversation},${upgradeTid},'DIRECT',${oldDigits},'UNPROVEN')`;
+    await assert.rejects(()=>db.$executeRaw`INSERT INTO "MessengerConversation" ("id","tenantId","type","personPhone","uei")
+      VALUES (${randomUUID()},${upgradeTid},'DIRECT',${oldDigits},'')`,error=>error?.meta?.code==='23505');
+    const oldMessage=randomUUID(),unresolvedMessage=randomUUID();
+    await db.$executeRaw`INSERT INTO "CommunicationMessage" ("id","tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","conversationId","createdAt")
+      VALUES (${oldMessage},${upgradeTid},${oldDigits},'','outbound','message','DIRECT','IN_APP','Existing proved row','sent',${oldConversation},CURRENT_TIMESTAMP),
+             (${unresolvedMessage},${upgradeTid},${oldDigits},'UNPROVEN','outbound','message','DIRECT','IN_APP','Existing unresolved row','sent',${unresolvedConversation},CURRENT_TIMESTAMP)`;
+    const communicationMigration=readFileSync(new URL('../server/prisma/migrations/20261222173300_direct_communication_account_owner/migration.sql',import.meta.url),'utf8');
+    const exactConversationBackfill=communicationMigration.match(/UPDATE "MessengerConversation" c[\s\S]*?;/)?.[0];
+    const exactMessageBackfill=communicationMigration.match(/UPDATE "CommunicationMessage" m[\s\S]*?;/)?.[0];
+    assert.ok(exactConversationBackfill&&exactMessageBackfill);
+    await db.$transaction(async tx=>{await tx.$executeRawUnsafe(exactConversationBackfill);await tx.$executeRawUnsafe(exactMessageBackfill);});
+    const oldConversations=await db.$queryRaw`SELECT id,"accountId","recipientResolved" FROM "MessengerConversation" WHERE "tenantId"=${upgradeTid}`;
+    const oldMessages=await db.$queryRaw`SELECT id,"accountId","recipientResolved" FROM "CommunicationMessage" WHERE "tenantId"=${upgradeTid}`;
+    for(const [rows,positive,negative] of [[oldConversations,oldConversation,unresolvedConversation],[oldMessages,oldMessage,unresolvedMessage]]) {
+      assert.deepEqual(rows.find(row=>row.id===positive),{id:positive,accountId,recipientResolved:true});
+      assert.deepEqual(rows.find(row=>row.id===negative),{id:negative,accountId:null,recipientResolved:true});
+    }
+    await assert.rejects(()=>db.$executeRaw`INSERT INTO "MessengerConversation" ("id","tenantId","type","personPhone","uei","accountId","recipientResolved")
+      VALUES (${randomUUID()},${upgradeTid},'DIRECT',${oldDigits},'',${accountId},TRUE)`,error=>error?.meta?.code==='23505');
+    console.log('PASS: exact populated communication upgrade backfill, unresolved marker and unique bound/unbound dialog constraints');
     const legacyMessageId=randomUUID();
     await db.$executeRaw`INSERT INTO "CommunicationMessage" ("id","tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","conversationId","createdAt")
       VALUES (${legacyMessageId},${chatTid},${oldDigits},'','outbound','message','DIRECT','IN_APP','Private stable legacy chat','sent',${aConversation},CURRENT_TIMESTAMP)`;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
+import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 
 test('User contact quote is the persisted visit and settlement and lawful prepayment', {skip:process.env.BOOKING_QUOTE_TEST!=='isolated-postgres'}, async(t)=>{
@@ -344,6 +345,24 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
     assert.ok(guestRow);assert.equal(guestRow.data.createdBy.accountId,manual.account.id);
     await db.accountContact.upsert({where:{type_value:{type:'EMAIL',value:deposit.account.email}},create:{accountId:deposit.account.id,type:'EMAIL',value:deposit.account.email,isPrimary:true},update:{isPrimary:true}});
     await db.$executeRaw`UPDATE "Account" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE id=${deposit.account.id}`;
+    // Exercise the exact historical migration INSERT against populated data,
+    // preserving the subsequent separate rows for profile/email-change pin.
+    const upgradeLegacyId=randomUUID(),upgradeAmbiguousId=randomUUID();
+    const upgradeRows=[
+      [upgradeLegacyId,{type:'booking',booker:{phone:oldBookerPhone}}],
+      [upgradeAmbiguousId,{type:'booking',booker:{phone:oldBookerPhone,email:deposit.account.email}}],
+    ];
+    for(const [id,createdBy] of upgradeRows) await db.record.create({data:{tenantId,recordId:id,data:{...guestRow.data,id,createdBy}}});
+    const beforeUpgrade=await db.record.findMany({where:{tenantId,recordId:{in:[upgradeLegacyId,upgradeAmbiguousId]}},orderBy:{recordId:'asc'}});
+    const bookerMigration=readFileSync(new URL('../server/prisma/migrations/20261222173400_record_booker_ownership/migration.sql',import.meta.url),'utf8');
+    const backfill=bookerMigration.slice(bookerMigration.indexOf('INSERT INTO "RecordBookerOwnership"'));
+    assert.ok(backfill.startsWith('INSERT INTO "RecordBookerOwnership"'));
+    await db.$transaction(tx=>tx.$executeRawUnsafe(backfill));
+    const provedUpgrade=await db.$queryRaw`SELECT "recordId","accountId" FROM "RecordBookerOwnership" WHERE "tenantId"=${tenantId} AND "recordId"=ANY(${[upgradeLegacyId,upgradeAmbiguousId]}::text[])`;
+    assert.equal(provedUpgrade.find(row=>row.recordId===upgradeLegacyId).accountId,manual.account.id);
+    assert.equal(provedUpgrade.find(row=>row.recordId===upgradeAmbiguousId).accountId,null);
+    assert.deepEqual(await db.record.findMany({where:{tenantId,recordId:{in:[upgradeLegacyId,upgradeAmbiguousId]}},orderBy:{recordId:'asc'}}),beforeUpgrade);
+    console.log('PASS: exact populated record creator migration backfill and conflicting ownership marker without changing historical visits');
     const legacyId=randomUUID(),ambiguousId=randomUUID(),emailLegacyId=randomUUID();
     const oldDepositEmail=deposit.account.email;
     await db.record.create({data:{tenantId,recordId:legacyId,data:{...guestRow.data,id:legacyId,
@@ -390,7 +409,8 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
     const exactHistory=await fetch(globalUrl,{headers:manual.headers});assert.equal(exactHistory.status,200);
     const exactIds=(await exactHistory.json()).map(row=>row.id);
     assert.ok(successful.body.recordIds.every(id=>exactIds.includes(id)));
-    assert.ok(exactIds.includes(legacyId)); // previously proved legacy creator stays the same.
+    assert.ok(exactIds.includes(legacyId));assert.ok(exactIds.includes(upgradeLegacyId));
+    assert.ok(!exactIds.includes(upgradeAmbiguousId)); // previously proved legacy creator stays the same.
     const retained=(await db.$queryRaw`SELECT "accountId" FROM "RecordBookerOwnership" WHERE "tenantId"=${tenantId} AND "recordId"=${legacyId}`)[0];
     assert.equal(retained.accountId,manual.account.id);
     assert.equal((await db.$queryRaw`SELECT "accountId" FROM "RecordBookerOwnership" WHERE "tenantId"=${tenantId} AND "recordId"=${ambiguousId}`)[0].accountId,null);
