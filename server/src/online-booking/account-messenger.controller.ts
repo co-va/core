@@ -18,7 +18,7 @@ export class AccountMessengerController {
 
   private async identity(tenantId: string, accountId: string) {
     const context = await this.booking.accountTenantContactContext(tenantId, accountId);
-    return { phone: context.phone, uei: context.uei };
+    return {phone:context.phone,uei:context.uei,accountId};
   }
 
   @UseGuards(AccountGuard)
@@ -38,7 +38,9 @@ export class AccountMessengerController {
     @Query('limit') limit = '500',
   ) {
     const identity = await this.identity(tenantId, request.accountAuth!.accountId);
-    return this.messenger.messages(tenantId, conversationId, 'person', identity, Number(limit));
+    const result=await this.messenger.messages(tenantId, conversationId, 'person', identity, Number(limit));
+    const ack=await markMessengerConversationRead(this.prisma,tenantId,conversationId,'outbound',identity.accountId);
+    return ack.readCount?this.messenger.messages(tenantId,conversationId,'person',identity,Number(limit)):result;
   }
 
   @UseGuards(AccountGuard)
@@ -50,7 +52,7 @@ export class AccountMessengerController {
   ) {
     const identity = await this.identity(tenantId, request.accountAuth!.accountId);
     await this.messenger.messages(tenantId, conversationId, 'person', identity, 1);
-    return markMessengerConversationRead(this.prisma, tenantId, conversationId, 'outbound');
+    return markMessengerConversationRead(this.prisma, tenantId, conversationId, 'outbound',identity.accountId);
   }
 
   @UseGuards(AccountGuard)

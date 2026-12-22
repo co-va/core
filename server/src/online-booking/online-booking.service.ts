@@ -1,3 +1,5 @@
+import {bindStableLegacyRecordBookersInTx} from '../record/record-booker-ownership';
+import {bindStableLegacyCommunicationInTx} from '../communication/communication-account-owner';
 import { bindStableLegacyNotificationsInTx } from '../notification/notification-account-owner';
 import {
   BadRequestException,
@@ -664,6 +666,7 @@ export class OnlineBookingService {
     return {
       phone: account.phone,
       uei: text(identity?.uei),
+      accountId:account.id,
     };
   }
 
@@ -794,7 +797,7 @@ export class OnlineBookingService {
     const people = identity?.memberPeople?.length
       ? identity.memberPeople
       : identity?.person ? [identity.person] : [];
-    return this.records.listForPeople(tenantId, people);
+    return this.records.listForPeople(tenantId,people,accountId);
   }
 
 
@@ -931,6 +934,8 @@ export class OnlineBookingService {
       const contacts = accountContactFacts({ email: account.email, phone, telegramId, profileData });
       await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
       await bindStableLegacyNotificationsInTx(tx,account.id,canonicalPhone(account.phone));
+      await bindStableLegacyCommunicationInTx(tx,account.id,canonicalPhone(account.phone));
+      await bindStableLegacyRecordBookersInTx(tx,account.id,canonicalPhone(account.phone),emailValue(account.email));
       await this.replaceAccountContacts(tx, account.id, contacts);
       const updated=await tx.account.update({
         where: { id: account.id },
@@ -978,6 +983,8 @@ export class OnlineBookingService {
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
       await bindStableLegacyNotificationsInTx(tx,account.id,canonicalPhone(account.phone));
+      await bindStableLegacyCommunicationInTx(tx,account.id,canonicalPhone(account.phone));
+      await bindStableLegacyRecordBookersInTx(tx,account.id,canonicalPhone(account.phone),emailValue(account.email));
       await tx.accountContact.deleteMany({ where: { accountId: account.id } });
       await tx.accountTenantLink.deleteMany({ where: { accountId: account.id } });
       await tx.account.update({

@@ -11,6 +11,11 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
   const PrismaService=service('prisma.service','PrismaService');
   const AccountRuntimeController=service('account/account-runtime.controller','AccountRuntimeController');
   const AccountGuard=service('account/account.guard','AccountGuard');
+  const AccountMessengerController=service('online-booking/account-messenger.controller','AccountMessengerController');
+  const OnlineBookingController=service('online-booking/online-booking.controller','OnlineBookingController');
+  const OnlineAccountGuard=service('online-booking/account.guard','AccountGuard');
+  const CommunicationService=service('communication/communication.service','CommunicationService');
+  const MessengerCoreService=service('communication/messenger-core.service','MessengerCoreService');
   const BusinessStateController=service('business-state/business-state.controller','BusinessStateController');
   const AccountApiUnreadController=service('account-unread/account-unread.controller','AccountApiUnreadController');
   const AccountUnreadService=service('account-unread/account-unread.service','AccountUnreadService');
@@ -27,7 +32,10 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
   const business=new BusinessStateService(db,{}, {});
   const identity=new PersonIdentityService(business,db);
   const documents={publicTerms:async()=>({key:'fixture-terms',version:1}),accept:async()=>{}};
-  const online=new OnlineBookingService(db,{},documents,business,{}, {}, {},identity,{}, {}, {}, {});
+  const online=new OnlineBookingService(db,{},documents,business,{}, {}, {},identity,{}, {}, {}, {assertRealOperationsAllowed:async()=>{}});
+  const directNotices=[];
+  const communications=new CommunicationService(db,business,{pushToTenantOwner:async(...args)=>{directNotices.push(args);}});
+  const messenger=new MessengerCoreService(db,communications);
   const {Module}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
   const stubs=[
     ['account/account-record.service','AccountRecordService'],['account/account-contact-record.service','AccountContactRecordService'],
@@ -35,10 +43,12 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     ['history/history.service','HistoryService'],['event/event.service','EventService'],['note/note.service','NoteService'],
     ['notification/notification-event.service','NotificationEventService'],['profile/profile.service','ProfileService'],
     ['saas-access/saas-access.service','SaasAccessService'],['time/time.service','TimeService'],
+    ['tenant-document-archive/consent-policy.service','ConsentPolicyService'],
   ];
   class FixtureApp {}
-  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountRuntimeController,BusinessStateController,AccountApiUnreadController],providers:[AccountUnreadService,
-    JwtAuthGuard,AccountGuard,{provide:PrismaService,useValue:db},{provide:BusinessStateService,useValue:business},
+  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountRuntimeController,BusinessStateController,AccountApiUnreadController,AccountMessengerController,OnlineBookingController],providers:[AccountUnreadService,
+    JwtAuthGuard,AccountGuard,OnlineAccountGuard,{provide:CommunicationService,useValue:communications},{provide:MessengerCoreService,useValue:messenger},
+    {provide:PersonIdentityService,useValue:identity},{provide:NotificationService,useValue:{}},{provide:PrismaService,useValue:db},{provide:BusinessStateService,useValue:business},
     {provide:OnlineBookingService,useValue:online},{provide:AccountDocumentService,useValue:documents},
     ...stubs.map(([file,name])=>({provide:service(file,name),useValue:{}})),
   ]})(FixtureApp);
@@ -262,6 +272,21 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
       return new Set((await response.json()).items.map(row=>row.id));
     }
     assert.deepEqual(await unreadFor(headers),notificationIds);
+    // Create an actual owner thread while A still holds the old phone. Do
+    // not add the tenant link until the preceding notification count checks.
+    const chatTenant=await db.tenant.create({data:{name:'Isolated old phone direct conversation'}});
+    tenants.push(chatTenant.id);const chatTid=chatTenant.id;
+    await db.person.create({data:{tenantId:chatTid,key:'old-chat-owner',data:{key:'old-chat-owner',id:'A001',
+      name:'Old chat owner',accounts:[accountId],phones:[oldPhone],discountPercent:17,visits:3}}});
+    const route='/online-booking/'+chatTid+'/account/messenger/conversations';
+    const ownConversationResponse=await fetch(base+route,{headers});assert.equal(ownConversationResponse.status,200,await (ownConversationResponse.ok?Promise.resolve(''):ownConversationResponse.clone().text()));
+    const aConversations=await ownConversationResponse.json();assert.equal(aConversations.length,1);
+    const aConversation=aConversations[0].id;
+    const aMessage=await messenger.sendToConversation(chatTid,aConversation,'professional',{}, {body:'Private exact original account message'});
+    const legacyMessageId=randomUUID();
+    await db.$executeRaw`INSERT INTO "CommunicationMessage" ("id","tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","conversationId","createdAt")
+      VALUES (${legacyMessageId},${chatTid},${oldDigits},'','outbound','message','DIRECT','IN_APP','Private stable legacy chat','sent',${aConversation},CURRENT_TIMESTAMP)`;
+    assert.equal((await db.$queryRaw`SELECT communication_legacy_account_id(${chatTid},${oldDigits},'',CURRENT_TIMESTAMP) AS id`)[0].id,accountId);
     const nextPhone='+797'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
     assert.equal((await update({phone:nextPhone})).status,200);
     assert.equal((await db.$queryRaw`SELECT "accountId" FROM "Notification" WHERE id=${stableLegacy}`)[0].accountId,accountId);
@@ -298,11 +323,107 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     // it as the later phone owner's User notification.
     const audited=await deliveryLog.list(tid,platform.id,{q:'Legacy notice'});
     assert.ok(audited.items.some(row=>row.id==='n:'+ambiguousLegacy));
+    // Old Person still carries its professional contact history. New holder
+    // must not be added to that Person, acquire its pricing, or see its thread.
+    const otherConversations=await fetch(base+route,{headers:otherHeaders});
+    assert.equal(otherConversations.status,200,await (otherConversations.ok?Promise.resolve(''):otherConversations.clone().text()));
+    const bRows=await otherConversations.json();assert.equal(bRows.length,1);
+    const bConversation=bRows[0].id;assert.notEqual(bConversation,aConversation);
+    assert.deepEqual((await db.person.findUnique({where:{tenantId_key:{tenantId:chatTid,key:'old-chat-owner'}}})).data.accounts,[accountId]);
+    const bIdentity=await business.bookingIdentityForAccount(chatTid,otherId);
+    assert.equal(bIdentity.matchedPerson.key,'account-'+otherId);
+    assert.equal(bIdentity.matchedPerson.identityReview.status,'CONTACT_CONFLICT');
+    assert.equal((await identity.pricePersonForBooking(chatTid,otherId)).discountPercent,0);
+    assert.equal((await identity.personStats(chatTid,otherSession.account)).visits,0);
+    assert.equal((await identity.pricePersonForBooking(chatTid,accountId)).discountPercent,17);
+    const pinned=(await db.$queryRaw`SELECT "accountId" FROM "CommunicationMessage" WHERE id=${legacyMessageId}`)[0];
+    assert.equal(pinned.accountId,accountId);
+    const oldChatRows=await db.$queryRaw`SELECT m.id FROM "CommunicationMessage" m JOIN "AccountContact" c
+      ON c."accountId"=${otherId} AND c."type"='PHONE' AND c."value"=m."personPhone" WHERE m."tenantId"=${chatTid}`;
+    assert.ok(oldChatRows.some(row=>row.id===aMessage.id));
+    await db.accountTenantLink.createMany({data:[{tenantId:chatTid,accountId},{tenantId:chatTid,accountId:otherId}]});
+    const audit=async id=>(await db.$queryRaw`SELECT "status","deliveredAt","readAt","body","deletedAt" FROM "CommunicationMessage" WHERE id=${id}`)[0];
+    const beforeForeign=await audit(aMessage.id),priorCount=(await db.$queryRaw`SELECT COUNT(*)::int count FROM "CommunicationMessage" WHERE "tenantId"=${chatTid}`)[0].count;
+    const beforeNotices=directNotices.length;
+    const request=(auth,path,method='GET',body)=>fetch(base+path,{method,headers:auth,...(body===undefined?{}:{body:JSON.stringify(body)})});
+    assert.equal((await request(otherHeaders,route+'/'+aConversation+'/messages')).status,403);
+    assert.equal((await request(otherHeaders,route+'/'+aConversation+'/messages','POST',{body:'Unauthorized foreign write'})).status,403);
+    assert.equal((await request(otherHeaders,route+'/'+aConversation+'/read','POST',{})).status,403);
+    const messageRoute='/online-booking/'+chatTid+'/account/messenger/messages/';
+    assert.equal((await request(otherHeaders,messageRoute+aMessage.id,'PUT',{body:'Foreign edit'})).status,403);
+    assert.equal((await request(otherHeaders,messageRoute+aMessage.id,'DELETE')).status,403);
+    assert.equal((await request(otherHeaders,messageRoute+aMessage.id+'/reactions','POST',{emoji:'👍'})).status,403);
+    assert.deepEqual(await audit(aMessage.id),beforeForeign);
+    assert.equal((await db.$queryRaw`SELECT COUNT(*)::int count FROM "CommunicationMessage" WHERE "tenantId"=${chatTid}`)[0].count,priorCount);
+    assert.equal(directNotices.length,beforeNotices);
+    // Exact cross-dialog reply validation before persistence and notification.
+    assert.equal((await request(otherHeaders,route+'/'+bConversation+'/messages','POST',{body:'Invalid cross reply',replyToId:aMessage.id})).status,404);
+    assert.equal((await db.$queryRaw`SELECT COUNT(*)::int count FROM "CommunicationMessage" WHERE "tenantId"=${chatTid}`)[0].count,priorCount);
+    assert.equal(directNotices.length,beforeNotices);
+    // A real transaction abort after message insert must not leave the orphan
+    // or emit the owner notification.
+    const transaction=db.$transaction.bind(db);
+    db.$transaction=async(work,...args)=>transaction(async tx=>{
+      const result=await work(tx);
+      throw Error('Isolated message linkage transaction abort');
+    },...args);
+    try {
+      await assert.rejects(()=>messenger.sendToConversation(chatTid,bConversation,'person',{phone:oldPhone,accountId:otherId},{body:'Aborted direct message'}),/transaction abort/);
+    } finally {db.$transaction=transaction;}
+    assert.equal((await db.$queryRaw`SELECT COUNT(*)::int count FROM "CommunicationMessage" WHERE "tenantId"=${chatTid}`)[0].count,priorCount);
+    assert.equal(directNotices.length,beforeNotices);
+    const ownWrite=await request(otherHeaders,route+'/'+bConversation+'/messages','POST',{body:'Valid own direct message'});
+    assert.equal(ownWrite.status,201,await (ownWrite.ok?Promise.resolve(''):ownWrite.clone().text()));
+    const bMessage=await ownWrite.json();assert.equal(bMessage.conversationId,bConversation);
+    assert.ok(bMessage.authorParticipantId);assert.equal(directNotices.length,beforeNotices+1);
+    assert.equal((await db.$queryRaw`SELECT "accountId" FROM "CommunicationMessage" WHERE id=${bMessage.id}`)[0].accountId,otherId);
+    const ownerReply=await messenger.sendToConversation(chatTid,bConversation,'professional',{}, {body:'Own reply',replyToId:bMessage.id});
+    assert.equal(ownerReply.replyToId,bMessage.id);
+    const poll=await messenger.createPoll(chatTid,bConversation,'professional',{}, {question:'Existing direct poll?',options:['Yes','No']});
+    assert.equal(poll.kind,'poll');assert.equal(poll.poll.options.length,2);
+    const voted=await messenger.votePoll(chatTid,poll.id,'person',{accountId:otherId,phone:oldPhone},poll.poll.options[0].id);
+    assert.equal(voted.poll.options[0].votes.length,1);
+    const forward=await messenger.forwardMessage(chatTid,bMessage.id,'person',{accountId:otherId,phone:oldPhone},bConversation);
+    assert.equal(forward.forwardedFromId,bMessage.id);
+    const bSummary=await fetch(base+'/account/unread-summary',{headers:otherHeaders});assert.equal(bSummary.status,200);
+    assert.equal((await bSummary.json()).total,2);
+    assert.equal((await audit(aMessage.id)).readAt,null);assert.equal((await audit(aMessage.id)).deliveredAt,null);
+    assert.equal(await push.globalUnreadCount(otherId),2);
+    const bLegacy=await request(otherHeaders,'/online-booking/'+chatTid+'/account/chat');assert.equal(bLegacy.status,200);
+    assert.ok(!(await bLegacy.json()).some(row=>row.id===aMessage.id||row.id===legacyMessageId));
+    assert.equal((await audit(aMessage.id)).readAt,null);
+    const ownRead=await request(headers,route+'/'+aConversation+'/messages');assert.equal(ownRead.status,200);
+    assert.deepEqual(new Set((await ownRead.json()).map(row=>row.id)),new Set([aMessage.id,legacyMessageId]));
+    assert.ok((await audit(aMessage.id)).readAt);
+    const ownerList=await request(headers,route);assert.ok((await ownerList.json()).some(row=>row.id===aConversation));
+    // Explicit intentional UEI membership and ordinary groups are still
+    // authoritative. They are not inferred from a shared phone.
+    const sharedTenant=await db.tenant.create({data:{name:'Isolated explicit shared identity dialog'}});
+    tenants.push(sharedTenant.id);const sharedTid=sharedTenant.id;
+    for(const [key,id,label,phone] of [['shared-A',accountId,'A',nextPhone],['shared-B',otherId,'B',oldPhone]])
+      await db.person.create({data:{tenantId:sharedTid,key,data:{key,name:label,accounts:[id],phones:[phone]}}});
+    const sharedUEI='EXACT-SHARED';
+    await db.ueiState.create({data:{tenantId:sharedTid,data:{entities:{[sharedUEI]:{uei:sharedUEI,owner:{type:'person',id:'shared-A'},
+      members:['person:shared-A','person:shared-B']}},relations:{'person:shared-A':sharedUEI,'person:shared-B':sharedUEI},revoked:[]}}});
+    const sharedRoute='/online-booking/'+sharedTid+'/account/messenger/conversations';
+    const sharedA=await request(headers,sharedRoute);assert.equal(sharedA.status,200);
+    const sharedId=(await sharedA.json())[0].id;
+    const sharedB=await request(otherHeaders,sharedRoute);assert.equal(sharedB.status,200);
+    assert.deepEqual((await sharedB.json()).map(row=>row.id),[sharedId]);
+    const sharedNotice=await messenger.sendToConversation(sharedTid,sharedId,'professional',{}, {body:'Explicit shared member notice'});
+    const sharedRead=await request(otherHeaders,sharedRoute+'/'+sharedId+'/messages');assert.equal(sharedRead.status,200);
+    assert.ok((await sharedRead.json()).some(row=>row.id===sharedNotice.id));
+    const ordinaryGroup=await messenger.createGroup(sharedTid,'Existing ordinary group',[{uei:sharedUEI,display:'Member'}]);
+    const groupMessage=await messenger.sendToConversation(sharedTid,ordinaryGroup.id,'professional',{}, {body:'Existing ordinary group message'});
+    const groupList=await request(otherHeaders,sharedRoute+'/'+ordinaryGroup.id+'/messages');assert.equal(groupList.status,200);
+    assert.ok((await groupList.json()).some(row=>row.id===groupMessage.id));
+    console.log('PASS: PostgreSQL actual account Messenger/legacy chat routes reject foreign read/send/edit/delete/reaction on reused phone, exact owner retained, invalid reply and aborted message are atomic, valid direct reply/poll/vote/forward and badges');
     console.log('PASS: PostgreSQL previous phone-key route leaked on actual phone reuse; exact recipient Account, stable/outbox provenance, deleted history/seen and badge retain only rightful owner; verified Telegram/queued destination/forged ID protected');
 
     console.log('PASS: PostgreSQL owner UEI concurrent link, import and exact deletion CAS plus User account extra Telegram and lossless bounded photo');
   } finally {
     await api.close();
+    if(tenants.length)await db.$executeRaw`DELETE FROM "MessengerConversation" WHERE "tenantId"=ANY(${tenants}::text[])`;
     if(tenants.length)await db.tenant.deleteMany({where:{id:{in:tenants}}});
     if(platforms.length)await db.platformAccount.deleteMany({where:{id:{in:platforms}}});
     if(accounts.length)await db.account.deleteMany({where:{id:{in:accounts}}});

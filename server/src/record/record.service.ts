@@ -598,7 +598,7 @@ export class RecordService {
     return { status, confirmed, attendance, confirmedAt, attendanceAt, cancelledAt };
   }
 
-  async listForPeople(tenantId: string, people: JsonObject[]) {
+  async listForPeople(tenantId:string,people:JsonObject[],authenticatedAccountId='') {
     const canonicalPhone = (value: unknown) => {
       const digits = text(value).replace(/\D/g, '');
       if (digits.length === 10) return `7${digits}`;
@@ -611,12 +611,21 @@ export class RecordService {
       .map(canonicalPhone).filter(Boolean));
     const personEmails = new Set(people.flatMap((person) => [person?.email, ...arrayValue(person?.emails)])
       .map((value) => text(value).toLowerCase()).filter(Boolean));
-    if (!personKeys.size && !personIds.size && !personPhones.size && !personEmails.size) return [];
-
-    const [rows, eventRows] = await Promise.all([
-      this.prisma.record.findMany({ where: { tenantId }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] }),
-      this.prisma.recordEvent.findMany({ where: { tenantId }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] }),
+    const accountIds=new Set([authenticatedAccountId,...people.flatMap(person=>arrayValue(person.accounts))].map(text).filter(Boolean));
+    if(!personKeys.size&&!personIds.size&&!personPhones.size&&!personEmails.size&&!accountIds.size)return [];
+    const [rows,eventRows,legacyCreatorRows]=await Promise.all([
+      this.prisma.record.findMany({where:{tenantId},orderBy:[{position:'asc'},{createdAt:'asc'}]}),
+      this.prisma.recordEvent.findMany({where:{tenantId},orderBy:[{position:'asc'},{createdAt:'asc'}]}),
+      accountIds.size?this.prisma.$queryRaw<Array<{recordId:string}>>`
+        SELECT b."recordId" FROM "RecordBookerOwnership" b WHERE b."tenantId"=${tenantId}
+          AND b."accountId"=ANY(${[...accountIds]}::text[])
+        UNION
+        SELECT r."recordId" FROM "BusinessRecord" r
+        WHERE r."tenantId"=${tenantId} AND NOT EXISTS(SELECT 1 FROM "RecordBookerOwnership" b
+          WHERE b."tenantId"=r."tenantId" AND b."recordId"=r."recordId")
+          AND record_legacy_booker_account_id(r."data",r."createdAt")=ANY(${[...accountIds]}::text[])`:[]
     ]);
+    const legacyCreatorRecords=new Set(legacyCreatorRows.map(row=>row.recordId));
     const byRecord = new Map<string, JsonObject[]>();
     for (const row of eventRows) {
       const list = byRecord.get(row.recordId) || [];
@@ -633,11 +642,14 @@ export class RecordService {
       const groupMatch = arrayValue(objectValue(record.group).participants)
         .map((participant) => objectValue(participant))
         .some((participant) => personKeys.has(text(participant?.key)) || personIds.has(text(participant?.id)));
-      const booker = objectValue(objectValue(record.createdBy).booker);
-      const bookerPhone = canonicalPhone(booker.phone);
-      const bookerEmail = text(booker.email).toLowerCase();
-      const bookedByMatch = (bookerPhone && personPhones.has(bookerPhone))
-        || (bookerEmail && personEmails.has(bookerEmail));
+      const recordedCreator=objectValue(record.createdBy);
+      const booker=objectValue(recordedCreator.booker);
+      const creatorIds=[...new Set([text(recordedCreator.accountId),text(booker.accountId)].filter(Boolean))];
+      // Exact saved account ownership outranks mutable/reused contacts. Old
+      // public/contact-only bookings require contact provenance from creation.
+      const bookedByMatch=creatorIds.length
+        ? creatorIds.length===1&&accountIds.has(creatorIds[0]!)
+        : legacyCreatorRecords.has(row.recordId);
       if (!directMatch && !groupMatch && !bookedByMatch) continue;
       const events = byRecord.get(text(record.id)) || [];
       const lifecycle = this.projectLifecycle(record, events);

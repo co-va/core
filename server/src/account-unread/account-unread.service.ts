@@ -1,3 +1,4 @@
+import {communicationCanRead} from '../communication/communication-account-owner';
 import { notificationAccountOwner } from '../notification/notification-account-owner';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
@@ -59,12 +60,9 @@ export class AccountUnreadService {
       UPDATE "CommunicationMessage" m
       SET "status" = 'delivered',
           "deliveredAt" = COALESCE(m."deliveredAt", CURRENT_TIMESTAMP)
-      FROM "AccountTenantLink" l, "AccountContact" c
-      WHERE l."accountId" = ${accountId}
-        AND c."accountId" = ${accountId}
-        AND c."type" = 'PHONE'
-        AND l."tenantId" = m."tenantId"
-        AND c."value" = m."personPhone"
+      FROM "AccountTenantLink" l
+      WHERE l."accountId"=${accountId} AND l."tenantId"=m."tenantId"
+        AND ${communicationCanRead('m',accountId)}
         AND m."direction" = 'outbound'
         AND m."purpose" = 'DIRECT'
         AND m."readAt" IS NULL
@@ -79,11 +77,7 @@ export class AccountUnreadService {
       INNER JOIN "AccountTenantLink" l
         ON l."accountId" = ${accountId}
        AND l."tenantId" = m."tenantId"
-      INNER JOIN "AccountContact" c
-        ON c."accountId" = ${accountId}
-       AND c."type" = 'PHONE'
-       AND c."value" = m."personPhone"
-      WHERE m."direction" = 'outbound'
+      WHERE ${communicationCanRead('m',accountId)} AND m."direction" = 'outbound'
         AND m."purpose" = 'DIRECT'
         AND m."readAt" IS NULL
         AND m."failedAt" IS NULL

@@ -266,9 +266,17 @@ export class PersonIdentityService {
     }
 
     const match = state.matches.find((item) => text(item.person.key) === matchedKeys[0])!;
-    // An Email/Telegram-only coincidence can belong to another person.
-    // Preserve it for explicit professional review, not automatic merging.
-    if (!match.matchedBy.phones.length) {
+    // A contact can be reassigned. Never add a new account implicitly to
+    // somebody's already bound Person (including an explicitly linked UEI).
+    // Only the professional can review and join conflicting identities.
+    const registry=objectValue(state.business.uei);
+    const groupId=text(objectValue(registry.relations)['person:'+matchedKeys[0]]);
+    const group=objectValue(objectValue(registry.entities)[groupId]);
+    const members=new Set(arrayValue(group.members).map(text));
+    const linkedAccounts=uniqueStrings([...accountIds(match.person),
+      ...state.people.filter(person=>members.has('person:'+text(person.key)))
+        .flatMap(person=>accountIds(person))]);
+    if (!match.matchedBy.phones.length || linkedAccounts.some(id=>id!==accountId)) {
       const person = await this.createBoundPerson(tenantId,account,contacts,matchedKeys);
       return {person,personExisted:false,ambiguous:true};
     }

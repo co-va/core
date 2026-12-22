@@ -292,6 +292,8 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
     assert.equal(retriedOps.length,4);
     assert.equal(retriedOps.reduce((sum,row)=>sum+row.data.serviceAmount,0),6100);
 
+    const oldBookerPhone=manual.account.phone,oldBookerDigits=oldBookerPhone.replace(/\D/g,'');
+    await db.accountContact.upsert({where:{type_value:{type:'PHONE',value:oldBookerDigits}},create:{accountId:manual.account.id,type:'PHONE',value:oldBookerDigits,isPrimary:true},update:{isPrimary:true}});
     const jointUrl=await api.getUrl()+'/account/professionals/'+tenantId+'/records';
     const jointInput={workplaceKey:'studio',date:jointDate,from:'10:00',mode:'joint',participants:[
       {id:'self',name:manual.account.name,phone:manual.account.phone,email:manual.account.email,procedureIds:['haircut']},
@@ -333,6 +335,69 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
     assert.equal(await db.recordEvent.count({where:{tenantId,recordId:{in:successful.body.recordIds}}}),2);
     assert.equal(await db.financeSettlement.count({where:{tenantId,sourceType:'record',sourceId:{in:successful.body.recordIds}}}),2);
     assert.equal(bookingNotices.length,priorNotices+2);
+
+    // Actual third-party visit retains the exact booker account, independent
+    // of a later owner of the old phone. A legacy contact-only booking can be
+    // projected only from proven primary contact ownership at its creation.
+    const manualPerson=await business.bookingIdentityForAccount(tenantId,manual.account.id);
+    const guestRow=jointRows.find(row=>row.data.person.key!==manual.key);
+    assert.ok(guestRow);assert.equal(guestRow.data.createdBy.accountId,manual.account.id);
+    await db.accountContact.upsert({where:{type_value:{type:'EMAIL',value:deposit.account.email}},create:{accountId:deposit.account.id,type:'EMAIL',value:deposit.account.email,isPrimary:true},update:{isPrimary:true}});
+    await db.$executeRaw`UPDATE "Account" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE id=${deposit.account.id}`;
+    const legacyId=randomUUID(),ambiguousId=randomUUID(),emailLegacyId=randomUUID();
+    const oldDepositEmail=deposit.account.email;
+    await db.record.create({data:{tenantId,recordId:legacyId,data:{...guestRow.data,id:legacyId,
+      createdBy:{type:'booking',booker:{phone:oldBookerPhone}}}}});
+    await db.record.create({data:{tenantId,recordId:ambiguousId,data:{...guestRow.data,id:ambiguousId,
+      createdBy:{type:'booking',booker:{phone:oldBookerPhone,email:deposit.account.email}}}}});
+    const ownRow=jointRows.find(row=>row.recordId!==guestRow.recordId);
+    await db.record.create({data:{tenantId,recordId:emailLegacyId,data:{...ownRow.data,id:emailLegacyId,
+      createdBy:{type:'booking',booker:{email:oldDepositEmail}}}}});
+    const dpIdentity=await business.bookingIdentityForAccount(tenantId,deposit.account.id);
+    assert.ok((await records.listForPeople(tenantId,dpIdentity.memberPeople,deposit.account.id)).some(row=>row.id===emailLegacyId));
+    let verificationMessage;
+    const emailService=new (service('email-verification/email-verification.service','EmailVerificationService'))(db,{send:async message=>{verificationMessage=message;}});
+    const newDepositEmail=randomUUID()+'@example.invalid';
+    assert.equal((await emailService.changeAccount(deposit.account.id,newDepositEmail)).sent,true);
+    const verificationToken=verificationMessage.text.match(/token=([A-Za-z0-9_-]+)/)?.[1];assert.ok(verificationToken);
+    assert.equal((await emailService.confirmAccount(verificationToken)).verified,true);
+    assert.equal((await db.$queryRaw`SELECT "accountId" FROM "RecordBookerOwnership" WHERE "tenantId"=${tenantId} AND "recordId"=${emailLegacyId}`)[0].accountId,deposit.account.id);
+    assert.ok((await records.listForPeople(tenantId,dpIdentity.memberPeople,deposit.account.id)).some(row=>row.id===emailLegacyId));
+    const laterEmail=await db.account.create({data:{email:oldDepositEmail,phone:'+796'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0'),name:'Different verified email owner',passwordHash:'fixture'}});
+    clients.push(laterEmail.id);
+    await db.accountContact.create({data:{accountId:laterEmail.id,type:'EMAIL',value:oldDepositEmail,isPrimary:true}});
+    await db.$executeRaw`UPDATE "Account" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE id=${laterEmail.id}`;
+    await db.accountTenantLink.create({data:{tenantId,accountId:laterEmail.id}});
+    const laterEmailHistory=await fetch(globalUrl,{headers:{authorization:'Bearer '+await jwt.signAsync({sub:laterEmail.id,kind:'account'})}});
+    assert.equal(laterEmailHistory.status,200);assert.deepEqual(await laterEmailHistory.json(),[]);
+    const oldHistory=await records.listForPeople(tenantId,manualPerson.memberPeople,manual.account.id);
+    assert.ok(oldHistory.some(row=>row.id===guestRow.recordId));
+    assert.ok(oldHistory.some(row=>row.id===legacyId));
+    assert.ok(!oldHistory.some(row=>row.id===ambiguousId));
+    const newBookerPhone='+798'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
+    await online.updateGlobalAccount(manual.account.id,{phone:newBookerPhone});
+    const later=await db.account.create({data:{email:randomUUID()+'@example.invalid',phone:oldBookerPhone,name:'Different owner of old phone',passwordHash:'fixture'}});
+    clients.push(later.id);
+    await db.accountContact.create({data:{accountId:later.id,type:'PHONE',value:oldBookerDigits,isPrimary:true}});
+    await db.accountTenantLink.create({data:{tenantId,accountId:later.id}});
+    const laterHeaders={'Content-Type':'application/json',authorization:'Bearer '+await jwt.signAsync({sub:later.id,kind:'account'})};
+    const laterHistory=await fetch(globalUrl,{headers:laterHeaders});assert.equal(laterHistory.status,200,await (laterHistory.ok?Promise.resolve(''):laterHistory.clone().text()));
+    assert.deepEqual(await laterHistory.json(),[]);
+    const laterIdentity=await business.bookingIdentityForAccount(tenantId,later.id);
+    assert.equal(laterIdentity.matchedPerson.key,'account-'+later.id);
+    assert.equal(laterIdentity.matchedPerson.discountPercent,0);
+    assert.equal(laterIdentity.matchedPerson.identityReview.status,'CONTACT_CONFLICT');
+    const exactHistory=await fetch(globalUrl,{headers:manual.headers});assert.equal(exactHistory.status,200);
+    const exactIds=(await exactHistory.json()).map(row=>row.id);
+    assert.ok(successful.body.recordIds.every(id=>exactIds.includes(id)));
+    assert.ok(exactIds.includes(legacyId)); // previously proved legacy creator stays the same.
+    const retained=(await db.$queryRaw`SELECT "accountId" FROM "RecordBookerOwnership" WHERE "tenantId"=${tenantId} AND "recordId"=${legacyId}`)[0];
+    assert.equal(retained.accountId,manual.account.id);
+    assert.equal((await db.$queryRaw`SELECT "accountId" FROM "RecordBookerOwnership" WHERE "tenantId"=${tenantId} AND "recordId"=${ambiguousId}`)[0].accountId,null);
+    await db.record.delete({where:{tenantId_recordId:{tenantId,recordId:legacyId}}});
+    assert.equal((await db.$queryRaw`SELECT COUNT(*)::int count FROM "RecordBookerOwnership" WHERE "tenantId"=${tenantId} AND "recordId"=${legacyId}`)[0].count,0);
+    assert.ok(await db.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:guestRow.recordId}}}));
+    console.log('PASS: actual account history/booking quote never transfers exact creator, joint/other visit or legacy contact-only booking to a later phone owner');
 
   } finally{
     if(disabledTenant)await db.tenant.delete({where:{id:disabledTenant.id}});

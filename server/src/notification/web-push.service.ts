@@ -1,3 +1,4 @@
+import {communicationCanRead} from '../communication/communication-account-owner';
 import { notificationAccountOwner } from './notification-account-owner';
 import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery, skipExternalDelivery, releaseUnsentExternalClaim } from './notification-delivery-claim';
 import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
@@ -157,11 +158,7 @@ export class WebPushService {
           INNER JOIN "AccountTenantLink" l
             ON l."accountId" = ${accountId}
            AND l."tenantId" = m."tenantId"
-          INNER JOIN "AccountContact" c
-            ON c."accountId" = ${accountId}
-           AND c."type" = 'PHONE'
-           AND c."value" = m."personPhone"
-          WHERE m."direction" = 'outbound'
+          WHERE ${communicationCanRead('m',accountId)} AND m."direction" = 'outbound'
             AND m."purpose" = 'DIRECT'
             AND m."readAt" IS NULL
             AND m."failedAt" IS NULL

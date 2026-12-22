@@ -1,3 +1,4 @@
+import {bindStableLegacyRecordBookersInTx} from '../record/record-booker-ownership';
 import { BadRequestException, ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomBytes } from 'crypto';
 import { PrismaService } from '../prisma.service';
@@ -233,10 +234,11 @@ export class EmailVerificationService {
         );
       } else {
         const accountRows = await tx.$queryRawUnsafe<Array<{ email: string }>>(
-          'SELECT "email" FROM "Account" WHERE "id"=$1 LIMIT 1',
+          'SELECT "email" FROM "Account" WHERE "id"=$1 FOR UPDATE',
           id,
         );
         const previousEmail = normalizeEmail(accountRows[0]?.email || '');
+        await bindStableLegacyRecordBookersInTx(tx,id,'',previousEmail);
         await tx.$executeRawUnsafe(
           'UPDATE "Account" SET "email"=$1,"emailVerifiedAt"=NOW(),"updatedAt"=NOW() WHERE "id"=$2',
           email,
