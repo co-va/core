@@ -45,7 +45,8 @@ try{
     const display=quoteWarehousePurchase(await fresh(tube),{purchasePrice:1389.75,receiptUnit:'шт.'},32,'г');
     assert.equal(display.unitCost,16.35);assert.equal(display.amount,523.2);
     assert.equal(await rate(tube),display.unitCost);
-    assert.equal(await rate(tube,'2012-01-01'),null,'A future price never prices an earlier visit');
+    assert.equal(await rate(tube,'2012-01-01'),16.35,'When no historical quote exists, use the known current price without inventing a historical period');
+    assert.equal(await tx.inventoryUnitCostPeriod.count({where:{tenantId,inventoryItemId:tube.id,effectiveFrom:{lt:new Date('2013-01-01T00:00:00Z')}}}),0);
     const bottle=await create('bottle',{unit:'мл',receiptUnit:'шт.',packageQuantity:1,
       nominalQuantity:250,nominalUnit:'мл',referencePrice:1000});
     assert.equal(await finish(bottle),4);
@@ -88,7 +89,7 @@ try{
     await version('2012-01-01',2,740);
     await version('2012-07-01',3,800);
     assert.equal(await finish(card),16,'Archived imports cannot overwrite the current edition');
-    assert.equal(await rate(card,'2011-12-31'),null);
+    assert.equal(await rate(card,'2011-12-31'),16,'Use known current quote only when no dated price is available');
     assert.equal(await rate(card,'2012-06-30'),8.7059);
     assert.equal(await rate(card,'2012-07-01'),9.4118);
 
@@ -111,15 +112,31 @@ try{
     await tx.$queryRaw`SELECT 1 AS queued FROM (SELECT inventory_capture_catalog_periods(${tenantId},${corrected.list.id})) AS pending`;
     assert.equal(await finish(card),12);
     assert.equal(await rate(card,'2012-03-01'),10.5882);
-    assert.equal(Number((await byMovement(historical.id)).amount),31.7646);
+    assert.equal(Number((await byMovement(historical.id)).amount),31.7647);
     await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:card.itemId,quantity:3,occurredAt:'2012-03-01T12:00:00Z',
       recordId:'old-visit',procedureKey:'dye'},historicId,tx);
-    assert.equal(Number((await byMovement(historical.id)).amount),31.7646,'Repeat import preserves the saved rate');
+    assert.equal(Number((await byMovement(historical.id)).amount),31.7647,'Repeat import preserves the saved rate');
     const facts=await readProfessionalRecordStockFacts(tx,tenantId,'old-visit',[card.itemId]);
     assert.equal(facts.record.date,'2012-03-01');
-    assert.equal(Number(facts.movements[0].lines[0].amount),31.7646);
+    assert.equal(Number(facts.movements[0].lines[0].amount),31.7647);
     assert.equal(Number((await byMovement(receipt.id)).unitCost),10,'A price revision must never rewrite the purchase receipt');
     assert.equal(Number((await byMovement(current.id)).amount),48,'Physical chronology rebuild must not rewrite undated saved cost');
+    // Import itself must flush a pending dated revision before reading the
+    // authoritative existing line. The precise raw amount is not a second
+    // multiplication of the rounded display rate.
+    const queued=await version('2012-01-01',5,1050);
+    await tx.$queryRaw`SELECT 1 AS queued FROM (SELECT inventory_capture_catalog_periods(${tenantId},${queued.list.id})) AS pending`;
+    await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:card.itemId,quantity:3,occurredAt:'2012-03-01T12:00:00Z',
+      recordId:'old-visit',procedureKey:'dye'},historicId,tx);
+    const repriced=await byMovement(historical.id);
+    assert.equal(Number(repriced.unitCost),12.3529);
+    assert.equal(Number(repriced.amount),37.0588,'Queued historical raw price survives identical import without rounding drift');
+    await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:card.itemId,quantity:3,occurredAt:'2012-03-01T12:00:00Z',
+      recordId:'old-visit',procedureKey:'dye'},historicId,tx);
+    assert.equal(Number((await byMovement(historical.id)).amount),37.0588);
+    assert.equal(Number((await byMovement(receipt.id)).unitCost),10);
+    assert.equal(Number((await byMovement(current.id)).amount),48);
+
 
     const unknownReceipt=await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',lines:[{itemId:unknown.itemId,quantity:5}]});
     assert.equal((await byMovement(unknownReceipt.id)).costKnown,false);

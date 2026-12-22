@@ -272,6 +272,34 @@ try {
       };
       await makeChain(personToErase,eraseVisit,eraseDeposit,'erase');
       await makeChain(otherPerson,keepVisit,keepDeposit,'keep');
+      // Both same-named contacts have notification history and future jobs.
+      // Test actual PostgreSQL cascades and chain predicates, not a read-side filter.
+      // These inserts are inside the existing always-rolled-back fixture.
+      const noticeFacts = async (label, personKey, recordId) => {
+        const person = await tx.person.findUniqueOrThrow({where:{tenantId_key:{tenantId,key:personKey}}});
+        const noticeId=label+'-notice-'+id, attemptId=label+'-attempt-'+id;
+        const auditId=label+'-audit-'+id, jobId=label+'-job-'+id;
+        await tx.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title","entityType","entityId")
+          VALUES (${noticeId},${tenantId},'79995550123','booking.reminder','SERVICE','Synthetic reminder','record',${recordId})`;
+        await tx.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","deliveredAt","error")
+          VALUES (${attemptId},${tenantId},${noticeId},'IN_APP','79995550123','delivered',NOW(),'')`;
+        await tx.$executeRaw`INSERT INTO "NotificationDispatchAudit" ("id","tenantId","personId","eventType","channel","reasonCode","dedupKey")
+          VALUES (${auditId},${tenantId},${person.id},'booking.reminder','EMAIL','CONTACT_REQUIRED',${auditId})`;
+        await tx.$executeRaw`INSERT INTO "NotificationDelayedEventOutbox"
+          ("id","tenantId","dedupeKey","audience","eventType","entityType","entityId","personKey","payload","scheduledFor","nextAttemptAt")
+          VALUES (${jobId},${tenantId},${jobId},'CLIENT','booking.reminder','record',${recordId},${personKey},'{}'::jsonb,NOW()+INTERVAL '1 day',NOW()+INTERVAL '1 day')`;
+        return {noticeId,attemptId,auditId,jobId};
+      };
+      const erasedNotices=await noticeFacts('erase',personToErase,eraseVisit);
+      const retainedNotices=await noticeFacts('keep',otherPerson,keepVisit);
+      const notificationCounts = async facts => [
+        (await tx.$queryRaw`SELECT "id" FROM "Notification" WHERE "tenantId"=${tenantId} AND "id"=${facts.noticeId}`).length,
+        (await tx.$queryRaw`SELECT "id" FROM "NotificationDelivery" WHERE "tenantId"=${tenantId} AND "id"=${facts.attemptId}`).length,
+        (await tx.$queryRaw`SELECT "id" FROM "NotificationDispatchAudit" WHERE "tenantId"=${tenantId} AND "id"=${facts.auditId}`).length,
+        (await tx.$queryRaw`SELECT "id" FROM "NotificationDelayedEventOutbox" WHERE "tenantId"=${tenantId} AND "id"=${facts.jobId}`).length,
+      ];
+      assert.deepEqual(await notificationCounts(erasedNotices),[1,1,1,1]);
+      assert.deepEqual(await notificationCounts(retainedNotices),[1,1,1,1]);
       const released = [];
       const removed = await deletePersonChainInTx(tx,tenantId,personToErase,async recordId => {released.push(recordId);});
       assert.deepEqual(removed,{deleted:1,records:1,deposits:1});
@@ -290,6 +318,10 @@ try {
       assert.equal(await tx.record.count({where:{tenantId,recordId:keepVisit}}),1);
       assert.equal(await tx.loyaltyDepositInstance.count({where:{tenantId,depositId:keepDeposit}}),1);
       assert.equal(await tx.financeOperation.count({where:{tenantId,sourceId:{in:[keepVisit,keepDeposit]}}}),2);
+      assert.deepEqual(await notificationCounts(erasedNotices),[0,0,0,0],
+        'Permanent deletion removes the exact client notification, attempt, audit and pending job');
+      assert.deepEqual(await notificationCounts(retainedNotices),[1,1,1,1],
+        'Same-name and same-phone unrelated client notification facts remain');
       assert.deepEqual(await deletePersonChainInTx(tx,tenantId,personToErase,async()=>assert.fail('No stock on retry')),{deleted:0});
       throw rollback;
     }, {timeout:30000});

@@ -7,15 +7,15 @@ const inventoryMethod=(name,next)=>source.slice(source.indexOf('  async '+name+'
 const compiled=stripTypeScriptTypes('class PurchaseOrderMetadata {'+
   inventoryMethod('updatePurchaseOrderNote','assignPurchaseOrderCounterparty')+
   inventoryMethod('payPurchaseOrder','receivePurchaseOrder')+'}');
-const Owner=new Function('objectValue','text','decimalNumber','BadRequestException','NotFoundException','planProfessionalPurchaseOrder',compiled+'; return PurchaseOrderMetadata;')(
-  raw=>raw&&typeof raw==='object'?raw:{},raw=>String(raw??'').trim(),Number,Error,Error,
+const Owner=new Function('objectValue','text','decimalNumber','BadRequestException','NotFoundException','ConflictException','planProfessionalPurchaseOrder',compiled+'; return PurchaseOrderMetadata;')(
+  raw=>raw&&typeof raw==='object'?raw:{},raw=>String(raw??'').trim(),Number,Error,Error,Error,
   async (_kind,{order,command,clock})=>order&&['paid','received'].includes(order.status)?{noop:true}:{noop:false,walletId:command.walletId,walletName:command.walletName,paidAt:command.paidAt||clock,lines:order.lines});
 const make=id=>({id,orderId:id,tenantId:'tenant',status:'formed',note:'',supplierInvoiceNumber:'',updatedAt:new Date('2026-12-13T09:00:00Z'),
   lines:[{id:id+'-line',packages:2,packPrice:100,name:'Сохранённое название',offerId:'Такой артикул'}]});
 const orders=['paid-with-number','paid-without-number','payment-failed','split'].map(make);
 const get=keys=>orders.find(row=>Object.entries(keys).every(([key,value])=>row[key]===value));
 let expenses=0;
-const receivedAllocations=new Map(), canceledPayments=new Set();
+const receivedAllocations=new Map(), paidFacts=new Map(), canceledPayments=new Set();
 const owner=new Owner();
 const tx={
   $queryRaw:async()=>[],
@@ -30,7 +30,10 @@ owner.prisma={$transaction:async fn=>{
   try{return await fn(tx);}catch(error){orders.forEach((row,index)=>Object.assign(row,before[index]));throw error;}
 }};
 owner.finance={
-  matchesInventoryPurchasePaymentInTx:async(_tx,_tenant,id,_operationId,rows)=>JSON.stringify(receivedAllocations.get(id))===JSON.stringify(rows),
+  matchesInventoryPurchasePaymentInTx:async(_tx,_tenant,id,_operationId,rows,walletId,paidAt)=>{
+    const fact=paidFacts.get(id);
+    return fact?.walletId===walletId&&(!paidAt||Date.parse(paidAt)===Date.parse(fact.paidAt))&&JSON.stringify(fact.rows)===JSON.stringify(rows);
+  },
   cancelInventoryPurchaseExpenseInTx:async(_tx,_tenant,_id,operationId,retry)=>{
     if(retry){assert(canceledPayments.has(operationId));return;}
     assert(!canceledPayments.has(operationId));canceledPayments.add(operationId);
@@ -38,6 +41,7 @@ owner.finance={
   recordInventoryPurchaseExpenseInTx:async(_tx,_tenant,id,_wallet,_name,_date,_lines,rows)=>{
     if(id==='payment-failed')throw Error('Payment not recorded');
     if(rows)receivedAllocations.set(id,rows);
+    paidFacts.set(id,{walletId:_wallet,paidAt:_date,rows});
     expenses++;return {operationId:'inventory-purchase-'+id+'-'+expenses};
   },
 };
@@ -55,7 +59,9 @@ const args={walletId:'wallet',walletName:'Cash'};
 await owner.payPurchaseOrder('tenant',first.id,{...args,supplierInvoiceNumber:'  0007/Б-26  '});
 assert.equal(first.supplierInvoiceNumber,'0007/Б-26');
 assert.equal(first.note,'Поставка после 18:00');
-await owner.payPurchaseOrder('tenant',first.id,{...args,supplierInvoiceNumber:'Новый не должен заменить старый'});
+await assert.rejects(()=>owner.payPurchaseOrder('tenant',first.id,{...args,supplierInvoiceNumber:'Новый не должен заменить старый'}),/другими реквизитами/);
+await owner.payPurchaseOrder('tenant',first.id,{...args,supplierInvoiceNumber:'0007/Б-26'});
+await assert.rejects(()=>owner.payPurchaseOrder('tenant',first.id,{...args,supplierInvoiceNumber:'0007/Б-26',paidAt:'2020-01-01T00:00:00Z'}),/другими реквизитами/);
 assert.equal(first.supplierInvoiceNumber,'0007/Б-26');
 await owner.updatePurchaseOrderNote('tenant',first.id,{note:'',expectedUpdatedAt:first.updatedAt.toISOString()});
 assert.equal(first.note,'');
@@ -134,7 +140,12 @@ await post(undefined);
 assert.equal(operations[1].entries[0].amount,200,'Legacy one-wallet request remains compatible');
 console.log('PASS: closed purchase allocation, exact wallet ledger sums, legacy payment, and idempotent retry');
 
-financeRow={id:'finance-row',sourceType:'inventory-purchase-order',sourceId:'split-order',kind:'manual-expense',status:'completed',occurredAt:new Date('2026-01-02T12:00:00Z'),ledgerEntries:operations[0].entries};
+financeRow={id:'finance-row',sourceType:'inventory-purchase-order',sourceId:'split-order',kind:'manual-expense',status:'completed',occurredAt:new Date('2026-01-02T12:00:00Z'),ledgerEntries:operations[0].entries,data:operations[0].data};
+assert.equal(await finance.matchesInventoryPurchasePaymentInTx(txFinance,'tenant','split-order','inventory-purchase-split-order',rows,'cash','2026-01-02T12:00:00Z'),true);
+assert.equal(await finance.matchesInventoryPurchasePaymentInTx(txFinance,'tenant','split-order','inventory-purchase-split-order',rows,'cash','2026-01-03T12:00:00Z'),false);
+assert.equal(await finance.matchesInventoryPurchasePaymentInTx(txFinance,'tenant','split-order','inventory-purchase-split-order',undefined,'cash'),false);
+assert.equal(await finance.matchesInventoryPurchasePaymentInTx(txFinance,'tenant','split-order','inventory-purchase-split-order',rows,'cashless','2026-01-02T12:00:00Z'),false);
+
 finance.createReversalFor=async(_tx,_tenant,id,_reason,date)=>{
   assert.equal(id,'inventory-purchase-split-order');
   assert.equal(date.toISOString(),'2026-01-02T12:00:00.000Z');reversals++;

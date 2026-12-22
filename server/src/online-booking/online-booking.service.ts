@@ -1,6 +1,10 @@
+import {bindStableLegacyRecordBookersInTx} from '../record/record-booker-ownership';
+import {bindStableLegacyCommunicationInTx} from '../communication/communication-account-owner';
+import { bindStableLegacyNotificationsInTx } from '../notification/notification-account-owner';
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
@@ -115,6 +119,13 @@ function uniqueStrings(value: unknown, normalize: (item: unknown) => string, lim
   return [...new Set(arrayValue(value).map(normalize).filter(Boolean))].slice(0, limit);
 }
 
+const MAX_ACCOUNT_PHOTO_LENGTH = 5_000_000;
+function assertAccountPhotoSize(value: unknown) {
+  const source = objectValue(value);
+  if (typeof source.photo === 'string' && source.photo.length > MAX_ACCOUNT_PHOTO_LENGTH)
+    throw new BadRequestException('Фотография слишком большая. Выберите изображение меньшего размера.');
+}
+
 function normalizeProfileData(value: unknown) {
   const source = objectValue(value);
   const gender = text(source.gender);
@@ -125,7 +136,7 @@ function normalizeProfileData(value: unknown) {
   return {
     gender: ['male', 'female'].includes(gender) ? gender : '',
     birthDate: dateValue(source.birthDate),
-    photo: text(source.photo).slice(0, 5_000_000),
+    photo: text(source.photo),
     phones: uniqueStrings(source.phones, (item) => {
       const value = text(item);
       return /^\+\d{8,15}$/.test(value) ? value : '';
@@ -135,6 +146,7 @@ function normalizeProfileData(value: unknown) {
       return value.includes('@') ? value.slice(0, 254) : '';
     }),
     telegram: text(source.telegram).slice(0, 100),
+    telegrams: uniqueStrings(source.telegrams, (item) => typeof item === 'string' ? text(item).slice(0, 100) : ''),
     links,
   };
 }
@@ -555,7 +567,9 @@ export class OnlineBookingService {
     const password = text(body.password);
     const name = text(body.name);
     const phone = text(body.phone);
-    const telegramId = text(body.telegramId);
+    if (text(body.telegramId)) throw new BadRequestException('Telegram подключается только через подтверждённую связь.');
+    const telegramId = '';
+    assertAccountPhotoSize(body.profileData);
     const profileData = normalizeProfileData(body.profileData);
     const accountTerms = objectValue(body.accountTerms);
     if (!email || !email.includes('@')) throw new BadRequestException('Введите корректный email');
@@ -652,43 +666,17 @@ export class OnlineBookingService {
     return {
       phone: account.phone,
       uei: text(identity?.uei),
+      accountId:account.id,
     };
   }
 
   async updateAccount(tenantId: string, accountId: string, body: Record<string, any>) {
     await this.access.assertRealOperationsAllowed(tenantId);
-    const account = await this.prisma.account.findUnique({ where: { id: accountId } });
-    if (!account) throw new UnauthorizedException('Аккаунт не найден');
-
-    const phone = text(body.phone) || account.phone;
-    if (!/^\+\d{8,15}$/.test(phone)) throw new BadRequestException('Введите телефон полностью');
-    const profileData = body.profileData == null
-      ? normalizeProfileData(account.profileData)
-      : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });
-    const telegramId = text(body.telegramId) || account.telegramId;
-    const contacts = accountContactFacts({
-      email: account.email,
-      phone,
-      telegramId,
-      profileData,
-    });
-
-    const updated = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
-      await this.replaceAccountContacts(tx, account.id, contacts);
-      return tx.account.update({
-        where: { id: account.id },
-        data: {
-          name: text(body.name) || account.name,
-          surname: body.surname == null ? account.surname : text(body.surname),
-          phone,
-          telegramId,
-          profileData: profileData as Prisma.InputJsonValue,
-        },
-      });
-    });
+    const updated=await this.persistAccountProfile(accountId,body);
+    // Keep the existing scoped first-access binding semantics. A newly bound
+    // person is enriched by bindFirstAccess itself; existing explicit links
+    // were already updated in the profile transaction.
     await this.bindAccountTenant(tenantId, updated);
-    await this.personIdentity.syncLinkedPeople(updated as any);
     return this.accountView(tenantId, updated);
   }
 
@@ -798,6 +786,10 @@ export class OnlineBookingService {
 
   async getMyRecords(tenantId: string, accountId: string) {
     await this.access.assertRealOperationsAllowed(tenantId);
+    return this.myRecordsForAuthorizedTenant(tenantId, accountId);
+  }
+
+  private async myRecordsForAuthorizedTenant(tenantId: string, accountId: string) {
     const account = await this.prisma.account.findUnique({ where: { id: accountId } });
     if (!account) throw new UnauthorizedException('Аккаунт не найден');
     await this.bindAccountTenant(tenantId, account);
@@ -805,7 +797,7 @@ export class OnlineBookingService {
     const people = identity?.memberPeople?.length
       ? identity.memberPeople
       : identity?.person ? [identity.person] : [];
-    return this.records.listForPeople(tenantId, people);
+    return this.records.listForPeople(tenantId,people,accountId);
   }
 
 
@@ -844,7 +836,9 @@ export class OnlineBookingService {
     const password = text(body.password);
     const name = text(body.name);
     const phone = text(body.phone);
-    const telegramId = text(body.telegramId);
+    if (text(body.telegramId)) throw new BadRequestException('Telegram подключается только через подтверждённую связь.');
+    const telegramId = '';
+    assertAccountPhotoSize(body.profileData);
     const profileData = normalizeProfileData(body.profileData);
     const accountTerms = objectValue(body.accountTerms);
     if (!email || !email.includes('@')) throw new BadRequestException('Введите корректный email');
@@ -921,20 +915,29 @@ export class OnlineBookingService {
     return this.globalAccountView(accountId);
   }
 
-  async updateGlobalAccount(accountId: string, body: Record<string, any>) {
-    const account = await this.prisma.account.findUnique({ where: { id: accountId } });
-    if (!account) throw new UnauthorizedException('Аккаунт не найден');
-    const phone = text(body.phone) || account.phone;
-    if (!/^\+\d{8,15}$/.test(phone)) throw new BadRequestException('Введите телефон полностью');
-    const profileData = body.profileData == null
-      ? normalizeProfileData(account.profileData)
-      : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });
-    const telegramId = text(body.telegramId) || account.telegramId;
-    const contacts = accountContactFacts({ email: account.email, phone, telegramId, profileData });
-    const updated = await this.prisma.$transaction(async (tx) => {
+  private async persistAccountProfile(accountId: string, body: Record<string, any>) {
+    assertAccountPhotoSize(body.profileData);
+    return this.prisma.$transaction(async tx => {
+      // Merge patches with the latest same-account state while holding its row
+      // lock: concurrent edits to different fields must not overwrite one another.
+      await tx.$queryRaw`SELECT id FROM "Account" WHERE id=${accountId} FOR UPDATE`;
+      const account = await tx.account.findUnique({ where: { id: accountId } });
+      if (!account) throw new UnauthorizedException('Аккаунт не найден');
+      const phone = text(body.phone) || account.phone;
+      if (!/^\+\d{8,15}$/.test(phone)) throw new BadRequestException('Введите телефон полностью');
+      const profileData = body.profileData == null
+        ? normalizeProfileData(account.profileData)
+        : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });
+      if (text(body.telegramId) && text(body.telegramId)!==text(account.telegramId))
+        throw new BadRequestException('Telegram подключается только через подтверждённую связь.');
+      const telegramId = account.telegramId;
+      const contacts = accountContactFacts({ email: account.email, phone, telegramId, profileData });
       await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
+      await bindStableLegacyNotificationsInTx(tx,account.id,canonicalPhone(account.phone));
+      await bindStableLegacyCommunicationInTx(tx,account.id,canonicalPhone(account.phone));
+      await bindStableLegacyRecordBookersInTx(tx,account.id,canonicalPhone(account.phone),emailValue(account.email));
       await this.replaceAccountContacts(tx, account.id, contacts);
-      return tx.account.update({
+      const updated=await tx.account.update({
         where: { id: account.id },
         data: {
           name: text(body.name) || account.name,
@@ -944,9 +947,15 @@ export class OnlineBookingService {
           profileData: profileData as Prisma.InputJsonValue,
         },
       });
-    });
-    await this.personIdentity.syncLinkedPeople(updated as any);
-    return publicAccount(updated);
+      // Updating the linked Professional cards is part of the same save. A
+      // failure leaves neither account nor contacts partially changed.
+      await this.personIdentity.syncLinkedPeople(updated as any,tx);
+      return updated;
+    }, {timeout:30000});
+  }
+
+  async updateGlobalAccount(accountId: string, body: Record<string, any>) {
+    return publicAccount(await this.persistAccountProfile(accountId,body));
   }
 
   async deleteGlobalAccount(accountId: string) {
@@ -973,6 +982,9 @@ export class OnlineBookingService {
     const deletedAt = new Date().toISOString();
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
+      await bindStableLegacyNotificationsInTx(tx,account.id,canonicalPhone(account.phone));
+      await bindStableLegacyCommunicationInTx(tx,account.id,canonicalPhone(account.phone));
+      await bindStableLegacyRecordBookersInTx(tx,account.id,canonicalPhone(account.phone),emailValue(account.email));
       await tx.accountContact.deleteMany({ where: { accountId: account.id } });
       await tx.accountTenantLink.deleteMany({ where: { accountId: account.id } });
       await tx.account.update({
@@ -1227,11 +1239,15 @@ export class OnlineBookingService {
     });
     const groups = await Promise.all(links.map(async (link) => {
       try {
-        const rows = await this.getMyRecords(link.tenantId, accountId);
-        return arrayValue(rows).map((row) => ({ ...row, tenantId: link.tenantId }));
-      } catch {
-        return [];
+        await this.access.assertRealOperationsAllowed(link.tenantId);
+      } catch (error) {
+        // Deliberately unavailable/deleted professional spaces are excluded.
+        // A DB/finance read error is not proof of empty client history.
+        if (error instanceof ForbiddenException || error instanceof NotFoundException) return [];
+        throw error;
       }
+      const rows = await this.myRecordsForAuthorizedTenant(link.tenantId, accountId);
+      return arrayValue(rows).map((row) => ({ ...row, tenantId: link.tenantId }));
     }));
     return groups.flat();
   }

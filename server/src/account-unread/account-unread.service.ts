@@ -1,3 +1,5 @@
+import {communicationCanRead} from '../communication/communication-account-owner';
+import { notificationAccountOwner } from '../notification/notification-account-owner';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
 
@@ -58,12 +60,9 @@ export class AccountUnreadService {
       UPDATE "CommunicationMessage" m
       SET "status" = 'delivered',
           "deliveredAt" = COALESCE(m."deliveredAt", CURRENT_TIMESTAMP)
-      FROM "AccountTenantLink" l, "AccountContact" c
-      WHERE l."accountId" = ${accountId}
-        AND c."accountId" = ${accountId}
-        AND c."type" = 'PHONE'
-        AND l."tenantId" = m."tenantId"
-        AND c."value" = m."personPhone"
+      FROM "AccountTenantLink" l
+      WHERE l."accountId"=${accountId} AND l."tenantId"=m."tenantId"
+        AND ${communicationCanRead('m',accountId)}
         AND m."direction" = 'outbound'
         AND m."purpose" = 'DIRECT'
         AND m."readAt" IS NULL
@@ -78,11 +77,7 @@ export class AccountUnreadService {
       INNER JOIN "AccountTenantLink" l
         ON l."accountId" = ${accountId}
        AND l."tenantId" = m."tenantId"
-      INNER JOIN "AccountContact" c
-        ON c."accountId" = ${accountId}
-       AND c."type" = 'PHONE'
-       AND c."value" = m."personPhone"
-      WHERE m."direction" = 'outbound'
+      WHERE ${communicationCanRead('m',accountId)} AND m."direction" = 'outbound'
         AND m."purpose" = 'DIRECT'
         AND m."readAt" IS NULL
         AND m."failedAt" IS NULL
@@ -122,14 +117,11 @@ export class AccountUnreadService {
       INNER JOIN "AccountTenantLink" l
         ON l."accountId" = ${accountId}
        AND l."tenantId" = n."tenantId"
-      INNER JOIN "AccountContact" c
-        ON c."accountId" = ${accountId}
-       AND c."type" = 'PHONE'
-       AND c."value" = d."recipientKey"
       LEFT JOIN "BusinessRecord" r
         ON r."tenantId" = n."tenantId"
        AND r."recordId" = n."entityId"
-      WHERE n."purpose" = 'SERVICE'
+      WHERE ${notificationAccountOwner('n')} = ${accountId}
+        AND n."purpose" = 'SERVICE'
         AND n."entityType" = 'record'
         AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
         AND d."readAt" IS NULL
@@ -275,11 +267,8 @@ export class AccountUnreadService {
       INNER JOIN "AccountTenantLink" l
         ON l."accountId" = ${accountId}
        AND l."tenantId" = n."tenantId"
-      INNER JOIN "AccountContact" c
-        ON c."accountId" = ${accountId}
-       AND c."type" = 'PHONE'
-       AND c."value" = d."recipientKey"
-      WHERE n."purpose" = 'SERVICE'
+      WHERE ${notificationAccountOwner('n')} = ${accountId}
+        AND n."purpose" = 'SERVICE'
         AND n."type" = 'booking.deleted'
         AND n."entityType" = 'record'
         AND n."entityId" <> ''
@@ -328,7 +317,12 @@ export class AccountUnreadService {
     };
   }
 
-  async markServiceRecordsSeen(accountId: string, recordIdsValue: unknown) {
+  async markServiceRecordsSeen(accountId: string, recordIdsValue: unknown, tenantIdValue: unknown = '') {
+    const tenantId = text(tenantIdValue);
+    if (tenantId.length > 128) throw new BadRequestException('Не указано рабочее пространство');
+    if (tenantId && !(await this.prisma.accountTenantLink.findUnique({
+      where: { accountId_tenantId: { accountId, tenantId } }, select: { id: true },
+    }))) throw new ForbiddenException('Рабочее пространство недоступно');
     const recordIds = [...new Set((Array.isArray(recordIdsValue) ? recordIdsValue : [])
       .map((value) => text(value))
       .filter(Boolean))].slice(0, 100);
@@ -338,7 +332,7 @@ export class AccountUnreadService {
         UPDATE "NotificationDelivery" d
         SET "status" = 'read',
             "readAt" = COALESCE(d."readAt", CURRENT_TIMESTAMP)
-        FROM "Notification" n, "AccountTenantLink" l, "AccountContact" c
+        FROM "Notification" n, "AccountTenantLink" l
         WHERE d."notificationId" = n."id"
           AND d."tenantId" = n."tenantId"
           AND d."channel" = 'IN_APP'
@@ -346,14 +340,41 @@ export class AccountUnreadService {
           AND n."purpose" = 'SERVICE'
           AND n."entityType" = 'record'
           AND n."entityId" = ${recordId}
+          AND (${tenantId} = '' OR n."tenantId" = ${tenantId})
+          -- Older clients send only recordId. A tenant-local ID can appear
+          -- in another linked professional's notices; never acknowledge
+          -- an ambiguous ID, even if a notice in one tenant is already read.
+          AND (${tenantId} <> '' OR NOT EXISTS (
+            SELECT 1
+            FROM "Notification" other
+            JOIN "NotificationDelivery" otherDelivery
+              ON otherDelivery."notificationId" = other."id"
+             AND otherDelivery."tenantId" = other."tenantId"
+             AND otherDelivery."channel" = 'IN_APP'
+            JOIN "AccountTenantLink" otherLink
+              ON otherLink."accountId" = ${accountId}
+             AND otherLink."tenantId" = other."tenantId"
+            WHERE ${notificationAccountOwner('other')} = ${accountId}
+              AND other."purpose" = 'SERVICE'
+              AND other."entityType" = 'record'
+              AND other."entityId" = ${recordId}
+              AND other."tenantId" <> n."tenantId"
+              AND other."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
+          ))
+          AND (${tenantId} <> '' OR NOT EXISTS (
+            SELECT 1 FROM "BusinessRecord" otherRecord
+            JOIN "AccountTenantLink" otherLink
+              ON otherLink."accountId" = ${accountId}
+             AND otherLink."tenantId" = otherRecord."tenantId"
+            WHERE otherRecord."recordId" = ${recordId}
+              AND otherRecord."tenantId" <> n."tenantId"
+          ))
           AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
           AND l."accountId" = ${accountId}
           AND l."tenantId" = n."tenantId"
-          AND c."accountId" = ${accountId}
-          AND c."type" = 'PHONE'
-          AND c."value" = d."recipientKey"
+          AND ${notificationAccountOwner('n')} = ${accountId}
       `;
     }
-    return { seen: updated, recordIds };
+    return { seen: updated, ...(tenantId ? { tenantId } : {}), recordIds };
   }
 }

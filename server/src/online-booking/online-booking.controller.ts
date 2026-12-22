@@ -276,8 +276,8 @@ export class OnlineBookingController {
   @UseGuards(AccountGuard)
   @Get(':tenantId/account/chat')
   async accountChat(@Param('tenantId') tenantId: string, @Req() request: AccountRequest) {
-    const context = await this.booking.accountTenantContactContext(tenantId, request.accountAuth!.accountId);
-    return this.communications.listThread(tenantId, context, 500);
+    await this.booking.accountTenantContactContext(tenantId,request.accountAuth!.accountId);
+    return this.communications.listThreadForAccount(tenantId,request.accountAuth!.accountId,500);
   }
 
   @UseGuards(AccountGuard)
@@ -301,7 +301,7 @@ export class OnlineBookingController {
       body: message,
       attachments,
       status: 'sent',
-    });
+    },{accountId:request.accountAuth!.accountId});
   }
 
   @UseGuards(AccountGuard, BookingPdnConsentGuard)

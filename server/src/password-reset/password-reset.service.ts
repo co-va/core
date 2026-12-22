@@ -1,5 +1,6 @@
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { hash } from 'bcryptjs';
+import { Prisma } from '@prisma/client';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
 import { TransactionalEmailService } from '../transactional-email/transactional-email.service';
@@ -67,30 +68,76 @@ export class PasswordResetService {
     return url.toString();
   }
 
-  private async issueTicket(subjectType: ResetSubjectType, subjectId: string) {
+  private async lockSubject(tx: Prisma.TransactionClient, subjectType: ResetSubjectType, subjectId: string) {
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${'password-reset:'+subjectType}), hashtext(${subjectId}))::text`;
+  }
+
+  private async stillVerified(tx: Prisma.TransactionClient, type: ResetSubjectType, subjectId: string, expectedEmail: string) {
+    // Verification is a migration-backed SQL column, not a Prisma model field.
+    const rows = type === 'PLATFORM'
+      ? await tx.$queryRaw<RecoveryRow[]>`SELECT "id","email","emailVerifiedAt" FROM "PlatformAccount" WHERE "id"=${subjectId} FOR SHARE`
+      : await tx.$queryRaw<RecoveryRow[]>`SELECT "id","email","emailVerifiedAt" FROM "Account" WHERE "id"=${subjectId} FOR SHARE`;
+    const current=rows[0];
+    return Boolean(current?.emailVerifiedAt && email(current.email) === expectedEmail);
+  }
+
+  private async issueTicket(subjectType: ResetSubjectType, subjectId: string, expectedEmail: string) {
     const token = randomBytes(32).toString('base64url');
     const tokenHash = sha256(token);
-    const expiresAt = new Date(Date.now() + RESET_TTL_MS);
+    const id = randomUUID();
 
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`
+    const {previous,expiresAt} = await this.prisma.$transaction(async (tx) => {
+      // Both first issuance and all later requests serialize by the same
+      // account identity, even when no ticket row exists yet.
+      await this.lockSubject(tx,subjectType,subjectId);
+      if (!await this.stillVerified(tx,subjectType,subjectId,expectedEmail))
+        throw new BadRequestException('Ссылка восстановления недействительна или истекла');
+      const expiresAt = new Date(Date.now() + RESET_TTL_MS);
+      const invalidated = await tx.$queryRaw<Array<{id:string;usedAt:Date}>>`
         UPDATE "PasswordResetTicket"
         SET "usedAt" = CURRENT_TIMESTAMP
         WHERE "subjectType" = ${subjectType}
           AND "subjectId" = ${subjectId}
-          AND "usedAt" IS NULL
+          AND "usedAt" IS NULL AND "expiresAt" > CURRENT_TIMESTAMP
+        RETURNING "id","usedAt"
       `;
       await tx.$executeRaw`
         INSERT INTO "PasswordResetTicket" ("id", "subjectType", "subjectId", "tokenHash", "expiresAt", "createdAt")
-        VALUES (${randomUUID()}, ${subjectType}, ${subjectId}, ${tokenHash}, ${expiresAt}, CURRENT_TIMESTAMP)
+        VALUES (${id}, ${subjectType}, ${subjectId}, ${tokenHash}, ${expiresAt}, CURRENT_TIMESTAMP)
       `;
       await tx.$executeRaw`
         DELETE FROM "PasswordResetTicket"
         WHERE "expiresAt" < CURRENT_TIMESTAMP - INTERVAL '7 days'
       `;
+      return {previous:invalidated,expiresAt};
     });
 
-    return { token, expiresAt };
+    return { id, token, expiresAt, previous };
+  }
+
+  private async restoreUnsentTicket(type: ResetSubjectType, subjectId: string, expectedEmail: string,
+    issued: {id:string; previous:Array<{id:string;usedAt:Date}>}) {
+    // Only a definite pre-SMTP configuration rejection calls this method.
+    // The failed new link was never disclosed. Never reactivate older links
+    // if a newer request or successful consume has already superseded it.
+    await this.prisma.$transaction(async tx => {
+      await this.lockSubject(tx,type,subjectId);
+      const rows=await tx.$queryRaw<Array<{usedAt:Date|null}>>`
+        SELECT "usedAt" FROM "PasswordResetTicket"
+        WHERE "id"=${issued.id} AND "subjectType"=${type} AND "subjectId"=${subjectId}
+      `;
+      if(!rows.length)return;
+      const restore=rows[0].usedAt==null&&await this.stillVerified(tx,type,subjectId,expectedEmail);
+      await tx.$executeRaw`
+        DELETE FROM "PasswordResetTicket"
+        WHERE "id"=${issued.id} AND "subjectType"=${type} AND "subjectId"=${subjectId}
+      `;
+      if(restore)for(const previous of issued.previous)await tx.$executeRaw`
+        UPDATE "PasswordResetTicket" SET "usedAt"=NULL
+        WHERE "id"=${previous.id} AND "subjectType"=${type} AND "subjectId"=${subjectId}
+          AND "usedAt"=${previous.usedAt} AND "expiresAt" > CURRENT_TIMESTAMP
+      `;
+    });
   }
 
   private async sendResetEmail(to: string, resetUrl: string) {
@@ -178,10 +225,13 @@ export class PasswordResetService {
     const deliveryEmail = email(account?.email);
     if (!account || !account.emailVerifiedAt || !deliveryEmail) return GENERIC_ACCEPTED;
 
+    let ticket: Awaited<ReturnType<PasswordResetService['issueTicket']>> | undefined;
     try {
-      const ticket = await this.issueTicket('PLATFORM', account.id);
+      ticket = await this.issueTicket('PLATFORM', account.id, deliveryEmail);
       await this.sendResetEmail(deliveryEmail, this.resetUrl('PLATFORM', ticket.token, text(rawSurface)));
     } catch (error) {
+      if(ticket&&error instanceof ServiceUnavailableException)
+        await this.restoreUnsentTicket('PLATFORM',account.id,deliveryEmail,ticket).catch(error=>this.logger.error('Password reset could not restore the prior ticket: '+(error instanceof Error?error.message:String(error))));
       const message = error instanceof Error ? error.message : String(error || '');
       this.logger.error(`Platform password reset delivery failed: ${message}`);
     }
@@ -193,10 +243,13 @@ export class PasswordResetService {
     const deliveryEmail = email(account?.email);
     if (!account || !account.emailVerifiedAt || !deliveryEmail) return GENERIC_ACCEPTED;
 
+    let ticket: Awaited<ReturnType<PasswordResetService['issueTicket']>> | undefined;
     try {
-      const ticket = await this.issueTicket('ACCOUNT', account.id);
+      ticket = await this.issueTicket('ACCOUNT', account.id, deliveryEmail);
       await this.sendResetEmail(deliveryEmail, this.resetUrl('ACCOUNT', ticket.token));
     } catch (error) {
+      if(ticket&&error instanceof ServiceUnavailableException)
+        await this.restoreUnsentTicket('ACCOUNT',account.id,deliveryEmail,ticket).catch(error=>this.logger.error('Password reset could not restore the prior ticket: '+(error instanceof Error?error.message:String(error))));
       const message = error instanceof Error ? error.message : String(error || '');
       this.logger.error(`Account password reset delivery failed: ${message}`);
     }
@@ -211,11 +264,22 @@ export class PasswordResetService {
     const tokenHash = sha256(token);
 
     return this.prisma.$transaction(async (tx) => {
+      const candidate = await tx.$queryRaw<Array<{subjectId:string}>>`
+        SELECT "subjectId" FROM "PasswordResetTicket"
+        WHERE "tokenHash"=${tokenHash} AND "subjectType"=${subjectType}
+          AND "usedAt" IS NULL AND "expiresAt">CURRENT_TIMESTAMP
+        LIMIT 1
+      `;
+      if(!candidate.length)throw new BadRequestException('Ссылка восстановления недействительна или истекла');
+      await this.lockSubject(tx,subjectType,candidate[0].subjectId);
+      // Re-read after the subject lock: another issuance/consume can have
+      // invalidated this token while we were waiting for the lock.
       const rows = await tx.$queryRaw<ResetTicketRow[]>`
         SELECT "id", "subjectType", "subjectId", "expiresAt", "usedAt"
         FROM "PasswordResetTicket"
         WHERE "tokenHash" = ${tokenHash}
           AND "subjectType" = ${subjectType}
+          AND "subjectId" = ${candidate[0].subjectId}
           AND "usedAt" IS NULL
           AND "expiresAt" > CURRENT_TIMESTAMP
         LIMIT 1

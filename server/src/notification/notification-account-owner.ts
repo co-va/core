@@ -1,0 +1,31 @@
+import { Prisma } from '@prisma/client';
+
+// Fixed internal SQL aliases, never caller supplied.
+export function notificationAccountOwner(alias: 'n'|'other') {
+  const tbl=alias==='n'?Prisma.raw('n'):Prisma.raw('other');
+  return Prisma.sql`COALESCE(${tbl}."accountId",notification_legacy_account_id(
+    ${tbl}."tenantId",${tbl}."id",${tbl}."personPhone",${tbl}."createdAt"))`;
+}
+
+// Preserve proven old ownership before an edit replaces the old contact row.
+export async function bindStableLegacyNotificationsInTx(tx: Prisma.TransactionClient, accountId:string, personPhone:string) {
+  if(!personPhone)return;
+  await tx.$executeRaw`
+    UPDATE "Notification" n SET "accountId"=${accountId}
+    WHERE n."accountId" IS NULL AND n."personPhone"=${personPhone}
+      AND notification_legacy_account_id(n."tenantId",n."id",n."personPhone",n."createdAt")=${accountId}
+  `;
+}
+
+/** A queued, not-yet-attempted delivery must not reference a deleted
+ * current appointment/payment. Existing sent history and the explicit
+ * booking.deleted event are historical facts, not active sources. */
+export function notificationSourceGone(alias:'n') {
+  const tbl=alias==='n'?Prisma.raw('n'):Prisma.raw('n');
+  return Prisma.sql`(
+    (${tbl}."entityType"='record' AND COALESCE(${tbl}."entityId",'')<>'' AND ${tbl}."type"<>'booking.deleted'
+      AND NOT EXISTS(SELECT 1 FROM "BusinessRecord" r WHERE r."tenantId"=${tbl}."tenantId" AND r."recordId"=${tbl}."entityId"))
+    OR (${tbl}."entityType"='finance-operation' AND COALESCE(${tbl}."entityId",'')<>''
+      AND NOT EXISTS(SELECT 1 FROM "FinanceOperation" f WHERE f."tenantId"=${tbl}."tenantId" AND f."operationId"=${tbl}."entityId"))
+  )`;
+}

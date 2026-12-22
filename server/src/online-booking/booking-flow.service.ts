@@ -380,34 +380,29 @@ export class BookingFlowService {
     };
     const recordSource = text(options.source) || 'online-booking';
 
-    const records = [] as JsonObject[];
+    const inputs: JsonObject[] = [];
     let cursor = slot.start;
-    try {
-      for (const item of prepared) {
-        const person = await this.resolvePerson(tenantId, item.participant);
-        const recordFrom = this.time.minutesToTime(cursor);
-        const recordTo = this.time.minutesToTime(cursor + item.duration);
-        if (!recordFrom || !recordTo) throw new BadRequestException('Не удалось определить время записи');
-        const record = await this.records.create(tenantId, {
-          date,
-          workplaceId: workplaceKey,
-          from: recordFrom,
-          to: recordTo,
-          person,
-          procedureIds: item.procedureIds,
-          source: recordSource,
-          sourceRequestId: `${bookingSessionId}:${item.participant.id}`,
-          createdBy,
-        }, undefined, { allowDirectWorkplaceLink: context.directWorkplaceAccess === true });
-        records.push(record);
-        cursor += item.duration;
-      }
-    } catch (error) {
-      for (const record of records.reverse()) {
-        await this.businessState.deleteRecord(tenantId, text(record?.id)).catch(() => null);
-      }
-      throw error;
+    for (const item of prepared) {
+      const person = await this.resolvePerson(tenantId, item.participant);
+      const recordFrom = this.time.minutesToTime(cursor);
+      const recordTo = this.time.minutesToTime(cursor + item.duration);
+      if (!recordFrom || !recordTo) throw new BadRequestException('Не удалось определить время записи');
+      inputs.push({
+        date,
+        workplaceId: workplaceKey,
+        from: recordFrom,
+        to: recordTo,
+        person,
+        procedureIds: item.procedureIds,
+        source: recordSource,
+        sourceRequestId: `${bookingSessionId}:${item.participant.id}`,
+        createdBy,
+      });
+      cursor += item.duration;
     }
+    const records = await this.records.createBookingGroup(tenantId, inputs, {
+      allowDirectWorkplaceLink: context.directWorkplaceAccess === true,
+    });
 
     return {
       bookingSessionId,

@@ -64,6 +64,9 @@ const YANDEX_DOMAINS = new Set(['yandex.ru', 'ya.ru', 'yandex.com', 'yandex.kz',
 const MAIL_DOMAINS = new Set(['mail.ru', 'inbox.ru', 'bk.ru', 'list.ru', 'internet.ru']);
 const GOOGLE_DOMAINS = new Set(['gmail.com', 'googlemail.com']);
 
+// The provider did not accept a message. Other errors may be ambiguous.
+export class ProfessionalEmailRejectedError extends ServiceUnavailableException {}
+
 @Injectable()
 export class ProfessionalEmailService {
   private readonly logger = new Logger(ProfessionalEmailService.name);
@@ -364,14 +367,21 @@ export class ProfessionalEmailService {
 
   async send(tenantId: string, input: { to: string; subject: string; html: string; text?: string; tag?: string }) {
     const row = await this.rowForTenant(tenantId);
-    if (!row || row.status !== 'active') throw new ServiceUnavailableException('Рабочая почта не подключена');
-    if (!this.configurationReady()) throw new ServiceUnavailableException('Связь с рабочей почтой временно недоступна');
+    if (!row || row.status !== 'active') throw new ProfessionalEmailRejectedError('Рабочая почта не подключена');
+    if (!this.configurationReady()) throw new ProfessionalEmailRejectedError('Связь с рабочей почтой временно недоступна');
     const to = canonicalEmail(input.to);
     if (!to) throw new BadRequestException('Некорректный Email получателя');
 
+    // Access-token/transport setup is before any SMTP message submission.
+    let transport: ReturnType<ProfessionalEmailService['yandexTransport']>;
     try {
-      const accessToken = await this.accessToken(row);
-      const result = await this.yandexTransport(row.email, accessToken).sendMail({
+      transport = this.yandexTransport(row.email, await this.accessToken(row));
+    } catch (error) {
+      this.logger.error(`Professional email connection failed for tenant ${tenantId}: ${errorMessage(error)}`);
+      throw new ProfessionalEmailRejectedError('Не удалось подключиться к рабочей почте');
+    }
+    try {
+      const result = await transport.sendMail({
         from: row.email,
         replyTo: row.email,
         to,
@@ -384,6 +394,11 @@ export class ProfessionalEmailService {
       return { provider: row.provider, messageId: result.messageId, fromEmail: row.email };
     } catch (error) {
       this.logger.error(`Professional email send failed for tenant ${tenantId}: ${errorMessage(error)}`);
+      const code=Number((error as {responseCode?:unknown})?.responseCode || 0);
+      // SMTP explicit negative completion is different from a lost connection
+      // after DATA (which could already be accepted on the server).
+      if (Number.isInteger(code) && code >= 400 && code < 600)
+        throw new ProfessionalEmailRejectedError('Почтовый сервис отклонил письмо');
       throw new ServiceUnavailableException('Не удалось отправить письмо через рабочую почту');
     }
   }

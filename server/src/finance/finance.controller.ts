@@ -168,7 +168,7 @@ export class FinanceController {
         date: refundFact.occurredAt.slice(0, 10),
       });
     }
-    return result;
+    return { ...result, refundOperationId: refundFact.operationId };
   }
 
   @Put('operations/:operationId')

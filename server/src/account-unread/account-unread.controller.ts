@@ -19,9 +19,9 @@ abstract class AccountUnreadRoutes {
 
   markServiceSeen(
     @Req() request: AccountRequest,
-    @Body() body: { recordIds?: unknown },
+    @Body() body: { recordIds?: unknown; tenantId?: unknown },
   ) {
-    return this.unread.markServiceRecordsSeen(request.accountAuth!.accountId, body?.recordIds);
+    return this.unread.markServiceRecordsSeen(request.accountAuth!.accountId, body?.recordIds, body?.tenantId);
   }
 }
 
@@ -73,7 +73,7 @@ export class AccountApiUnreadController extends AccountUnreadRoutes {
   @Post('service-unseen/seen')
   override markServiceSeen(
     @Req() request: AccountRequest,
-    @Body() body: { recordIds?: unknown },
+    @Body() body: { recordIds?: unknown; tenantId?: unknown },
   ) {
     return super.markServiceSeen(request, body);
   }
@@ -99,7 +99,7 @@ export class AccountUnreadController extends AccountUnreadRoutes {
   @Post('service-unseen/seen')
   override markServiceSeen(
     @Req() request: AccountRequest,
-    @Body() body: { recordIds?: unknown },
+    @Body() body: { recordIds?: unknown; tenantId?: unknown },
   ) {
     return super.markServiceSeen(request, body);
   }

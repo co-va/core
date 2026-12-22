@@ -198,6 +198,16 @@ export class AccountRuntimeController {
   }
 
   @UseGuards(AccountGuard)
+  @Post('contacts/:tenantId/record-quote')
+  quoteContactRecord(
+    @Param('tenantId') tenantId: string,
+    @Req() request: AccountRequest,
+    @Body() body: Record<string, any>,
+  ) {
+    return this.contactRecords.quote(tenantId, request.accountAuth!.accountId, body || {});
+  }
+
+  @UseGuards(AccountGuard)
   @Post('contacts/:tenantId/records')
   createContactRecord(
     @Param('tenantId') tenantId: string,

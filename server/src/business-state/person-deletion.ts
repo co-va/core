@@ -1,3 +1,4 @@
+import { lockTenantUEIInTx } from './uei-lock';
 import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { resolvePersonalAccountIdentity } from '../loyalty/personal-account-state';
@@ -22,6 +23,7 @@ const personOf = (value: unknown) => {
 export async function deletePersonChainInTx(
   tx: Db, tenantId: string, key: string, releaseStock: (recordId: string) => Promise<void>,
 ) {
+  await lockTenantUEIInTx(tx, tenantId);
   const person = await tx.person.findUnique({ where: { tenantId_key: { tenantId, key } } });
   if (!person) return { deleted: 0 };
   const tenant = { tenantId };
@@ -107,6 +109,13 @@ export async function deletePersonChainInTx(
       AND "entityId" IN (${Prisma.join(recordIds)})`;
   }
   if (accountIds.length) {
+    // The account IDs here exclude any still-linked retained person. Remove
+    // service history/future jobs for that exact account in this tenant only.
+    await tx.$executeRaw`DELETE FROM "Notification" n WHERE n."tenantId"=${tenantId}
+      AND COALESCE(n."accountId",notification_legacy_account_id(n."tenantId",n.id,n."personPhone",n."createdAt"))
+        IN (${Prisma.join(accountIds)})`;
+    await tx.$executeRaw`DELETE FROM "NotificationDelayedEventOutbox" WHERE "tenantId"=${tenantId}
+      AND "accountId" IN (${Prisma.join(accountIds)})`;
     await tx.bookingRequest.deleteMany({ where: { ...tenant, accountId: { in: accountIds }, importedRecordId: '' } });
     await tx.contactNotificationOptOut.deleteMany({ where: { ...tenant, accountId: { in: accountIds } } });
     await tx.accountTenantLink.deleteMany({ where: { ...tenant, accountId: { in: accountIds } } });

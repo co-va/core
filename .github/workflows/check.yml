@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-warehouse-fixture"
-          sha="264fe57298ec8015d35f5ab42df6759d1195ed8b"
+          sha="da88dfebaf8716d613e3b2350fb3a72ddf763158"
           git init -q "$fixture"
           git -C "$fixture" remote add origin https://github.com/co-va/professional.git
           git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
@@ -934,7 +934,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture="$RUNNER_TEMP/professional-db-smoke"
-          sha="264fe57298ec8015d35f5ab42df6759d1195ed8b"
+          sha="da88dfebaf8716d613e3b2350fb3a72ddf763158"
           git init -q "$fixture"
           git -C "$fixture" remote add origin https://github.com/co-va/professional.git
           git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
@@ -947,14 +947,30 @@ jobs:
           docker compose -f docker-compose.staging.yml stop backend
           export PROFESSIONAL_WAREHOUSE_ROOT="$fixture"
           export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
-          NOTIFICATION_DELIVERY_TEST=isolated-postgres node --test tests/notification-delivery-log-postgres.test.mjs
-          node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-inventory-positions.mjs
-          node server/scripts/check-inventory-unit-cost.mjs
-          node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-data-transfer.mjs
-          node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-deposit-excel.mjs
+          failures=0
+          run_case() {
+            echo "::group::Actual linked scenario: $*"
+            "$@" || failures=$((failures+1))
+            echo "::endgroup::"
+          }
+          run_case env NOTIFICATION_DELIVERY_TEST=isolated-postgres node --test tests/notification-delivery-log-postgres.test.mjs
+          run_case env BOOKING_QUOTE_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/account-contact-record-quote-postgres.test.mjs
+          run_case env RECORD_NOTIFICATION_CHAIN_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/record-notification-chain-postgres.test.mjs
+          run_case env RECORD_DELETE_CHAIN_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/record-delete-chain-postgres.test.mjs
+          run_case node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-inventory-positions.mjs
+          run_case node server/scripts/check-inventory-unit-cost.mjs
+          run_case node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-data-transfer.mjs
+          run_case node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-deposit-excel.mjs
+          run_case env ADMIN_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/admin-runtime-postgres.test.mjs
+          run_case env CALENDAR_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/account-calendar-postgres.test.mjs
+          run_case env TELEGRAM_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/external-notification-claim-postgres.test.mjs
+          run_case env UEI_PROFILE_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/uei-profile-postgres.test.mjs
+          run_case env PURCHASE_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/purchase-idempotency-postgres.test.mjs
+          run_case env PASSWORD_RECOVERY_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/password-recovery-postgres.test.mjs
+          run_case node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/deposit-assignment-storage.test.mjs
           docker compose -f docker-compose.staging.yml up -d backend
           for attempt in $(seq 1 60); do
-            if curl -fsS http://localhost:3000/health >/dev/null 2>&1; then exit 0; fi
+            if curl -fsS http://localhost:3000/health >/dev/null 2>&1; then test "$failures" -eq 0; exit 0; fi
             sleep 2
           done
           exit 1

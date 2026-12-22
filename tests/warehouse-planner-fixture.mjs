@@ -29,7 +29,7 @@ export async function installProfessionalPlannerFixture(){
     let response, code;
     const headers=new Headers(),res={
       setHeader:(key,value)=>headers.set(key,value),
-      writeHead:(status,options)=>{code=status;for(const [k,v] of Object.entries(options))headers.set(k,v);return res;},
+      writeHead:(status,options)=>{code=status;for(const [k,v] of Object.entries(options??{}))headers.set(k,v);return res;},
       end:(value)=>{response=new Response(value,{status:code,headers});},
     };
     assert.ok(await parser(req,res)||await general(req,res)||await finance(req,res)||await recordStock(req,res),'No Professional handler for '+url);

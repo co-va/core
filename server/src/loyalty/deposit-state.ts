@@ -57,7 +57,7 @@ export function depositPersonKey(value: unknown) {
   return text(person.key ?? person.personKey ?? person.id);
 }
 
-function normalizedDepositAllocations(values: unknown) {
+export function normalizedDepositAllocations(values: unknown) {
   return (Array.isArray(values) ? values : [])
     .map((value) => {
       const row = objectValue(value);

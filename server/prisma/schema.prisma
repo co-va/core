@@ -1380,6 +1380,7 @@ model InventoryMovement {
   movementId         String
   kind               String
   orderReturnSequence Int?
+  transferCommandSignature String?
   status             String   @default("completed")
   sourceType         String   @default("")
   sourceId           String   @default("")
