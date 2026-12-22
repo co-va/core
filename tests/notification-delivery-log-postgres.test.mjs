@@ -37,13 +37,13 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
       const account = await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
       accountIds.push(account.id);
       await db.membership.create({data:{tenantId:t.id,platformAccountId:account.id,role:'OWNER'}});
-      await db.person.create({data:{tenantId:t.id,key:'client',data:{name:label,phone:'+7 (999) 555-01-02'}}});
+      await db.person.create({data:{tenantId:t.id,key:'client',data:{name:label,phones:['+7 (999) 555-01-01','8 (999) 555-01-02']}}});
       const n = randomUUID();
       await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title") VALUES
         (${n},${t.id},'79995550102','booking.reminder','SERVICE','Напоминание о записи')`;
       await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","sentAt","deliveredAt","error") VALUES
         (${randomUUID()},${t.id},${n},${channel},${address},${status},${time},${time},NULL,'')`;
-      return {id:t.id, accountId:account.id};
+      return {id:t.id, accountId:account.id, notificationId:n};
     };
     const time = new Date('2026-12-21T11:24:00.193Z');
     const own = await seed('Вера','sent','PUSH','https://push.invalid/secret',time);
@@ -67,6 +67,26 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
     assert.equal(b.items[0].status,'sent');
     assert.equal(b.items[0].deliveredAt,null);
     assert.equal(b.items[0].recipientName,'Вера');
+    assert.equal(b.items[0].recipientResolved,true);
+    assert.equal(b.items[0].recipientPhone,'••• 0102');
+    assert.equal(b.items[0].recipientContact,'+79995550102');
+    const exactPhone = await (await fetch(url+'?q='+encodeURIComponent('+7 (999) 555-01-02')+'&status=sent',{headers})).json();
+    assert.equal(exactPhone.items[0].recipientName,'Вера');
+    const dbDuplicate = await db.person.create({data:{tenantId:own.id,key:'duplicate',data:{name:'Другой клиент',phones:['+79995550102']}}});
+    const ambiguous = await (await fetch(url+'?status=sent',{headers})).json();
+    assert.equal(ambiguous.items[0].recipientName,'••• 0102');
+    assert.equal(ambiguous.items[0].recipientResolved,false);
+    await db.ueiState.create({data:{tenantId:own.id,data:{relations:{'person:client':'A001','person:duplicate':'A001'},entities:{A001:{owner:{type:'person',id:'client'},members:['person:client','person:duplicate']}}}}});
+    await db.$executeRaw`UPDATE "Notification" SET "uei"='A001' WHERE "tenantId"=${own.id}`;
+    const linked = await (await fetch(url+'?status=sent',{headers})).json();
+    assert.equal(linked.items[0].recipientName,'Вера');
+    assert.equal(linked.items[0].recipientResolved,true);
+    assert.equal(linked.items[0].recipientCode,'A001');
+    const byCode=await (await fetch(url+'?q=A001&status=sent',{headers})).json();
+    assert.equal(byCode.items[0].recipientName,'Вера');
+    await db.$executeRaw`UPDATE "Notification" SET "uei"='' WHERE "tenantId"=${own.id}`;
+    await db.ueiState.delete({where:{tenantId:own.id}});
+    await db.person.delete({where:{id:dbDuplicate.id}});
     assert.equal(b.nextCursor,null);
     assert.doesNotMatch(JSON.stringify(b),/secret|Чужая карточка|unrelated/);
     assert.deepEqual((await (await fetch(url+'?status=delivered',{headers})).json()).items,[]);
@@ -88,6 +108,12 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
     assert.equal(pending.items[0].recipientName,'Вера');
     assert.equal(pending.items[0].sentAt,null);
     assert.equal(new Date(pending.items[0].scheduledAt).getTime(),later.getTime());
+    await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","sentAt","error") VALUES
+      (${randomUUID()},${own.id},${own.notificationId},'EMAIL','daria@example.invalid','sent',${time},${time},'')`;
+    const email = await (await fetch(url+'?q='+encodeURIComponent('daria@'),{headers})).json();
+    assert.equal(email.items.length,1);
+    assert.equal(email.items[0].recipientContact,'daria@example.invalid');
+    assert.doesNotMatch(JSON.stringify(email),/unrelated|secret/);
     const nonexistent = await fetch(url+'?cursor=garbage',{headers});
     assert.equal(nonexistent.status,400);
   } finally {
