@@ -41,7 +41,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
  providers:[JwtGuard,AccountGuard,
   {provide:PrismaService,useValue:db},{provide:Access,useValue:access},{provide:Finance,useValue:finance},{provide:Time,useValue:time},
   {provide:Business,useValue:business},{provide:Payment,useValue:payments},{provide:Log,useValue:log},{provide:Notification,useValue:notifications},
-  {provide:EventNotification,useValue:events},{provide:get('notification/professional-service-notice.service','ProfessionalServiceNoticeService'),useValue:ownerNotices},
+  {provide:EventNotification,useValue:events},{provide:get('tenant-document-archive/consent-policy.service','ConsentPolicyService'),useValue:consent},{provide:get('notification/professional-service-notice.service','ProfessionalServiceNoticeService'),useValue:ownerNotices},
   ...[['event/event.service','EventService'],['note/note.service','NoteService'],['profile/profile.service','ProfileService'],
        ['online-booking/online-booking.service','OnlineBookingService'],['account/account-record.service','AccountRecordService'],
        ['document-registry/account-document.service','AccountDocumentService'],['communication/communication.service','CommunicationService'],

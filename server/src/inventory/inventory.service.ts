@@ -2522,14 +2522,53 @@ export class InventoryService {
   async transferStock(tenantId: string, body: unknown) {
     const source=objectValue(body),from=text(source.fromLocationId)||PRIMARY_STORAGE,to=text(source.toLocationId)||PRIMARY_STORAGE;
     const movementId=text(source.transferId)||randomUUID(),clock=new Date().toISOString();
+    const requested=Array.isArray(source.lines)?source.lines.map(objectValue):[];
+    const normalizedDate=source.occurredAt?new Date(String(source.occurredAt)):null;
+    const signature=createHash('sha256').update(JSON.stringify([
+      from,to,normalizedDate&&Number.isFinite(normalizedDate.getTime())?normalizedDate.toISOString():text(source.occurredAt)||null,text(source.note),
+      requested.map(row=>{
+        const measurement=row.measurement==null?null:objectValue(row.measurement);
+        const full=row.fullBalance===true;
+        return [text(row.itemId),full,full?null:numberValue(measurement?row.expectedStockQuantity:row.quantity,NaN),
+          text(row.unit),measurement?[numberValue(measurement.count,NaN),measurement.grossWeight==null?null:numberValue(measurement.grossWeight,NaN)]:null];
+      }).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))),
+    ])).digest('hex');
     await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext('inventory-storage'))) AS guard`;
-      const existing=await tx.inventoryMovement.findFirst({where:{tenantId,movementId}});
+      const existing=await tx.inventoryMovement.findFirst({where:{tenantId,movementId},include:{lines:{include:{item:true}}}});
       if(existing){
-        if(existing.kind==='TRANSFER')return;
-        throw new BadRequestException('Идентификатор движения уже используется.');
+        const mismatch=()=>new ConflictException('Перемещение уже сохранено с другими данными. Обновите склад.');
+        if(existing.kind!=='TRANSFER'||existing.sourceType!=='inventory-storage-transfer')throw mismatch();
+        if(existing.transferCommandSignature){
+          if(existing.transferCommandSignature!==signature)throw mismatch();
+          return;
+        }
+        // Older transfers have no command signature. Confirm only a provable
+        // ordinary persisted movement, never guess a prior full-balance claim.
+        const outgoing=existing.lines.filter((row:AnyRecord)=>row.direction==='OUT');
+        const incoming=existing.lines.filter((row:AnyRecord)=>row.direction==='IN');
+        if(!outgoing.length||outgoing.length!==incoming.length||requested.some(row=>row.fullBalance===true)
+          ||outgoing.some((row:AnyRecord)=>row.storageLocationId!==from)||incoming.some((row:AnyRecord)=>row.storageLocationId!==to)
+          ||text(existing.note)!==text(source.note))throw mismatch();
+        const matchFacts=outgoing.every((row:AnyRecord)=>incoming.some((other:AnyRecord)=>
+          other.inventoryItemId===row.inventoryItemId&&Number(other.quantity)===Number(row.quantity)
+          &&(row.containerDelta==null?other.containerDelta==null:Number(other.containerDelta)===-Number(row.containerDelta))));
+        if(!matchFacts)throw mismatch();
+        let plan;
+        try{
+          plan=await planProfessionalPurchaseOrder('transfer',{
+            source:{fromLocationId:from,toLocationId:to,lines:requested,occurredAt:source.occurredAt,note:source.note},
+            clock:existing.occurredAt.toISOString(),items:outgoing.map((row:AnyRecord)=>row.item),
+            balances:outgoing.map((row:AnyRecord)=>({itemId:row.item.itemId,direction:'IN',quantity:row.quantity,
+              containerDelta:row.containerDelta==null?0:-Number(row.containerDelta)})),
+          });
+        }catch{throw mismatch();}
+        if(plan.from!==from||plan.to!==to||new Date(String(plan.occurredAt)).getTime()!==existing.occurredAt.getTime()
+          ||text(plan.note)!==text(existing.note)||!Array.isArray(plan.lines)||plan.lines.length!==outgoing.length
+          ||!plan.lines.every((row:AnyRecord)=>outgoing.some((old:AnyRecord)=>row.itemId===old.item.itemId
+            &&Number(row.quantity)===Number(old.quantity)&&(row.containers===null?old.containerDelta==null:row.containers===-Number(old.containerDelta)))))throw mismatch();
+        return;
       }
-      const requested=Array.isArray(source.lines)?source.lines.map(objectValue):[];
       if(requested.length>500)throw new BadRequestException('За один раз можно выбрать не более 500 позиций.');
       const ids=[...new Set<string>(requested.map((row:AnyRecord)=>text(row.itemId)).filter(Boolean))].sort();
       const items=ids.length?await tx.inventoryItem.findMany({where:{tenantId,itemId:{in:ids},archivedAt:null},
@@ -2562,7 +2601,7 @@ export class InventoryService {
       await this.assertStorageLocations(tx,tenantId,[from,to]);
       const movement=await tx.inventoryMovement.create({data:{
         tenantId,movementId,kind:'TRANSFER',status:'completed',sourceType:'inventory-storage-transfer',sourceId:movementId,
-        note:text(plan.note),occurredAt,
+        note:text(plan.note),occurredAt,transferCommandSignature:signature,
       }});
       let position=0;
       for(const row of plan.lines)for(const [direction,locationId] of [['OUT',from],['IN',to]] as const){

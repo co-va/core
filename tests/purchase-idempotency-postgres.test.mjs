@@ -21,6 +21,17 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     await db.businessAuxiliaryState.create({data:{tenantId:tid,data:{wallets:[{id:'cash',name:'Касса'},{id:'bank',name:'Банк'}]}}});
     await db.inventoryStorageLocation.create({data:{tenantId:tid,locationId:'secondary',name:'Второй склад'}});
     await inventory.createItem(tid,{itemId:'ITEM',manufacturer:'FIXTURE',name:'Isolated item',unit:'шт.',packageQuantity:1,referencePrice:100});
+    const itemInternal=(await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId:tid,itemId:'ITEM'}}})).id;
+    const stock=async()=>{
+      const rows=await db.inventoryMovementLine.findMany({where:{tenantId:tid,inventoryItemId:itemInternal}});
+      const b=new Map([['primary',0],['secondary',0]]);
+      for(const row of rows)b.set(row.storageLocationId,(b.get(row.storageLocationId)||0)+(row.direction==='OUT'?-1:1)*Number(row.quantity));
+      const snap=(await inventory.snapshot(tid)).items.find(x=>x.itemId==='ITEM');
+      assert.equal(snap.balance,[...b.values()].reduce((a,v)=>a+v,0));
+      for(const [locationId,balance] of b)assert.equal(snap.locationBalances.find(x=>x.locationId===locationId)?.balance??0,balance);
+      return [...b.values()];
+    };
+    assert.deepEqual(await stock(),[0,0]);
     const create=async note=>{
       await inventory.createPurchaseOrder(tid,{supplier:'Fixture supplier',note,lines:[{itemId:'ITEM',packages:3,packPrice:100}]});
       const order=await db.inventoryPurchaseOrder.findFirst({where:{tenantId:tid,note},include:{lines:true}});
@@ -43,6 +54,7 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     const receiptCommand={receivedAt,storageLocationId:'primary',financeOperationId:paid.financeOperationId};
     const firstReceipt=await inventory.receivePurchaseOrder(tid,order.orderId,receiptCommand);
     const received=await getOrder(order.orderId);assert.equal(received.status,'received');
+    assert.deepEqual(await stock(),[3,0]);
     assert.deepEqual(firstReceipt.receipt,{orderId:order.orderId,stage:null,receivedAt,movementId:received.receiptMovementId,applied:true});
     const receiptOrder=firstReceipt.orders.find(row=>row.orderId===order.orderId);
     assert.equal(receiptOrder.receiptDetails,null);assert.ok(receiptOrder.receiptCommandSignature);
@@ -80,6 +92,7 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     const movement=await db.inventoryMovement.findUnique({where:{tenantId_movementId:{tenantId:tid,movementId:claim.movementId}},include:{lines:true}});
     assert.equal(movement.lines.length,1);assert.equal(Number(movement.lines[0].quantity),1);
     assert.equal(movement.lines[0].storageLocationId,'primary');
+    assert.deepEqual(await stock(),[2,0]);
 
     const refund={settlementId:'same-refund',walletId:'cash',walletName:'Касса',amount:25,occurredAt:'2026-01-05T10:00:00.000Z'};
     await inventory.refundSupplierClaim(tid,claim.claimId,refund);
@@ -118,6 +131,7 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     await conflicts(()=>inventory.returnPurchaseOrderToSupplier(tid,staged.orderId,{...stageReturn,stage:1}));
     await conflicts(()=>inventory.returnPurchaseOrderToSupplier(tid,staged.orderId,{...stageReturn,receiptMovementId:received.receiptMovementId}));
     assert.equal(await db.inventorySupplierClaim.count({where:{tenantId:tid,orderId:staged.orderId}}),1);
+    assert.deepEqual(await stock(),[4,0]);
     await conflicts(()=>inventory.refundSupplierClaim(tid,stagedDone.supplierReturn.claimIds[0],refund));
     // Historical callers without allocations must still match their actual sole wallet.
     const legacy=await create('legacy');
@@ -127,6 +141,44 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     await conflicts(()=>inventory.payPurchaseOrder(tid,legacy.orderId,{...legacyPay,walletId:'bank',walletName:'Банк'}));
     await conflicts(()=>inventory.payPurchaseOrder(tid,legacy.orderId,{...legacyPay,paidAt:returnedAt}));
     assert.equal(await paymentCount(legacy.orderId),1);
+    assert.deepEqual(await stock(),[4,0]);
+    // Follow the same received/returned item from supplier facts through
+    // observed stocktake, physical transfer, write-off and second count.
+    // The payment and return ledger must not change with these movements.
+    const allLedger=await db.financeOperation.findMany({where:{tenantId:tid},include:{ledgerEntries:true},orderBy:{operationId:'asc'}});
+    const ledgerFacts=rows=>JSON.stringify(rows.map(o=>[o.operationId,o.kind,o.sourceId,o.ledgerEntries.map(e=>[e.entryId,e.walletId,e.direction,String(e.amount)]).sort()]));
+    const count=async(movementId,locationId,expected,actual)=>{
+      await inventory.createMovement(tid,{movementId,kind:'ADJUSTMENT',sourceType:'inventory-count',occurredAt:new Date().toISOString(),
+        lines:[{itemId:'ITEM',storageLocationId:locationId,direction:actual>=expected?'IN':'OUT',expectedQuantity:expected,actualQuantity:actual,quantity:Math.abs(actual-expected)}]});
+    };
+    await count('observed-six','primary',4,6);assert.deepEqual(await stock(),[6,0]);
+    await assert.rejects(()=>count('stale-six','primary',4,6),/изменил/i);
+    assert.deepEqual(await stock(),[6,0]);
+    const transfer={transferId:'exact-transfer',fromLocationId:'primary',toLocationId:'secondary',occurredAt:new Date().toISOString(),note:'Exact move',lines:[{itemId:'ITEM',quantity:2,unit:'шт.'}]};
+    await inventory.transferStock(tid,transfer);
+    assert.deepEqual(await stock(),[4,2]);
+    await inventory.transferStock(tid,transfer);assert.deepEqual(await stock(),[4,2]);
+    for(const changed of [{...transfer,lines:[{...transfer.lines[0],quantity:1}]},{...transfer,toLocationId:'primary'},{...transfer,note:'Different'},{...transfer,occurredAt:'2026-01-05T11:00:00.000Z'}])
+      await conflicts(()=>inventory.transferStock(tid,changed));
+    assert.deepEqual(await stock(),[4,2]);
+    assert.equal(await db.inventoryMovement.count({where:{tenantId:tid,movementId:transfer.transferId}}),1);
+    const savedTransfer=await db.inventoryMovement.findUnique({where:{tenantId_movementId:{tenantId:tid,movementId:transfer.transferId}}});
+    assert.ok(savedTransfer.transferCommandSignature);
+    // Existing legacy transfer may confirm its exact persisted ordinary facts;
+    // changed or ambiguous full-balance requests cannot manufacture a new move.
+    await db.inventoryMovement.update({where:{id:savedTransfer.id},data:{transferCommandSignature:null}});
+    await inventory.transferStock(tid,transfer);assert.deepEqual(await stock(),[4,2]);
+    await conflicts(()=>inventory.transferStock(tid,{...transfer,lines:[{...transfer.lines[0],quantity:1}]}));
+    await conflicts(()=>inventory.transferStock(tid,{...transfer,lines:[{itemId:'ITEM',fullBalance:true}]}));
+    assert.equal(await db.inventoryMovement.count({where:{tenantId:tid,movementId:transfer.transferId}}),1);
+    // New observed count at the destination and an explicit stock write-off,
+    // preserving the source stock and the exact purchasing money.
+    await count('observed-secondary','secondary',2,1);assert.deepEqual(await stock(),[4,1]);
+    await inventory.createMovement(tid,{movementId:'manual-writeoff',kind:'WRITE_OFF',sourceType:'inventory-manual',occurredAt:new Date().toISOString(),
+      lines:[{itemId:'ITEM',storageLocationId:'secondary',direction:'OUT',quantity:1}]});
+    assert.deepEqual(await stock(),[4,0]);
+    assert.equal(ledgerFacts(await db.financeOperation.findMany({where:{tenantId:tid},include:{ledgerEntries:true},orderBy:{operationId:'asc'}})),ledgerFacts(allLedger));
+    console.log('PASS actual supplier payment/receipt/return/refund → stocktake → exact location transfer/retry → recount/write-off → final stock and unchanged finance');
     console.log('PASS: PostgreSQL exact stage/unscoped purchase payment, receipt date/location/discrepancy and legacy facts, return location/packages/reason/stage identity and supplier wallet refund retries');
   }finally{
     await db.tenant.deleteMany({where:{id:tid}});
