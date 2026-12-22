@@ -13,6 +13,8 @@ import { TimeService } from '../time/time.service';
 import { InventoryService } from '../inventory/inventory.service';
 
 type JsonObject = Record<string, any>;
+type RecordCreatePlan = { record: JsonObject; event: JsonObject; settlement: JsonObject; position?: number;
+  createHistory: boolean; publicBooking: boolean; historicalOwnerEntry: boolean };
 
 function objectValue(value: unknown): JsonObject {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as JsonObject : {};
@@ -149,25 +151,32 @@ export class RecordService {
     return this.finance.calculateSettlement(items, await this.pricePercent(tenantId, person, loyaltyProgram, visitDate));
   }
 
+  private async lockBookingSchedule(tx: Prisma.TransactionClient, tenantId: string, workplaceId: string, date: string) {
+    // All ordinary record writers for a workplace/day share one transaction
+    // lock. Recheck availability after acquiring it, not just before saving.
+    await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${'booking:'+workplaceId+':'+date}))::text`;
+  }
+
   private async validateAvailability(
     tenantId: string,
     { date, workplaceId, from, to }: { date: string; workplaceId: string; from: string; to: string },
     { excludeRecordId = '', excludeRequestId = '', publicBooking = false } = {},
+    db: PrismaService | Prisma.TransactionClient = this.prisma,
   ) {
-    const operationalRow = await this.prisma.businessOperationalState.findUnique({ where: { tenantId } });
+    const operationalRow = await db.businessOperationalState.findUnique({ where: { tenantId } });
     const operational = objectValue(operationalRow?.data);
     const day = arrayValue(operational.days)
       .find((item) => text(item?.workplaceId) === workplaceId && dateValue(item?.date) === date);
     if (!day) throw new ConflictException('Эта дата больше не доступна');
 
-    const workplace = await this.prisma.workplace.findUnique({ where: { tenantId_key: { tenantId, key: workplaceId } } });
+    const workplace = await db.workplace.findUnique({ where: { tenantId_key: { tenantId, key: workplaceId } } });
     const planFrom = text(day?.from) || text(workplace?.from);
     const planTo = text(day?.to) || text(workplace?.to);
 
     const [records, events, pending, calendarEvents] = await Promise.all([
-      this.prisma.record.findMany({ where: { tenantId } }),
-      this.prisma.recordEvent.findMany({ where: { tenantId } }),
-      this.prisma.bookingRequest.findMany({
+      db.record.findMany({ where: { tenantId } }),
+      db.recordEvent.findMany({ where: { tenantId } }),
+      db.bookingRequest.findMany({
         where: {
           tenantId,
           workplaceKey: workplaceId,
@@ -177,7 +186,7 @@ export class RecordService {
         },
         select: { id: true, from: true, to: true },
       }),
-      publicBooking ? this.prisma.event.findMany({ where: { tenantId, workplaceId, date },
+      publicBooking ? db.event.findMany({ where: { tenantId, workplaceId, date },
         select: { id: true, from: true, to: true } }) : Promise.resolve([]),
     ]);
     const cancelled = new Set(events
@@ -215,17 +224,17 @@ export class RecordService {
     }
   }
 
-  async create(tenantId: string, input: JsonObject, position?: number,
-    { createHistory = true, allowDirectWorkplaceLink = false } = {}) {
+  private async prepareCreate(tenantId: string, input: JsonObject, position?: number,
+    { createHistory = true, allowDirectWorkplaceLink = false } = {}): Promise<{ existing: JsonObject | null; plan: RecordCreatePlan | null }> {
     const id = text(input.id) || randomUUID();
     const sourceRequestId = text(input.sourceRequestId);
     if (sourceRequestId) {
       const existingRows = await this.prisma.record.findMany({ where: { tenantId } });
       const existing = existingRows.find((row) => text(objectValue(row.data).sourceRequestId) === sourceRequestId);
-      if (existing) return objectValue(existing.data);
+      if (existing) return { existing: objectValue(existing.data), plan: null };
     }
     const existingId = await this.prisma.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: id } } });
-    if (existingId) return objectValue(existingId.data);
+    if (existingId) return { existing: objectValue(existingId.data), plan: null };
 
     const date = dateValue(input.date);
     const workplaceId = text(input.workplaceId);
@@ -313,21 +322,58 @@ export class RecordService {
       payload: { appointment: this.appointment(record) },
     };
 
-    const resolvedPosition = Number.isInteger(position)
-      ? Number(position)
-      : (await this.prisma.record.count({ where: { tenantId } }));
-    await this.prisma.$transaction(async tx => {
-      // Stock and Record must commit together, never independently.
-      await this.inventory.syncRecordSalesInTx(tx, tenantId, id, products, {
-        personKey: text(person.key), workplaceKey: workplaceId,
-      });
-      await tx.record.create({ data: { tenantId, recordId: id, position: resolvedPosition, data: json(record) } });
-      if (createHistory) await tx.recordEvent.create({
-        data: { tenantId, eventId: event.id, recordId: id, position: 0, data: json(event) },
-      });
-      await this.finance.persistPreparedRecordSettlement(tx, tenantId, id, preparedSettlement);
+    return { existing: null, plan: { record, event, settlement: preparedSettlement,
+      position, createHistory, publicBooking, historicalOwnerEntry } };
+  }
+
+  private async persistCreate(tx: Prisma.TransactionClient, tenantId: string, plan: RecordCreatePlan) {
+    const { record, event, settlement, createHistory, publicBooking, historicalOwnerEntry } = plan;
+    const { id, date, workplaceId, from, to, sourceRequestId, person, products } = record;
+    if (!historicalOwnerEntry) await this.lockBookingSchedule(tx, tenantId, workplaceId, date);
+    // Duplicate request IDs retain existing idempotence even if two requests
+    // arrived before the first transaction committed.
+    if (sourceRequestId) {
+      const existingRows = await tx.record.findMany({ where: { tenantId } });
+      const existing = existingRows.find(row => text(objectValue(row.data).sourceRequestId) === sourceRequestId);
+      if (existing) return objectValue(existing.data);
+    }
+    const existingId = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: id } } });
+    if (existingId) return objectValue(existingId.data);
+    if (!historicalOwnerEntry) {
+      await this.validateAvailability(tenantId, { date, workplaceId, from, to }, { excludeRequestId: sourceRequestId, publicBooking }, tx);
+    }
+    const resolvedPosition = Number.isInteger(plan.position)
+      ? Number(plan.position) : (await tx.record.count({ where: { tenantId } }));
+    await this.inventory.syncRecordSalesInTx(tx, tenantId, id, products, {
+      personKey: text(person?.key), workplaceKey: workplaceId,
     });
+    await tx.record.create({ data: { tenantId, recordId: id, position: resolvedPosition, data: json(record) } });
+    if (createHistory) await tx.recordEvent.create({
+      data: { tenantId, eventId: event.id, recordId: id, position: 0, data: json(event) },
+    });
+    await this.finance.persistPreparedRecordSettlement(tx, tenantId, id, settlement);
     return record;
+  }
+
+  async create(tenantId: string, input: JsonObject, position?: number,
+    options: { createHistory?: boolean; allowDirectWorkplaceLink?: boolean } = {}) {
+    const prepared = await this.prepareCreate(tenantId, input, position, options);
+    if (!prepared.plan) return prepared.existing!;
+    const plan = prepared.plan;
+    return this.prisma.$transaction(tx => this.persistCreate(tx, tenantId, plan));
+  }
+
+  async createBookingGroup(tenantId: string, inputs: JsonObject[], options: { allowDirectWorkplaceLink?: boolean }) {
+    // Resolve every participant's authoritative price before the transaction;
+    // persistence for the entire booking succeeds or rolls back as one unit.
+    const prepared: Array<{ existing: JsonObject | null; plan: RecordCreatePlan | null }> = [];
+    for (const input of inputs) prepared.push(await this.prepareCreate(tenantId, input, undefined, options));
+    return this.prisma.$transaction(async tx => {
+      const records = [];
+      for (const item of prepared)
+        records.push(item.plan ? await this.persistCreate(tx, tenantId, item.plan) : item.existing!);
+      return records;
+    });
   }
 
   // Historical input stays inside the Record owner, without current availability,
@@ -777,9 +823,9 @@ export class RecordService {
       || workplaceChanged
       || text(current.from) !== from
       || text(current.to) !== to;
+    const publicBooking = ['online-booking', 'account-journal'].includes(text(current.source));
+    const historicalOwnerEntry = !publicBooking && date < new Date().toISOString().slice(0, 10);
     if (scheduleChanged) {
-      const publicBooking = ['online-booking', 'account-journal'].includes(text(current.source));
-      const historicalOwnerEntry = !publicBooking && date < new Date().toISOString().slice(0, 10);
       if (!historicalOwnerEntry) {
         await this.validateAvailability(tenantId, {
           date,
@@ -853,6 +899,10 @@ export class RecordService {
     };
 
     await this.prisma.$transaction(async tx => {
+      if (scheduleChanged && !historicalOwnerEntry) {
+        await this.lockBookingSchedule(tx, tenantId, incomingWorkplaceId, date);
+        await this.validateAvailability(tenantId, { date, workplaceId: incomingWorkplaceId, from, to }, { excludeRecordId: id, publicBooking }, tx);
+      }
       await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId" = ${tenantId} AND "recordId" = ${id} FOR UPDATE`;
       const latest = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: id } } });
       const saved = objectValue(latest?.data);

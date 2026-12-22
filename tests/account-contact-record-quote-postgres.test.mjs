@@ -25,18 +25,21 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
   const records=new (service('record/record.service','RecordService'))(db,time,finance,procedures,inventory);
   const business=new (service('business-state/business-state.service','BusinessStateService'))(db,records,procedures);
   const identity=new (service('online-booking/person-identity.service','PersonIdentityService'))(business,db);
-  const notice={createEventForTenantOwner:async()=>{},createEventForPerson:async()=>{}};
+  const bookingNotices=[];
+  const notice={createEventForTenantOwner:async(_t,event)=>bookingNotices.push(event),createEventForPerson:async(_t,_p,event)=>bookingNotices.push(event)};
   const consent=new (service('tenant-document-archive/consent-policy.service','ConsentPolicyService'))(
     {get:async()=>({data:{documents:[{id:'pdn-consent',version:1,personConsent:true,required:true}],history:[]}})},db,business);
-  const accountRecords=new AccountRecordService({}, {}, notice,db,consent);
+  const OnlineBookingService=service('online-booking/online-booking.service','OnlineBookingService');
+  const online=new OnlineBookingService(db,{}, {},business,{publicDocuments:async()=>[]},consent,{},identity,time,records,procedures,access);
+  const BookingFlowService=service('online-booking/booking-flow.service','BookingFlowService');
+  const flow=new BookingFlowService(online,business,consent,records,procedures,time,access);
+  const accountRecords=new AccountRecordService(online,flow,notice,db,consent);
   const contact=new AccountContactRecordService(accountRecords,notice,db,records,procedures,time,access,identity);
   const refundNotices=[];
   const payment=new (service('finance/payment-settlement.service','PaymentSettlementService'))(db,finance,inventory);
   const refundController=new (service('finance/finance.controller','FinanceController'))(finance,payment,
     {createEventForPerson:async(_tenant,_person,event)=>{refundNotices.push(event)}},db);
   const {Module,ServiceUnavailableException}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
-  const OnlineBookingService=service('online-booking/online-booking.service','OnlineBookingService');
-  const online=new OnlineBookingService(db,{}, {},business,{},consent,{},identity,time,records,procedures,access);
   class FixtureApp {}
   Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountRuntimeController],providers:[
     AccountGuard,{provide:PrismaService,useValue:db},{provide:AccountRecordService,useValue:accountRecords},
@@ -52,23 +55,26 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
     await api.listen(0,'127.0.0.1');
     const jwt=api.get(JwtService);
     const date=new Date(Date.now()+7*86400000).toISOString().slice(0,10);
+    const collisionDate=new Date(Date.now()+8*86400000).toISOString().slice(0,10);
+    const jointDate=new Date(Date.now()+9*86400000).toISOString().slice(0,10);
     tenant=await db.tenant.create({data:{name:'Isolated quote '+randomUUID()}});
     const tenantId=tenant.id;
     await db.tenantAccess.create({data:{tenantId,status:'ACTIVE',commercialMode:'LIVE'}});
     platform=await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
     const profile=await db.profile.create({data:{tenantId,platformAccountId:platform.id,name:'Fixture',phones:[],emails:[],telegrams:[],customProfessions:[]}});
     await db.workplace.create({data:{tenantId,profileId:profile.id,key:'studio',name:'Fixture',links:[]}});
-    await db.businessOperationalState.create({data:{tenantId,data:{days:[{workplaceId:'studio',date,from:'09:00',to:'18:00'}],breaks:[],
+    await db.businessOperationalState.create({data:{tenantId,data:{days:[date,collisionDate,jointDate].map(date=>({workplaceId:'studio',date,from:'09:00',to:'18:00'})),breaks:[],
       procedures:[{id:'haircut',name:'Haircut',duration:60,cost:{mode:'amount',amount:7000},workplaces:[{workplaceId:'studio'}]}]}}});
     await db.businessAuxiliaryState.create({data:{tenantId,data:{wallets:[{id:'cash',name:'Касса'}]}}});
     const seed=async(key,link=true)=>{
-      const account=await db.account.create({data:{email:randomUUID()+'@example.invalid',name:'Fixture '+key,passwordHash:'fixture'}});
+      const phone='+799'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
+      const account=await db.account.create({data:{email:randomUUID()+'@example.invalid',phone,name:'Fixture '+key,passwordHash:'fixture'}});
       clients.push(account.id);
       if(link){
         await db.accountTenantLink.create({data:{tenantId,accountId:account.id}});
         await db.$executeRaw`INSERT INTO "TenantConsentEvent" ("id","tenantId","subjectType","subjectKey","contactType","contactValue","documentId","documentVersion","status","acceptedAt","source","occurredAt","createdAt")
           VALUES (${randomUUID()},${tenantId},'ACCOUNT',${account.id},'','','pdn-consent',1,'accepted',NOW(),'isolated-fixture',NOW(),NOW())`;
-        await db.person.create({data:{tenantId,key,data:{key,id:key,name:account.name,email:account.email,emails:[account.email],accounts:[account.id],discountPercent:10}}});
+        await db.person.create({data:{tenantId,key,data:{key,id:key,name:account.name,email:account.email,emails:[account.email],phones:[account.phone],accounts:[account.id],discountPercent:10}}});
       }
       return {key,account,headers:{'Content-Type':'application/json',authorization:'Bearer '+await jwt.signAsync({sub:account.id,kind:'account'})}};
     };
@@ -218,6 +224,98 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
     const recovered=await fetch(globalUrl,{headers:manual.headers});
     assert.equal(recovered.status,200);
     assert.deepEqual((await recovered.json()).map(row=>[row.tenantId,row.id]),known.map(row=>[row.tenantId,row.id]));
+    // Exact authenticated HTTP race: force both requests past their
+    // initial availability read before either is allowed to persist.
+    const realAvailability=records.validateAvailability.bind(records);
+    let arrived=0,release,timeout;
+    const gate=new Promise(resolve=>{release=resolve;});
+    const expire=new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('Both requests did not reach availability gate')),8000);});
+    records.validateAvailability=async(...args)=>{
+      await realAvailability(...args);
+      if(args[1]?.date===collisionDate && args.length===3){
+        if(++arrived===2)release();
+        await Promise.race([gate,expire]);
+      }
+    };
+    let race;
+    try{
+      race=await Promise.all([post('/records',manual,{...body,date:collisionDate,from:'10:00'}),
+        post('/records',deposit,{...body,date:collisionDate,from:'10:00'})]);
+    }finally{
+      clearTimeout(timeout);
+      records.validateAvailability=realAvailability;
+    }
+    assert.equal(arrived,2);
+    assert.deepEqual(race.map(row=>row.status).sort(),[201,409],JSON.stringify(race));
+    const onDay=async(day)=>(await db.record.findMany({where:{tenantId}})).filter(row=>row.data.date===day);
+    assert.equal((await onDay(collisionDate)).length,1);
+    // Professional owner edits still use the same overlap policy and the
+    // destination schedule lock, without changing unrelated dates or IDs.
+    const movedOwner=await records.create(tenantId,{date:jointDate,workplaceId:'studio',from:'16:00',
+      person:{key:'move-fixture'},procedureIds:['haircut'],source:'manual'});
+    await assert.rejects(()=>records.upsertFromOwner(tenantId,movedOwner.id,{...movedOwner,date:collisionDate,from:'10:00'}),/занято/);
+    const notMoved=await db.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:movedOwner.id}}});
+    assert.equal(notMoved.data.date,jointDate);
+    await records.upsertFromOwner(tenantId,movedOwner.id,{...movedOwner,date:collisionDate,from:'11:00'});
+    assert.equal((await db.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:movedOwner.id}}})).data.date,collisionDate);
+    assert.equal((await onDay(jointDate)).length,0);
+
+    // Independent concurrent payments on the same record serialize against
+    // its actual balance. Both lawful partials persist; overpayment cannot.
+    const moveSettlement=(await db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:'record',sourceId:movedOwner.id}}})).data;
+    const concurrentPay=amount=>payment.recordPayment(tenantId,{source:{type:'record',id:movedOwner.id},workplace:'studio',
+      occurredAt:new Date().toISOString(),paymentTiming:'prepayment',settlement:moveSettlement,allocations:[{walletId:'cash',walletName:'Касса',amount}],serviceAmount:amount});
+    await Promise.all([concurrentPay(1000),concurrentPay(1000)]);
+    const overpaid=await Promise.allSettled([concurrentPay(4000),concurrentPay(4000)]);
+    assert.equal(overpaid.filter(x=>x.status==='fulfilled').length,1);
+    const rejected=overpaid.find(x=>x.status==='rejected');
+    assert.match(String(rejected.reason?.message),/Оплата превышает остаток/);
+    const concurrentOps=await db.financeOperation.findMany({where:{tenantId,sourceType:'record',sourceId:movedOwner.id,kind:'payment'}});
+    assert.equal(concurrentOps.length,3);
+    assert.equal(concurrentOps.reduce((sum,row)=>sum+row.data.serviceAmount,0),6000);
+
+    const jointUrl=await api.getUrl()+'/account/professionals/'+tenantId+'/records';
+    const jointInput={workplaceKey:'studio',date:jointDate,from:'10:00',mode:'joint',participants:[
+      {id:'self',name:manual.account.name,phone:manual.account.phone,email:manual.account.email,procedureIds:['haircut']},
+      {id:'guest',name:deposit.account.name,phone:deposit.account.phone,email:deposit.account.email,procedureIds:['haircut']},
+    ]};
+    const postJoint=async()=>{
+      const response=await fetch(jointUrl,{method:'POST',headers:manual.headers,body:JSON.stringify(jointInput)});
+      return {status:response.status,body:await response.json()};
+    };
+    const persistGroup=finance.persistPreparedRecordSettlement.bind(finance);
+    const failedIds=[],priorNotices=bookingNotices.length;
+    const oldDelete=business.deleteRecord.bind(business);
+    let compensations=0;
+    finance.persistPreparedRecordSettlement=async(...args)=>{
+      await persistGroup(...args);
+      failedIds.push(args[2]);
+      if(failedIds.length===2)throw new ServiceUnavailableException('Isolated second joint member persistence fault');
+    };
+    business.deleteRecord=async()=>{compensations++;throw new Error('Isolated cleanup unavailable');};
+    try{
+      const failure=await postJoint();
+      assert.equal(failure.status,503,JSON.stringify(failure.body));
+      assert.equal(failedIds.length,2);
+      assert.equal(compensations,0);
+      assert.equal((await onDay(jointDate)).length,0);
+      assert.equal(await db.recordEvent.count({where:{tenantId,recordId:{in:failedIds}}}),0);
+      assert.equal(await db.financeSettlement.count({where:{tenantId,sourceType:'record',sourceId:{in:failedIds}}}),0);
+      assert.equal(bookingNotices.length,priorNotices);
+    }finally{
+      finance.persistPreparedRecordSettlement=persistGroup;
+      business.deleteRecord=oldDelete;
+    }
+    const successful=await postJoint();
+    assert.equal(successful.status,201,JSON.stringify(successful.body));
+    assert.equal(successful.body.recordIds.length,2);
+    const jointRows=await onDay(jointDate);
+    assert.equal(jointRows.length,2);
+    assert.deepEqual(jointRows.map(row=>row.data.from).sort(),['10:00','11:00']);
+    assert.equal(await db.recordEvent.count({where:{tenantId,recordId:{in:successful.body.recordIds}}}),2);
+    assert.equal(await db.financeSettlement.count({where:{tenantId,sourceType:'record',sourceId:{in:successful.body.recordIds}}}),2);
+    assert.equal(bookingNotices.length,priorNotices+2);
+
   } finally{
     if(disabledTenant)await db.tenant.delete({where:{id:disabledTenant.id}});
     if(tenant){
