@@ -136,7 +136,7 @@ export class ProfessionalServiceNoticeService {
     `)[0] : null);
     if (!notice) return null;
     const badgeCount = await this.unreadCount(tenantId, membership.platformAccountId);
-    await this.push.send(membership.platformAccountId, {
+    if(rows[0])await this.push.send(membership.platformAccountId, {
       id: notice.id,
       type: notice.type,
       title: notice.title,

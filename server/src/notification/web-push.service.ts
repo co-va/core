@@ -1,5 +1,5 @@
 import {communicationCanRead} from '../communication/communication-account-owner';
-import { notificationAccountOwner } from './notification-account-owner';
+import { notificationAccountOwner, notificationSourceGone } from './notification-account-owner';
 import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery, skipExternalDelivery, releaseUnsentExternalClaim } from './notification-delivery-claim';
 import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -311,17 +311,18 @@ export class WebPushService {
       });
       if (!await claimExternalDelivery(this.prisma, tenantId, row.deliveryId, 'PUSH')) continue;
       try {
-        let current:Array<{endpoint:string;p256dh:string;auth:string;optedOut:boolean}>;
+        let current:Array<{endpoint:string;p256dh:string;auth:string;optedOut:boolean;sourceDeleted:boolean}>;
         try{
-          current=await this.prisma.$queryRaw<Array<{endpoint:string;p256dh:string;auth:string;optedOut:boolean}>>`
+          current=await this.prisma.$queryRaw<Array<{endpoint:string;p256dh:string;auth:string;optedOut:boolean;sourceDeleted:boolean}>>`
             SELECT s.endpoint,s.p256dh,s.auth, EXISTS(SELECT 1 FROM "ContactNotificationOptOut" o
-              WHERE o."tenantId"=d."tenantId" AND o."accountId"=s."accountId" AND o."channel"='PUSH') AS "optedOut"
+              WHERE o."tenantId"=d."tenantId" AND o."accountId"=s."accountId" AND o."channel"='PUSH') AS "optedOut", ${notificationSourceGone('n')} AS "sourceDeleted"
             FROM "NotificationDelivery" d JOIN "Notification" n ON n.id=d."notificationId" AND n."tenantId"=d."tenantId"
             JOIN "WebPushSubscription" s ON s.endpoint=d."recipientKey" AND s."accountId"=${notificationAccountOwner('n')}
             WHERE d.id=${row.deliveryId} AND d."tenantId"=${tenantId} AND d."channel"='PUSH' AND d."status"='processing'
           `;
         }catch(error){await releaseUnsentExternalClaim(this.prisma,tenantId,row.deliveryId,'PUSH');throw error;}
         if(!current.length){await skipExternalDelivery(this.prisma,tenantId,row.deliveryId,'PUSH','RECIPIENT_CHANGED');continue;}
+        if(current[0].sourceDeleted){await skipExternalDelivery(this.prisma,tenantId,row.deliveryId,'PUSH','SOURCE_DELETED');continue;}
         if(current[0].optedOut){await skipExternalDelivery(this.prisma,tenantId,row.deliveryId,'PUSH','CHANNEL_NOT_ALLOWED');continue;}
         const subscription=current[0];
         try {

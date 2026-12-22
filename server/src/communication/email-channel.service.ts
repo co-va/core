@@ -144,7 +144,7 @@ export class EmailChannelService implements OnModuleInit, OnModuleDestroy {
               throw error;
             }
             if(!eligibility.allowed){
-              if(eligibility.reason==='RECIPIENT_CHANGED'||eligibility.reason==='EMAIL_NOT_VERIFIED')
+              if(eligibility.reason==='RECIPIENT_CHANGED'||eligibility.reason==='EMAIL_NOT_VERIFIED'||eligibility.reason==='SOURCE_DELETED')
                 await this.notifications.skipChangedDelivery(tenantId,delivery.deliveryId,'EMAIL',eligibility.reason);
               else if(await this.notifications.markEmailFailed(tenantId,delivery.deliveryId,'Отправка запрещена для purpose/канала'))
                 failed+=1;

@@ -19,11 +19,12 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
  const Payment=get('finance/payment-settlement.service','PaymentSettlementService'),payments=new Payment(db,finance,inventory);
  const Log=get('notification/notification-delivery-log.service','NotificationDeliveryLogService'),log=new Log(db);
  const Notification=get('notification/notification.service','NotificationService');
- const fakePush={dispatchNotification:async()=>assert.fail('No push endpoint may be dispatched in this fixture')};
+ const fakePush={listAccountEndpoints:async()=>[],dispatchNotification:async()=>assert.fail('No push endpoint may be dispatched in this fixture')};
  const consent={canSendMarketing:async()=>false,accountConsentState:async()=>({consents:[]})};
  const notifications=new Notification(db,consent,fakePush,log);
  const EventNotification=get('notification/notification-event.service','NotificationEventService');
- const ownerNotices={createForTenantOwner:async()=>assert.fail('Unexpected owner notice in client-only fixture')};
+ const ownerPush=[];
+ const ownerNotices=new (get('notification/professional-service-notice.service','ProfessionalServiceNoticeService'))(db,{send:async(_owner,notice)=>{ownerPush.push(notice);return {sent:1,failed:0};}});
  const events=new EventNotification(db,notifications,ownerNotices,log);
  const Worker=get('notification/notification-delayed-event.worker','NotificationDelayedEventWorker'),worker=new Worker(db,events);
  const Reminder=get('notification/notification-reminder.service','NotificationReminderService'),reminder=new Reminder(db,events);
@@ -91,9 +92,15 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   };
   const id=randomUUID(),path='/business-state/records/'+id;
   const draft={id,date:first,workplaceId:'studio',from:'10:00',person:client.person,procedureIds:['haircut'],source:'manual'};
-  const created=await request('PUT',path,{record:draft});
+  const [created,concurrentCreate]=await Promise.all([request('PUT',path,{record:draft}),request('PUT',path,{record:draft})]);
+  assert.equal(concurrentCreate.id,id);
   assert.equal(created.id,id);
   await checkType('booking.created',id);
+  const ownerFact={type:'booking.created',entityType:'record',entityId:id,factKey:'record:'+id,context:{date:first,time:'10:00',workplace:'Fixture'}};
+  await Promise.all([events.createEventForTenantOwner(tenantId,ownerFact),events.createEventForTenantOwner(tenantId,ownerFact)]);
+  assert.equal(ownerPush.length,1);
+  const ownerRows=await db.$queryRaw`SELECT n.id,q."noticeId" FROM "ProfessionalServiceNotice" n JOIN "ProfessionalServiceEmailOutbox" q ON q."noticeId"=n.id WHERE n."tenantId"=${tenantId}`;
+  assert.equal(ownerRows.length,1);
   await request('PUT',path,{record:created});await checkType('booking.created',id);
   const moved=await request('PUT',path,{record:{...created,date:second,from:'12:00'}});
   assert.equal(moved.id,id);assert.equal(moved.date,second);
@@ -124,6 +131,9 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   assert.ok(paymentId);await checkType('finance.payment',paymentId);
   const refund=await request('POST','/finance/operations/'+paymentId+'/refund',{occurredAt:new Date().toISOString(),walletId:'cash',walletName:'Касса',amount:200});
   assert.ok(refund.refundOperationId);await checkType('finance.refund',refund.refundOperationId);
+  const firstDelivery=await mail.dispatchPendingNotifications();
+  assert.equal(firstDelivery.sent,8,'each committed, live fact queues one actual fake-transport email');
+  assert.equal((await mail.dispatchPendingNotifications()).sent,0);
   const cancellation=randomUUID(),cancelPath='/business-state/record-events/'+cancellation;
   const cancel={id:cancellation,recordId:id,type:'cancelled',occurredAt:new Date().toISOString()};
   await request('PUT',cancelPath,{event:cancel});await request('PUT',cancelPath,{event:cancel});
@@ -141,20 +151,42 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   assert.equal(foreign.status,404);
   const read=await request('POST',readPath,undefined,client.token);assert.equal(read.read,true);
   await request('POST',readPath,undefined,client.token);
+  // A reschedule job already claimed before deletion may not create a
+  // stale message after deletion. Keep its explicit skipped audit entry.
+  const secondId=randomUUID(),secondPath='/business-state/records/'+secondId;
+  const secondRecord=await request('PUT',secondPath,{record:{...draft,id:secondId,from:'14:00'}});
+  await request('PUT',secondPath,{record:{...secondRecord,date:second,from:'15:00'}});
+  const pendingSecond=await db.$queryRaw`SELECT id,"scheduledFor" FROM "NotificationDelayedEventOutbox" WHERE "tenantId"=${tenantId} AND "entityId"=${secondId}`;
+  assert.equal(pendingSecond.length,1);
+  const claimedAt=new Date(new Date(pendingSecond[0].scheduledFor).getTime()+1000);
+  const claimed=await worker.claim(claimedAt);assert.equal(claimed.id,pendingSecond[0].id);
+  await request('DELETE',secondPath);
+  const blocked=await events.deliverDelayed(claimed);assert.equal(blocked.blocked,'SOURCE_DELETED');
+  await worker.finish(claimed,claimedAt,'SKIPPED',null,blocked.blocked);
+  await worker.scan(claimedAt);
+  await checkType('booking.rescheduled',secondId,0);
+  await checkType('booking.deleted',secondId);
+  await reminder.scan(new Date(startsAt-60*60_000+1000));await checkType('booking.reminder',id,3);
   const expected=(await own()).items;
-  assert.equal(expected.length,10,'five lifecycle + three reminders + payment + refund');
+  assert.equal(expected.length,12,'first chain ten + second created/deleted, no late reschedule');
   const [send1,send2]=await Promise.all([mail.dispatchPendingNotifications(),new Email(db,{},consent,notifications,{send:async(t,b)=>{assert.match(b.to,/@example\.invalid$/);sent.push({tenantId:t,...b});}}).dispatchPendingNotifications()]);
-  assert.equal(send1.sent+send2.sent,expected.length);
-  assert.equal(sent.filter(x=>x.tenantId===tenantId).length,expected.length);
+  // Pending external deliveries referring to deleted visits/removed money
+  // are not sent late. Only deletion notices remain eligible. The audit is
+  // retained and explicitly distinguishes skipped from sent/read.
+  const expectedExternal=expected.filter(x=>x.type==='booking.deleted').length;
+  assert.equal(send1.sent+send2.sent,expectedExternal);
+  assert.equal(sent.filter(x=>x.tenantId===tenantId).length,8+expectedExternal);
   assert.equal((await mail.dispatchPendingNotifications()).sent,0);
   const report=await request('GET','/notifications/delivery-log?limit=100');
   const noticeRows=report.items.filter(row=>expected.some(item=>row.id==='n:'+item.id));
   assert.equal(noticeRows.length,expected.length);
+  const skipped=report.items.find(r=>r.eventType==='booking.rescheduled'&&r.status==='skipped'&&String(r.reason).includes('удален'));
+  assert.ok(skipped,'Delayed deleted-source audit remains visible');
   const deletion=noticeRows.find(r=>r.id==='n:'+deleteNotice.id);
   assert.equal(deletion.deliveries.find(d=>d.channel==='IN_APP').status,'read');
   const email=deletion.deliveries.find(d=>d.channel==='EMAIL');
   assert.equal(email.status,'sent');assert.equal(email.deliveredAt,null);
-  console.log('PASS actual record lifecycle → delay and three reminders → payment/refund/cancel/delete → User feed/read and Professional log → one fake Email send per notice, no false delivery confirmation');
+  console.log('PASS actual record lifecycle → delay and three reminders → payment/refund/cancel/delete → User feed/read and Professional log → no duplicate or late fake Email, no false delivery confirmation');
  }finally{
   if(tenant)await db.tenant.delete({where:{id:tenant.id}});
   if(platform)await db.platformAccount.delete({where:{id:platform.id}});

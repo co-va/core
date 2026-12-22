@@ -213,7 +213,8 @@ export class NotificationEventService {
       if (checked.blocked === 'EVENT_DISABLED') {
         await this.deliveryLog.recordSkipped(tenantId, {
           eventType: checked.type, personKey: text(objectValue(personValue).key), reason: 'EVENT_DISABLED',
-          dedupKey: input.reminderKey ? 'disabled:' + input.reminderKey : undefined,
+          dedupKey: input.reminderKey ? 'disabled:' + input.reminderKey : input.factKey
+            ? 'disabled:' + createHash('sha256').update(JSON.stringify([tenantId,checked.type,text(objectValue(personValue).key),input.factKey])).digest('hex') : undefined,
         }).catch(() => this.deliveryAuditLogger.warn('Could not record disabled notification outcome'));
       }
       return { notification: null, routed: [], blocked: checked.blocked };
@@ -263,6 +264,17 @@ export class NotificationEventService {
   }
 
   async deliverDelayed(job: DelayedEventJob): Promise<{ notificationId?: string; blocked?: string }> {
+    // Deletion can occur after a worker has claimed the outbox row. A
+    // pending notice for a deleted source is not an active appointment or
+    // payment; keep the skipped audit. The deletion notice itself is valid.
+    if(job.entityType==='record'&&job.eventType!=='booking.deleted'){
+      const record=await this.prisma.record.findUnique({where:{tenantId_recordId:{tenantId:job.tenantId,recordId:job.entityId}},select:{id:true}});
+      if(!record)return {blocked:'SOURCE_DELETED'};
+    }
+    if(job.entityType==='finance-operation'){
+      const operation=await this.prisma.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:job.tenantId,operationId:job.entityId}},select:{id:true}});
+      if(!operation)return {blocked:'SOURCE_DELETED'};
+    }
     const checked = await this.eventPolicy(job.tenantId, job.eventType);
     if (checked.blocked) return { blocked: checked.blocked };
     const input = {
@@ -299,9 +311,11 @@ export class NotificationEventService {
     const definition = notificationEventDefinition(type)!;
     const context = objectValue(input?.context);
     const policy = policyValue as any;
+    const noticeId=delayedNotificationId || (input.factKey
+      ? 'event-owner:' + createHash('sha256').update(JSON.stringify([tenantId,type,input.factKey])).digest('hex') : undefined);
     const notice = await this.professionalNotices.createForTenantOwner(tenantId, {
       type,
-      delayedNotificationId,
+      delayedNotificationId:noticeId,
       title: renderTemplate(policy?.titleTemplate || definition.defaultTitle, context),
       body: renderTemplate(policy?.bodyTemplate || definition.defaultBody, context),
       metadata: {

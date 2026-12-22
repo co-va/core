@@ -35,6 +35,7 @@ export function deliveryReason(code: string | null, error: string | null, status
     case 'CONTACT_REQUIRED': return 'У клиента нет адреса или подключённого канала';
     case 'PUSH_SUBSCRIPTION_REQUIRED': return 'У клиента нет активной подписки на Push';
     case 'CHANNEL_NOT_ALLOWED': return 'Отправка по этому каналу не разрешена';
+    case 'SOURCE_DELETED': return 'Исходная запись или операция удалена до отправки';
     case 'RECIPIENT_CHANGED': return 'Не удалось подтвердить связь с аккаунтом клиента';
     case 'RECIPIENT_OPTED_OUT': return 'Клиент отключил получение уведомлений';
     case 'OWNER_REQUIRED': return 'Владелец рабочей области не найден';

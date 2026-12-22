@@ -347,8 +347,8 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
             throw error;
           }
           if(!eligibility.allowed){
-            if(eligibility.reason==='RECIPIENT_CHANGED')
-              await this.notifications.skipChangedDelivery(tenantId,delivery.deliveryId,'TELEGRAM');
+            if(eligibility.reason==='RECIPIENT_CHANGED'||eligibility.reason==='SOURCE_DELETED')
+              await this.notifications.skipChangedDelivery(tenantId,delivery.deliveryId,'TELEGRAM',eligibility.reason);
             else if(await this.notifications.markTelegramFailed(tenantId,delivery.deliveryId,'Отправка запрещена для purpose/канала'))
               failed+=1;
             continue;

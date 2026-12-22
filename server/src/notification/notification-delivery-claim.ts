@@ -49,7 +49,7 @@ export async function settleExternalDelivery(prisma: PrismaService, tenantId: st
 }
 
 export async function skipExternalDelivery(prisma:PrismaService,tenantId:string,deliveryId:string,channel:ExternalDeliveryChannel,
-  reason:'RECIPIENT_CHANGED'|'CHANNEL_NOT_ALLOWED'|'PUSH_SUBSCRIPTION_REQUIRED'|'EMAIL_NOT_VERIFIED') {
+  reason:'RECIPIENT_CHANGED'|'CHANNEL_NOT_ALLOWED'|'PUSH_SUBSCRIPTION_REQUIRED'|'EMAIL_NOT_VERIFIED'|'SOURCE_DELETED') {
   return (await prisma.$executeRaw`
     UPDATE "NotificationDelivery" SET "status"='skipped',"error"=${reason}
     WHERE "tenantId"=${tenantId} AND "id"=${deliveryId} AND "channel"=${channel} AND "status"='processing'

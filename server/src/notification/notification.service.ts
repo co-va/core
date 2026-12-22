@@ -1,7 +1,7 @@
-import { notificationAccountOwner } from './notification-account-owner';
+import { notificationAccountOwner, notificationSourceGone } from './notification-account-owner';
 import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery, skipExternalDelivery, releaseUnsentExternalClaim } from './notification-delivery-claim';
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { AccountContactType } from '@prisma/client';
 import { ConsentPolicyService } from '../tenant-document-archive/consent-policy.service';
 import { PrismaService } from '../prisma.service';
@@ -24,6 +24,7 @@ type NotificationInput = {
   uei?: string;
   reminderKey?: string;
   delayedNotificationId?: string;
+  factNotificationId?: string;
 };
 
 type NotificationRow = {
@@ -375,7 +376,7 @@ export class NotificationService {
   private async queueDelivery(tenantId: string, notificationId: string, channel: string, recipientKey: string) {
     const recipient = text(recipientKey);
     if (!recipient) return false;
-    await this.prisma.$executeRaw`
+    const inserted=await this.prisma.$executeRaw`
       INSERT INTO "NotificationDelivery" (
         "id", "tenantId", "notificationId", "channel", "recipientKey", "status", "createdAt", "error"
       ) VALUES (
@@ -383,7 +384,7 @@ export class NotificationService {
       )
       ON CONFLICT ("notificationId", "channel", "recipientKey") DO NOTHING
     `;
-    return true;
+    return inserted===1;
   }
 
   private async recordSkippedChannel(tenantId: string, notificationId: string, channel: string, reason: string) {
@@ -508,7 +509,7 @@ export class NotificationService {
     routeExternal: boolean,
   ) {
     const identity = await this.accountIdentity(tenantId, accountId);
-    const notificationId = input.delayedNotificationId || randomUUID();
+    const notificationId = input.delayedNotificationId || input.factNotificationId || randomUUID();
     const inAppDeliveryId = randomUUID();
     const now = new Date();
     const purpose = normalizeMessagePurpose(input.purpose);
@@ -522,6 +523,18 @@ export class NotificationService {
 
     const reminderKey = type === 'booking.reminder' ? text(input.reminderKey) || null : null;
     const created = await this.prisma.$transaction(async (tx) => {
+      // Lock the still-live underlying fact during notice persistence. If
+      // an explicit deletion won first, do not manufacture a late notice.
+      // booking.deleted itself is the valid historical deletion notice.
+      if ((input.delayedNotificationId||input.factNotificationId) && entityId) {
+        if (entityType==='record'&&type!=='booking.deleted') {
+          const live=await tx.$queryRaw<Array<{id:string}>>`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${entityId} FOR KEY SHARE`;
+          if(!live.length)return 'source-deleted' as const;
+        }else if(entityType==='finance-operation'){
+          const live=await tx.$queryRaw<Array<{id:string}>>`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${entityId} FOR KEY SHARE`;
+          if(!live.length)return 'source-deleted' as const;
+        }
+      }
       const inserted = await tx.$executeRaw`
         INSERT INTO "Notification" (
           "id", "tenantId", "accountId", "personPhone", "uei", "type", "purpose", "title", "body", "entityType", "entityId", "createdAt", "reminderKey"
@@ -540,7 +553,8 @@ export class NotificationService {
       `;
       return true;
     });
-    if (!created && !input.delayedNotificationId) return { notification: null, routed: [] };
+    if(created==='source-deleted')return {notification:null,routed:[],blocked:'SOURCE_DELETED'};
+    if (!created && !input.delayedNotificationId && !input.factNotificationId) return { notification: null, routed: [] };
     if (!created) {
       const existing = await this.getForAccount(tenantId, accountId, notificationId);
       if (!existing) return { notification: null, routed: [] };
@@ -554,13 +568,13 @@ export class NotificationService {
   }
 
   async createInAppForAccount(tenantId: string, accountId: string, input: NotificationInput) {
-    const created = await this.createForAccountInternal(tenantId, accountId, { ...input, reminderKey: undefined, delayedNotificationId: undefined }, false);
+    const created = await this.createForAccountInternal(tenantId, accountId, { ...input, reminderKey: undefined, delayedNotificationId: undefined, factNotificationId: undefined }, false);
     if (!created.notification) throw new Error('Unscheduled in-app notification was not created');
     return created.notification;
   }
 
   async createForAccount(tenantId: string, accountId: string, input: NotificationInput) {
-    const created = await this.createForAccountInternal(tenantId, accountId, { ...input, reminderKey: undefined, delayedNotificationId: undefined }, true);
+    const created = await this.createForAccountInternal(tenantId, accountId, { ...input, reminderKey: undefined, delayedNotificationId: undefined, factNotificationId: undefined }, true);
     if (!created.notification) throw new Error('Unscheduled notification was not created');
     return { ...created, notification: created.notification };
   }
@@ -595,7 +609,7 @@ export class NotificationService {
   async createEventForPerson(
     tenantId: string,
     personValue: unknown,
-    input: { type?: unknown; entityType?: unknown; entityId?: unknown; context?: unknown; reminderKey?: string; delayedNotificationId?: string },
+    input: { type?: unknown; entityType?: unknown; entityId?: unknown; context?: unknown; reminderKey?: string; delayedNotificationId?: string; factKey?: string },
   ) {
     const person = objectValue(personValue);
     const type = text(input?.type);
@@ -607,7 +621,8 @@ export class NotificationService {
     if (!accountId) {
       await this.deliveryLog.recordSkipped(tenantId, {
         eventType: type, personKey: text(person.key), reason: 'ACCOUNT_REQUIRED',
-        dedupKey: input.reminderKey ? 'no-account:' + input.reminderKey : undefined,
+        dedupKey: input.reminderKey ? 'no-account:' + input.reminderKey : input.factKey
+          ? 'no-account:' + createHash('sha256').update(JSON.stringify([tenantId,type,text(person.key),input.factKey])).digest('hex') : undefined,
       }).catch(() => this.deliveryAuditLogger.warn('Could not record missing notification recipient'));
       return { notification: null, routed: [], blocked: 'ACCOUNT_REQUIRED' };
     }
@@ -629,9 +644,14 @@ export class NotificationService {
       entityType: text(input?.entityType),
       entityId: text(input?.entityId),
     };
-    return input.reminderKey || input.delayedNotificationId
+    // The existing controller supplies a committed fact identity (record
+    // creation/revision/event/payment). Concurrent acknowledgements of that
+    // same fact are one logical notice, not two recipient messages.
+    const factNotificationId = input.factKey && !input.reminderKey && !input.delayedNotificationId
+      ? 'event:' + createHash('sha256').update(JSON.stringify([tenantId,accountId,type,input.factKey])).digest('hex') : undefined;
+    return input.reminderKey || input.delayedNotificationId || factNotificationId
       ? this.createForAccountInternal(tenantId, accountId, {
-        ...notification, reminderKey: input.reminderKey, delayedNotificationId: input.delayedNotificationId,
+        ...notification, reminderKey: input.reminderKey, delayedNotificationId: input.delayedNotificationId,factNotificationId,
       }, true)
       : this.createForAccount(tenantId, accountId, notification);
   }
@@ -742,8 +762,8 @@ export class NotificationService {
   }
 
   private async externalDeliveryEligibility(tenantId:string, notificationId:string, deliveryId:string, channel:'EMAIL'|'TELEGRAM') {
-    const rows=await this.prisma.$queryRaw<Array<{accountId:string|null;purpose:string|null;recipientKey:string}>>`
-      SELECT ${notificationAccountOwner('n')} AS "accountId",n."purpose",d."recipientKey"
+    const rows=await this.prisma.$queryRaw<Array<{accountId:string|null;purpose:string|null;recipientKey:string;sourceDeleted:boolean}>>`
+      SELECT ${notificationAccountOwner('n')} AS "accountId",n."purpose",d."recipientKey",${notificationSourceGone('n')} AS "sourceDeleted"
       FROM "Notification" n
       INNER JOIN "NotificationDelivery" d ON d."notificationId"=n.id AND d."tenantId"=n."tenantId"
       WHERE n."tenantId"=${tenantId} AND n.id=${notificationId} AND d."channel"=${channel}
@@ -752,6 +772,7 @@ export class NotificationService {
     `;
     const stale={allowed:false,reason:'RECIPIENT_CHANGED'} as const;
     if(rows.length!==1||!rows[0].accountId)return stale;
+    if(rows[0].sourceDeleted)return {allowed:false,reason:'SOURCE_DELETED'} as const;
     let identity:AccountIdentity;
     try{identity=await this.accountIdentity(tenantId,rows[0].accountId);}
     catch(error){if(error instanceof NotFoundException)return stale;throw error;}
@@ -777,7 +798,7 @@ export class NotificationService {
     return (await this.externalDeliveryEligibility(tenantId,notificationId,'','TELEGRAM')).allowed;
   }
 
-  async skipChangedDelivery(tenantId:string,deliveryId:string,channel:'EMAIL'|'TELEGRAM',reason:'RECIPIENT_CHANGED'|'EMAIL_NOT_VERIFIED'='RECIPIENT_CHANGED') {
+  async skipChangedDelivery(tenantId:string,deliveryId:string,channel:'EMAIL'|'TELEGRAM',reason:'RECIPIENT_CHANGED'|'EMAIL_NOT_VERIFIED'|'SOURCE_DELETED'='RECIPIENT_CHANGED') {
     return skipExternalDelivery(this.prisma,tenantId,deliveryId,channel,reason);
   }
 
