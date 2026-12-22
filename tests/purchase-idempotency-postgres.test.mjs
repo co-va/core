@@ -40,8 +40,25 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     await conflicts(()=>inventory.payPurchaseOrder(tid,order.orderId,{...payment,walletId:'bank'}));
     await conflicts(()=>inventory.payPurchaseOrder(tid,order.orderId,{...payment,supplierInvoiceNumber:'A2'}));
     assert.equal(await paymentCount(order.orderId),1);
-    await inventory.receivePurchaseOrder(tid,order.orderId,{receivedAt,storageLocationId:'primary'});
+    const receiptCommand={receivedAt,storageLocationId:'primary',financeOperationId:paid.financeOperationId};
+    const firstReceipt=await inventory.receivePurchaseOrder(tid,order.orderId,receiptCommand);
     const received=await getOrder(order.orderId);assert.equal(received.status,'received');
+    assert.deepEqual(firstReceipt.receipt,{orderId:order.orderId,stage:null,receivedAt,movementId:received.receiptMovementId,applied:true});
+    const receiptOrder=firstReceipt.orders.find(row=>row.orderId===order.orderId);
+    assert.equal(receiptOrder.receiptDetails,null);assert.ok(receiptOrder.receiptCommandSignature);
+    assert.deepEqual((await inventory.receivePurchaseOrder(tid,order.orderId,receiptCommand)).receipt,{...firstReceipt.receipt,applied:false});
+    for(const changed of [{...receiptCommand,receivedAt:'2026-01-03T11:00:00.000Z'},
+      {...receiptCommand,storageLocationId:'secondary'},{...receiptCommand,allocations:[{itemId:'ITEM',packages:1}]},
+      {...receiptCommand,discrepancies:[{lineId:order.lines[0].id}],expectedUpdatedAt:received.updatedAt.toISOString()}])
+      await conflicts(()=>inventory.receivePurchaseOrder(tid,order.orderId,changed));
+    // Legacy receipt without signature: confirm only exact ordinary movement facts.
+    const {Prisma}=req('@prisma/client');
+    await db.inventoryPurchaseOrder.update({where:{id:received.id},data:{receiptDetails:Prisma.DbNull}});
+    assert.deepEqual((await inventory.receivePurchaseOrder(tid,order.orderId,receiptCommand)).receipt,{...firstReceipt.receipt,applied:false});
+    await conflicts(()=>inventory.receivePurchaseOrder(tid,order.orderId,{...receiptCommand,receivedAt:'2026-01-03T11:00:00.000Z'}));
+    await conflicts(()=>inventory.receivePurchaseOrder(tid,order.orderId,{...receiptCommand,storageLocationId:'secondary'}));
+    await conflicts(()=>inventory.receivePurchaseOrder(tid,order.orderId,{...receiptCommand,allocations:[{itemId:'ITEM',packages:1}]}));
+    assert.equal(await db.inventoryMovement.count({where:{tenantId:tid,sourceType:'inventory-purchase-order',sourceId:order.orderId}}),1);
     const command={returnId:'same-return',storageLocationId:'primary',receiptMovementId:received.receiptMovementId,
       occurredAt:returnedAt,note:'Fixture return',lines:[{lineId:order.lines[0].id,itemId:'ITEM',packages:1,reason:'Defective'}]};
     const returned=await inventory.returnPurchaseOrderToSupplier(tid,order.orderId,command);
@@ -85,9 +102,14 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     assert.equal(await paymentCount(staged.orderId),1);
     const paidStage=await getOrder(staged.orderId);
     const stageFact=paidStage.stageLifecycle.stages['0'];
-    await inventory.receivePurchaseOrder(tid,staged.orderId,{stage:0,expectedUpdatedAt:paidStage.updatedAt.toISOString(),
-      financeOperationId:stageFact.financeOperationId,receivedAt,storageLocationId:'primary'});
+    const stagedCommand={stage:0,expectedUpdatedAt:paidStage.updatedAt.toISOString(),
+      financeOperationId:stageFact.financeOperationId,receivedAt,storageLocationId:'primary'};
+    const stageAck=await inventory.receivePurchaseOrder(tid,staged.orderId,stagedCommand);
     const stagedReceipt=(await getOrder(staged.orderId)).stageLifecycle.stages['0'].receipt;
+    assert.deepEqual(stageAck.receipt,{orderId:staged.orderId,stage:0,receivedAt,movementId:stagedReceipt.receiptMovementId,applied:true});
+    assert.ok(stageAck.orders.find(row=>row.orderId===staged.orderId).stageLifecycle.find(row=>row.stage===0).receiptCommandSignature);
+    assert.deepEqual((await inventory.receivePurchaseOrder(tid,staged.orderId,stagedCommand)).receipt,{...stageAck.receipt,applied:false});
+    await conflicts(()=>inventory.receivePurchaseOrder(tid,staged.orderId,{...stagedCommand,receivedAt:'2026-01-03T11:00:00.000Z'}));
     const stageReturn={...command,returnId:'stage-return',stage:0,receiptMovementId:stagedReceipt.receiptMovementId,
       lines:[{...command.lines[0],lineId:staged.lines[0].id}]};
     const stagedDone=await inventory.returnPurchaseOrderToSupplier(tid,staged.orderId,stageReturn);
@@ -105,7 +127,7 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     await conflicts(()=>inventory.payPurchaseOrder(tid,legacy.orderId,{...legacyPay,walletId:'bank',walletName:'Банк'}));
     await conflicts(()=>inventory.payPurchaseOrder(tid,legacy.orderId,{...legacyPay,paidAt:returnedAt}));
     assert.equal(await paymentCount(legacy.orderId),1);
-    console.log('PASS: PostgreSQL exact stage/unscoped purchase payment, return location/packages/reason/stage identity and supplier wallet refund retries');
+    console.log('PASS: PostgreSQL exact stage/unscoped purchase payment, receipt date/location/discrepancy and legacy facts, return location/packages/reason/stage identity and supplier wallet refund retries');
   }finally{
     await db.tenant.deleteMany({where:{id:tid}});
     await db.$disconnect();

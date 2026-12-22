@@ -132,6 +132,54 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     assert.equal(unrelated.status,200);
     assert.deepEqual((await me()).profileData.telegrams,['@extra_3','@extra_4']);
     assert.equal((await me()).profileData.photo,realPhoto);
+    // Global profile and every explicitly linked Prof card are one save, not
+    // a committed account followed by independent best-effort Person updates.
+    const anotherTenant=await db.tenant.create({data:{name:'Second isolated linked professional'}});
+    tenants.push(anotherTenant.id);
+    const photo2='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const linkedRows=[];
+    for(const [tenantId,key] of [[tid,'profile-link-a'],[anotherTenant.id,'profile-link-b']]){
+      linkedRows.push(await db.person.create({data:{tenantId,key,position:7,data:{key,name:'Independent '+key,
+        note:'Keep note '+key,discountPercent:17,phones:[phone],emails:['independent@example.invalid'],
+        photo:realPhoto,accounts:[accountId]}}}));
+    }
+    const unrelatedRow=await db.person.create({data:{tenantId:tid,key:'profile-unrelated',data:{key:'profile-unrelated',
+      name:'Same phone but unrelated',phones:[phone],accounts:[],photo:'independent-photo',discountPercent:99}}});
+    const readLinked=()=>Promise.all(linkedRows.map(row=>db.person.findUnique({where:{id:row.id}})));
+    const priorLinked=await readLinked(),priorAccount=await me();
+    const priorContacts=await db.accountContact.findMany({where:{accountId},orderBy:{type:'asc'}});
+    const originalSync=identity.syncLinkedPeople.bind(identity);
+    identity.syncLinkedPeople=async(...args)=>{await originalSync(...args);throw Error('Isolated failure after actual linked person updates');};
+    const changedPhone='+798'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
+    try{
+      const failed=await update({phone:changedPhone,profileData:{photo:photo2}});
+      assert.equal(failed.status,500);
+      assert.deepEqual(await me(),priorAccount);
+      assert.deepEqual(await readLinked(),priorLinked);
+      assert.deepEqual(await db.accountContact.findMany({where:{accountId},orderBy:{type:'asc'}}),priorContacts);
+    }finally{identity.syncLinkedPeople=originalSync;}
+    const recovered=await update({phone:changedPhone,profileData:{photo:photo2}});
+    assert.equal(recovered.status,200,await (recovered.ok?Promise.resolve(''):recovered.clone().text()));
+    assert.equal((await me()).phone,changedPhone);
+    const linkedAfter=await readLinked();
+    linkedAfter.forEach((row,index)=>{
+      assert.equal(row.data.photo,photo2);
+      assert.equal(row.data.name,priorLinked[index].data.name);
+      assert.equal(row.data.note,priorLinked[index].data.note);
+      assert.equal(row.data.discountPercent,17);
+      assert.ok(row.data.phones.some(value=>String(value).replace(/\\D/g,'')===changedPhone.replace(/\\D/g,'')));
+      assert.ok(row.data.emails.includes('independent@example.invalid'));
+    });
+    assert.deepEqual(await db.person.findUnique({where:{id:unrelatedRow.id}}),unrelatedRow);
+    // Concurrent disjoint patches merge against the locked latest profile.
+    const parallel=await Promise.all([update({profileData:{birthDate:'1990-01-02'}}),
+      update({profileData:{links:[{type:'site',url:'https://example.invalid'}]}})]);
+    assert.deepEqual(parallel.map(r=>r.status),[200,200]);
+    const combined=(await me()).profileData;
+    assert.equal(combined.birthDate,'1990-01-02');
+    assert.deepEqual(combined.links,[{type:'site',url:'https://example.invalid'}]);
+    assert.equal(combined.photo,photo2);
+    console.log('PASS: PostgreSQL linked User profile and explicit Professional contacts atomic rollback/retry, independent card preservation and disjoint concurrent patches');
     console.log('PASS: PostgreSQL owner UEI concurrent link, import and exact deletion CAS plus User account extra Telegram and lossless bounded photo');
   } finally {
     await api.close();

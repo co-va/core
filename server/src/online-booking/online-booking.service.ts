@@ -667,39 +667,11 @@ export class OnlineBookingService {
 
   async updateAccount(tenantId: string, accountId: string, body: Record<string, any>) {
     await this.access.assertRealOperationsAllowed(tenantId);
-    const account = await this.prisma.account.findUnique({ where: { id: accountId } });
-    if (!account) throw new UnauthorizedException('Аккаунт не найден');
-
-    const phone = text(body.phone) || account.phone;
-    if (!/^\+\d{8,15}$/.test(phone)) throw new BadRequestException('Введите телефон полностью');
-    assertAccountPhotoSize(body.profileData);
-    const profileData = body.profileData == null
-      ? normalizeProfileData(account.profileData)
-      : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });
-    const telegramId = text(body.telegramId) || account.telegramId;
-    const contacts = accountContactFacts({
-      email: account.email,
-      phone,
-      telegramId,
-      profileData,
-    });
-
-    const updated = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
-      await this.replaceAccountContacts(tx, account.id, contacts);
-      return tx.account.update({
-        where: { id: account.id },
-        data: {
-          name: text(body.name) || account.name,
-          surname: body.surname == null ? account.surname : text(body.surname),
-          phone,
-          telegramId,
-          profileData: profileData as Prisma.InputJsonValue,
-        },
-      });
-    });
+    const updated=await this.persistAccountProfile(accountId,body);
+    // Keep the existing scoped first-access binding semantics. A newly bound
+    // person is enriched by bindFirstAccess itself; existing explicit links
+    // were already updated in the profile transaction.
     await this.bindAccountTenant(tenantId, updated);
-    await this.personIdentity.syncLinkedPeople(updated as any);
     return this.accountView(tenantId, updated);
   }
 
@@ -937,21 +909,24 @@ export class OnlineBookingService {
     return this.globalAccountView(accountId);
   }
 
-  async updateGlobalAccount(accountId: string, body: Record<string, any>) {
-    const account = await this.prisma.account.findUnique({ where: { id: accountId } });
-    if (!account) throw new UnauthorizedException('Аккаунт не найден');
-    const phone = text(body.phone) || account.phone;
-    if (!/^\+\d{8,15}$/.test(phone)) throw new BadRequestException('Введите телефон полностью');
+  private async persistAccountProfile(accountId: string, body: Record<string, any>) {
     assertAccountPhotoSize(body.profileData);
-    const profileData = body.profileData == null
-      ? normalizeProfileData(account.profileData)
-      : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });
-    const telegramId = text(body.telegramId) || account.telegramId;
-    const contacts = accountContactFacts({ email: account.email, phone, telegramId, profileData });
-    const updated = await this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction(async tx => {
+      // Merge patches with the latest same-account state while holding its row
+      // lock: concurrent edits to different fields must not overwrite one another.
+      await tx.$queryRaw`SELECT id FROM "Account" WHERE id=${accountId} FOR UPDATE`;
+      const account = await tx.account.findUnique({ where: { id: accountId } });
+      if (!account) throw new UnauthorizedException('Аккаунт не найден');
+      const phone = text(body.phone) || account.phone;
+      if (!/^\+\d{8,15}$/.test(phone)) throw new BadRequestException('Введите телефон полностью');
+      const profileData = body.profileData == null
+        ? normalizeProfileData(account.profileData)
+        : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });
+      const telegramId = text(body.telegramId) || account.telegramId;
+      const contacts = accountContactFacts({ email: account.email, phone, telegramId, profileData });
       await tx.$queryRaw`SELECT set_config('co_va.account_history_actor_id', ${accountId}, true)`;
       await this.replaceAccountContacts(tx, account.id, contacts);
-      return tx.account.update({
+      const updated=await tx.account.update({
         where: { id: account.id },
         data: {
           name: text(body.name) || account.name,
@@ -961,9 +936,15 @@ export class OnlineBookingService {
           profileData: profileData as Prisma.InputJsonValue,
         },
       });
-    });
-    await this.personIdentity.syncLinkedPeople(updated as any);
-    return publicAccount(updated);
+      // Updating the linked Professional cards is part of the same save. A
+      // failure leaves neither account nor contacts partially changed.
+      await this.personIdentity.syncLinkedPeople(updated as any,tx);
+      return updated;
+    }, {timeout:30000});
+  }
+
+  async updateGlobalAccount(accountId: string, body: Record<string, any>) {
+    return publicAccount(await this.persistAccountProfile(accountId,body));
   }
 
   async deleteGlobalAccount(accountId: string) {
