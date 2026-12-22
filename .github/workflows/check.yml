@@ -948,6 +948,7 @@ jobs:
           export PROFESSIONAL_WAREHOUSE_ROOT="$fixture"
           export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
           NOTIFICATION_DELIVERY_TEST=isolated-postgres node --test tests/notification-delivery-log-postgres.test.mjs
+          BOOKING_QUOTE_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/account-contact-record-quote-postgres.test.mjs
           node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-inventory-positions.mjs
           node server/scripts/check-inventory-unit-cost.mjs
           node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-data-transfer.mjs

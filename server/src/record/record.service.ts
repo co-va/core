@@ -7,7 +7,7 @@ import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
 import { FinanceService } from '../finance/finance.service';
-import { resolveSelectedRecordProgramPricePercent, visitDatePriceMoment } from '../loyalty/price-condition';
+import { resolveAccountRecordPriceCondition, resolveSelectedRecordProgramPricePercent, visitDatePriceMoment } from '../loyalty/price-condition';
 import { ProcedureService } from '../procedure/procedure.service';
 import { TimeService } from '../time/time.service';
 import { InventoryService } from '../inventory/inventory.service';
@@ -130,6 +130,23 @@ export class RecordService {
     return (await resolveSelectedRecordProgramPricePercent(
       this.prisma, tenantId, person, loyaltyProgram, visitDatePriceMoment(visitDate),
     )).percent;
+  }
+
+  async bookingSettlement(tenantId: string, person: JsonObject, visitDate: unknown, procedures: JsonObject[],
+    products: JsonObject[] = [], loyaltyProgram: unknown = null, accountBooking = false) {
+    const items = this.settlementSources(procedures, products);
+    if (accountBooking && !text(objectValue(loyaltyProgram).type)) {
+      const condition = await resolveAccountRecordPriceCondition(this.prisma, tenantId, person, visitDatePriceMoment(visitDate));
+      // Personal percentages are per-item corrections, not locked program
+      // percentages. Match the existing Professional Settlement contract.
+      if (condition.source?.type === 'personal') {
+        return this.finance.calculateSettlement(items.map(item => ({
+          ...item, correctionMode: 'percent', correctionPercent: condition.percent,
+        })), 0);
+      }
+      return this.finance.calculateSettlement(items, condition.percent);
+    }
+    return this.finance.calculateSettlement(items, await this.pricePercent(tenantId, person, loyaltyProgram, visitDate));
   }
 
   private async validateAvailability(
@@ -258,8 +275,8 @@ export class RecordService {
     const group = normalizeGroup(input.group, person, groupCapacityFromProcedures(procedureSnapshots));
     if (group?.participants?.length) person = clone(group.participants[0]);
     const loyaltyProgram = nullableObject(input.loyaltyProgram);
-    const pricePercent = await this.pricePercent(tenantId, person, loyaltyProgram, date);
-    const settlement = await this.finance.calculateSettlement(this.settlementSources(procedureSnapshots, products), pricePercent);
+    const settlement = await this.bookingSettlement(tenantId, person, date, procedureSnapshots, products, loyaltyProgram,
+      text(input.source) === 'account-journal');
 
     const now = new Date().toISOString();
     const createdAt = text(input.createdAt) || now;
@@ -575,14 +592,11 @@ export class RecordService {
       if (!directMatch && !groupMatch && !bookedByMatch) continue;
       const events = byRecord.get(text(record.id)) || [];
       const lifecycle = this.projectLifecycle(record, events);
-      const pricePercent = await this.pricePercent(tenantId, person, record.loyaltyProgram, record.date);
-      const fallbackSettlement = await this.finance.calculateSettlement(
-        this.settlementSources(
-          arrayValue(record.procedures).map((item) => objectValue(item)),
-          arrayValue(record.products).map((item) => objectValue(item)),
-        ),
-        pricePercent,
-      );
+      const accountBooking = text(record.source) === 'account-journal';
+      const fallbackSettlement = await this.bookingSettlement(tenantId, objectValue(record.person), record.date,
+        arrayValue(record.procedures).map((item) => objectValue(item)),
+        arrayValue(record.products).map((item) => objectValue(item)), record.loyaltyProgram, accountBooking);
+      const pricePercent = fallbackSettlement.pricePercent ?? 0;
       const unknownPrice = record.historicalTransfer && (!arrayValue(record.procedures).length || arrayValue(record.procedures).some(item => item.cost == null || item.cost === ''));
       const storedSettlement = unknownPrice ? null : await this.finance.settlementForSource(
         tenantId,
@@ -596,13 +610,19 @@ export class RecordService {
       const storedPayment = await this.finance.recordSettlementPaymentState(
         tenantId, text(record.id), storedSettlement,
       );
+      // Legacy self-booking snapshots could have no personal correction at all.
+      // Preserve paid totals and any explicitly saved correction; seed only an
+      // entirely uncorrected unpaid Account snapshot from the current quote.
+      const repriceBase = accountBooking && storedSettlement && fallbackSettlement.correctionTotal > 0
+        && arrayValue(storedSettlement.items).every(item => (!item.correctionMode || item.correctionMode === 'none'))
+        ? fallbackSettlement : storedSettlement;
       const settlement = storedSettlement && storedPayment.paid <= 0.009
         ? await this.finance.repriceSettlement(
             this.settlementSources(
               arrayValue(record.procedures).map((item) => objectValue(item)),
               arrayValue(record.products).map((item) => objectValue(item)),
             ),
-            storedSettlement,
+            repriceBase,
             pricePercent,
           )
         : storedSettlement;
@@ -804,7 +824,7 @@ export class RecordService {
     const repriceUnpaidVisit = visitPriceChanged
       && (await this.finance.recordSettlementPaymentState(tenantId, id, currentSettlement)).paid <= 0.009;
     const settlement = personChanged
-      ? await this.finance.calculateSettlement(nextSettlementSources, nextPricePercent)
+      ? await this.bookingSettlement(tenantId, person, date, procedures, products, loyaltyProgram, text(current.source) === 'account-journal')
       : (refreshProcedures || productsChanged || programChanged || repriceUnpaidVisit)
         ? await this.finance.repriceSettlement(nextSettlementSources, currentSettlement, nextPricePercent)
         : null;

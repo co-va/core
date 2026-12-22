@@ -1,0 +1,107 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {randomUUID} from 'node:crypto';
+
+test('User contact quote is the persisted visit and prepayment settlement', {skip:process.env.BOOKING_QUOTE_TEST!=='isolated-postgres'}, async()=>{
+  const url = new URL(process.env.DATABASE_URL);
+  assert.equal(url.hostname,'127.0.0.1');
+  assert.equal(url.port,'54329');
+  assert.equal(url.pathname,'/book_staging');
+  const req = createRequire(new URL('../server/package.json',import.meta.url));
+  const service=(file,name)=>req('./dist/'+file+'.js')[name];
+  const PrismaService=service('prisma.service','PrismaService');
+  const AccountRuntimeController=service('account/account-runtime.controller','AccountRuntimeController');
+  const AccountGuard=service('account/account.guard','AccountGuard');
+  const AccountRecordService=service('account/account-record.service','AccountRecordService');
+  const AccountContactRecordService=service('account/account-contact-record.service','AccountContactRecordService');
+  const db=new PrismaService();
+  const access=new (service('saas-access/saas-access.service','SaasAccessService'))(db);
+  const finance=new (service('finance/finance.service','FinanceService'))(db,access);
+  const time=new (service('time/time.service','TimeService'))();
+  const procedures=new (service('procedure/procedure.service','ProcedureService'))(db);
+  const inventory=new (service('inventory/inventory.service','InventoryService'))(db,finance,
+    new (service('inventory/inventory-criteria.service','InventoryCriteriaService'))(db));
+  const records=new (service('record/record.service','RecordService'))(db,time,finance,procedures,inventory);
+  const business=new (service('business-state/business-state.service','BusinessStateService'))(db,records,procedures);
+  const identity=new (service('online-booking/person-identity.service','PersonIdentityService'))(business,db);
+  const notice={createEventForTenantOwner:async()=>{},createEventForPerson:async()=>{}};
+  const consent=new (service('tenant-document-archive/consent-policy.service','ConsentPolicyService'))(
+    {get:async()=>({data:{documents:[{id:'pdn-consent',version:1,personConsent:true,required:true}],history:[]}})},db,business);
+  const accountRecords=new AccountRecordService({}, {}, notice,db,consent);
+  const contact=new AccountContactRecordService(accountRecords,notice,db,records,procedures,time,access,identity);
+  const payment=new (service('finance/payment-settlement.service','PaymentSettlementService'))(db,finance,inventory);
+  const {Module}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
+  class FixtureApp {}
+  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountRuntimeController],providers:[
+    AccountGuard,{provide:PrismaService,useValue:db},{provide:AccountRecordService,useValue:accountRecords},
+    {provide:AccountContactRecordService,useValue:contact},
+    ...[['online-booking/online-booking.service','OnlineBookingService'],['document-registry/account-document.service','AccountDocumentService'],
+      ['email-verification/email-verification.service','EmailVerificationService'],['notification/web-push.service','WebPushService'],
+      ['history/history.service','HistoryService']].map(([file,name])=>({provide:service(file,name),useValue:{}})),
+  ]})(FixtureApp);
+  const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
+  let tenant,platform;
+  const clients=[];
+  try {
+    await api.listen(0,'127.0.0.1');
+    const jwt=api.get(JwtService);
+    const date=new Date(Date.now()+7*86400000).toISOString().slice(0,10);
+    tenant=await db.tenant.create({data:{name:'Isolated quote '+randomUUID()}});
+    const tenantId=tenant.id;
+    await db.tenantAccess.create({data:{tenantId,status:'ACTIVE',commercialMode:'LIVE'}});
+    platform=await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
+    const profile=await db.profile.create({data:{tenantId,platformAccountId:platform.id,name:'Fixture',phones:[],emails:[],telegrams:[],customProfessions:[]}});
+    await db.workplace.create({data:{tenantId,profileId:profile.id,key:'studio',name:'Fixture',links:[]}});
+    await db.businessOperationalState.create({data:{tenantId,data:{days:[{workplaceId:'studio',date,from:'09:00',to:'18:00'}],breaks:[],
+      procedures:[{id:'haircut',name:'Haircut',duration:60,cost:{mode:'amount',amount:7000},workplaces:[{workplaceId:'studio'}]}]}}});
+    await db.businessAuxiliaryState.create({data:{tenantId,data:{wallets:[{id:'cash',name:'Касса'}]}}});
+    const seed=async(key,link=true)=>{
+      const account=await db.account.create({data:{email:randomUUID()+'@example.invalid',name:'Fixture '+key,passwordHash:'fixture'}});
+      clients.push(account.id);
+      if(link){
+        await db.accountTenantLink.create({data:{tenantId,accountId:account.id}});
+        await db.$executeRaw`INSERT INTO "TenantConsentEvent" ("id","tenantId","subjectType","subjectKey","contactType","contactValue","documentId","documentVersion","status","acceptedAt","source","occurredAt","createdAt")
+          VALUES (${randomUUID()},${tenantId},'ACCOUNT',${account.id},'','','pdn-consent',1,'accepted',NOW(),'isolated-fixture',NOW(),NOW())`;
+        await db.person.create({data:{tenantId,key,data:{key,id:key,name:account.name,email:account.email,emails:[account.email],accounts:[account.id],discountPercent:10}}});
+      }
+      return {key,account,headers:{'Content-Type':'application/json',authorization:'Bearer '+await jwt.signAsync({sub:account.id,kind:'account'})}};
+    };
+    const manual=await seed('manual'),deposit=await seed('deposit'),stranger=await seed('stranger',false);
+    await db.loyaltyDepositInstance.create({data:{id:randomUUID(),tenantId,depositId:randomUUID(),programId:'fixture-deposit',personKey:deposit.key,
+      person:{key:deposit.key},terms:{termMode:'dated',termStartDate:'2000-01-01',termEndDate:'2099-12-31',benefitType:'discount',benefitValue:20},
+      initialAmount:10000,principalBalance:10000,benefitBalance:0,balance:10000,status:'active',fundedAt:new Date(),fundingOperationId:randomUUID()}});
+    const base=await api.getUrl()+'/account/contacts/'+tenantId;
+    const body={workplaceKey:'studio',date,procedureIds:['haircut']};
+    const post=async(path,client,data=body)=>{
+      const response=await fetch(base+path,{method:'POST',headers:client?.headers||{'Content-Type':'application/json'},body:JSON.stringify(data)});
+      return {status:response.status,body:await response.json()};
+    };
+    assert.equal((await post('/record-quote',null)).status,401);
+    assert.equal((await post('/record-quote',stranger)).status,403);
+    for(const [client,from,total,discount] of [[manual,'10:00',6300,700],[deposit,'12:00',5600,1400]]){
+      const quote=await post('/record-quote',client);
+      assert.equal(quote.status,201,JSON.stringify(quote.body));
+      assert.deepEqual(quote.body,{planTotal:total,discountTotal:discount});
+      const created=await post('/records',client,{...body,from});
+      assert.equal(created.status,201,JSON.stringify(created.body));
+      const id=created.body.recordId;
+      assert.ok(id);
+      const persisted=await db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:'record',sourceId:id}}});
+      assert.equal(persisted.data.planTotal,total);
+      const history=await records.listForPeople(tenantId,[{key:client.key,id:client.key}]);
+      const row=history.find(x=>x.id===id);
+      assert.equal(row.finance.planTotal,total);
+      await payment.recordPayment(tenantId,{source:{type:'record',id},person:{key:client.key},workplace:'studio',occurredAt:new Date().toISOString(),
+        paymentTiming:'prepayment',settlement:row.finance,allocations:[{walletId:'cash',walletName:'Касса',amount:total}],serviceAmount:total});
+      const paid=await db.financeOperation.findMany({where:{tenantId,sourceType:'record',sourceId:id}});
+      assert.ok(paid.length>0);
+      assert.equal((await records.listForPeople(tenantId,[{key:client.key,id:client.key}])).find(x=>x.id===id).finance.planTotal,total);
+    }
+  } finally{
+    if(tenant)await db.tenant.delete({where:{id:tenant.id}});
+    if(clients.length)await db.account.deleteMany({where:{id:{in:clients}}});
+    if(platform)await db.platformAccount.delete({where:{id:platform.id}});
+    await api.close();
+  }
+});
