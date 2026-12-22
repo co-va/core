@@ -1,3 +1,4 @@
+import { lockTenantUEIInTx } from './uei-lock';
 // Core checks imported contact identity; deposit discount conflicts use Professional policy.
 import { deleteRecordRowsInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
 import { deletePersonChainInTx } from './person-deletion';
@@ -138,8 +139,14 @@ function personHasPhone(person: JsonObject, phone: unknown) {
 
 @Injectable()
 export class BusinessStateService {
-  transferState(tx: Prisma.TransactionClient, tenantId: string) { return captureOwnedState(tx, tenantId, ['Person', 'UeiState', 'BusinessOperationalState']); }
-  restoreTransfer(tx: Prisma.TransactionClient, tenantId: string, before: TransferState, after: TransferState, checkOnly = false) { return restoreOwnedState(tx,tenantId,['Person', 'UeiState', 'BusinessOperationalState'],before,after,checkOnly); }
+  async transferState(tx: Prisma.TransactionClient, tenantId: string) {
+    await lockTenantUEIInTx(tx, tenantId);
+    return captureOwnedState(tx, tenantId, ['Person', 'UeiState', 'BusinessOperationalState']);
+  }
+  async restoreTransfer(tx: Prisma.TransactionClient, tenantId: string, before: TransferState, after: TransferState, checkOnly = false) {
+    await lockTenantUEIInTx(tx, tenantId);
+    return restoreOwnedState(tx,tenantId,['Person', 'UeiState', 'BusinessOperationalState'],before,after,checkOnly);
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -199,6 +206,7 @@ export class BusinessStateService {
   }
 
   async importPerson(tenantId: string, input: JsonObject, targetId: string, tx: Prisma.TransactionClient, ownership: JsonObject = {}) {
+    await lockTenantUEIInTx(tx, tenantId);
     input={...input,...(input.birthday!==undefined?{birthDate:input.birthday}:{})};
     if(input.gender){
       const genders:JsonObject={'М':'male','м':'male','Мужской':'male','мужской':'male',
@@ -373,11 +381,23 @@ export class BusinessStateService {
   async updateUEI(tenantId: string, body: unknown, actor?: HistoryActor) {
     const source = objectValue(body);
     const uei = normalizeUEI(source.uei ?? source);
-    await withTenantHistoryActor(this.prisma, actor, tx => tx.ueiState.upsert({
-      where: { tenantId },
-      create: { tenantId, data: json(uei) },
-      update: { data: json(uei) },
-    }));
+    const hasExpected = Object.hasOwn(source, 'expectedUEI');
+    const expected = source.expectedUEI;
+    if (hasExpected && (!expected || typeof expected !== 'object' || Array.isArray(expected)
+      || !expected.entities || typeof expected.entities !== 'object' || Array.isArray(expected.entities)
+      || !expected.relations || typeof expected.relations !== 'object' || Array.isArray(expected.relations)
+      || !Array.isArray(expected.revoked))) throw new BadRequestException('Некорректная исходная версия связей.');
+    await withTenantHistoryActor(this.prisma, actor, async tx => {
+      await lockTenantUEIInTx(tx, tenantId);
+      const current = await tx.ueiState.findUnique({ where: { tenantId } });
+      if (hasExpected && canonicalJson(normalizeUEI(current?.data)) !== canonicalJson(normalizeUEI(expected)))
+        throw new ConflictException('Связи изменились. Обновите данные и повторите действие.');
+      return tx.ueiState.upsert({
+        where: { tenantId },
+        create: { tenantId, data: json(uei) },
+        update: { data: json(uei) },
+      });
+    });
     return uei;
   }
 

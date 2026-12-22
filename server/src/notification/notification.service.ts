@@ -1,3 +1,4 @@
+import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery } from './notification-delivery-claim';
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { AccountContactType } from '@prisma/client';
@@ -703,11 +704,29 @@ export class NotificationService {
   }
 
   async pendingEmailDeliveries(tenantId: string, limit = 100) {
+    await expireExternalDeliveryClaims(this.prisma, tenantId, 'EMAIL');
     return this.pendingDeliveries(tenantId, 'EMAIL', limit);
   }
 
   async pendingTelegramDeliveries(tenantId: string, limit = 100) {
+    await expireExternalDeliveryClaims(this.prisma, tenantId, 'TELEGRAM');
     return this.pendingDeliveries(tenantId, 'TELEGRAM', limit);
+  }
+
+  async claimEmailDelivery(tenantId: string, deliveryId: string) {
+    return claimExternalDelivery(this.prisma, tenantId, deliveryId, 'EMAIL');
+  }
+
+  async claimTelegramDelivery(tenantId: string, deliveryId: string) {
+    return claimExternalDelivery(this.prisma, tenantId, deliveryId, 'TELEGRAM');
+  }
+
+  async markEmailUnknown(tenantId: string, deliveryId: string) {
+    return markExternalDeliveryUnknown(this.prisma, tenantId, deliveryId, 'EMAIL');
+  }
+
+  async markTelegramUnknown(tenantId: string, deliveryId: string) {
+    return markExternalDeliveryUnknown(this.prisma, tenantId, deliveryId, 'TELEGRAM');
   }
 
   private async canSendDelivery(tenantId: string, notificationId: string, channel: 'EMAIL' | 'TELEGRAM') {
@@ -736,11 +755,7 @@ export class NotificationService {
 
   private async markDeliverySent(tenantId: string, deliveryId: string, channel: 'EMAIL' | 'TELEGRAM') {
     const now = new Date();
-    await this.prisma.$executeRaw`
-      UPDATE "NotificationDelivery"
-      SET "status" = 'sent', "sentAt" = ${now}, "failedAt" = NULL, "error" = ''
-      WHERE "tenantId" = ${tenantId} AND "id" = ${deliveryId} AND "channel" = ${channel}
-    `;
+    if (!await settleExternalDelivery(this.prisma, tenantId, deliveryId, channel, 'sent', now)) return null;
     return { deliveryId, status: 'sent', sentAt: now };
   }
 
@@ -765,11 +780,7 @@ export class NotificationService {
     const current = rows[0];
     const now = new Date();
     const message = text(error).slice(0, 2000);
-    await this.prisma.$executeRaw`
-      UPDATE "NotificationDelivery"
-      SET "status" = 'failed', "failedAt" = ${now}, "error" = ${message}
-      WHERE "tenantId" = ${tenantId} AND "id" = ${deliveryId} AND "channel" = ${channel}
-    `;
+    if (!await settleExternalDelivery(this.prisma, tenantId, deliveryId, channel, 'failed', now, message)) return null;
 
     if (current) {
       const identity = await this.accountIdentityByPhone(tenantId, current.personPhone);

@@ -1,3 +1,4 @@
+import { lockTenantUEIInTx } from './uei-lock';
 import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { resolvePersonalAccountIdentity } from '../loyalty/personal-account-state';
@@ -22,6 +23,7 @@ const personOf = (value: unknown) => {
 export async function deletePersonChainInTx(
   tx: Db, tenantId: string, key: string, releaseStock: (recordId: string) => Promise<void>,
 ) {
+  await lockTenantUEIInTx(tx, tenantId);
   const person = await tx.person.findUnique({ where: { tenantId_key: { tenantId, key } } });
   if (!person) return { deleted: 0 };
   const tenant = { tenantId };

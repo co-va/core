@@ -139,7 +139,7 @@ try {
   const correctionItem=(await prisma.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'CORRECT'}}})).id;
   const receiptId='original-receipt';
   await prisma.$transaction(tx=>service.createMovementInTx(tx,tenantId,{
-    movementId:receiptId,kind:'RECEIPT',sourceType:'inventory-manual',occurredAt:new Date().toISOString(),
+    movementId:receiptId,kind:'RECEIPT',sourceType:'inventory-manual',occurredAt:new Date('2020-01-02T10:00:00Z').toISOString(),
     lines:[{itemId:'CORRECT',direction:'IN',quantity:10,unitCost:5}],
   }));
   const correctionBalance=async()=>{const lines=await prisma.inventoryMovementLine.findMany({where:{tenantId,inventoryItemId:correctionItem}});
@@ -167,13 +167,48 @@ try {
   // Old linked correction documents remain immutable and are included in the root total.
   await prisma.$transaction(tx=>service.createMovementInTx(tx,tenantId,{
     kind:'CORRECTION',sourceType:'inventory-correction',sourceId:first.movementId,originalMovementId:first.movementId,
-    occurredAt:new Date().toISOString(),lines:[{itemId:'CORRECT',quantity:2,unitCost:5}],
+    occurredAt:new Date('2020-01-01T10:00:00Z').toISOString(),lines:[{itemId:'CORRECT',quantity:2,unitCost:5}],
   }));
   assert.equal(await correctionBalance(),12);
   await correct(13); assert.equal(await correctionBalance(),13);
   assert.equal((await corrections()).length,beforeNested.length+2);
   assert.equal(Number((await prisma.inventoryMovement.findUnique({where:{tenantId_movementId:{tenantId,movementId:receiptId}},include:{lines:true}})).lines[0].quantity),10);
   console.log('PASS: repeated and concurrent full movement corrections preserve original history and effective stock, including legacy nested facts');
+  // Force the existing latest-600 movement table to exclude the root and a backdated
+  // descendant. The exact existing GET query mode must still read the full chain.
+  await prisma.inventoryMovement.createMany({data:Array.from({length:601},(_,i)=>({
+    tenantId,movementId:'fixture-table-cutoff-'+i,kind:'ADJUSTMENT',occurredAt:new Date('2030-01-01T00:00:00Z'),
+  }))});
+  const limited=await service.snapshot(tenantId);
+  assert.equal(limited.movements.length,600);
+  assert.equal(limited.movements.some(row=>row.movementId===receiptId),false);
+  const {InventoryController}=require('../dist/inventory/inventory.controller.js');
+  const controller=new InventoryController(service,null,null,null);
+  const exact=await controller.snapshot({auth:{tenantId}},first.movementId);
+  assert.equal(exact.movementId,receiptId);
+  assert.match(exact.revision,/^[0-9a-f]{64}$/);
+  assert.equal(exact.facts.reduce((sum,row)=>sum+(row.direction==='OUT'?-row.quantity:row.quantity),0),13);
+  assert.equal((await service.correctionFacts(tenantId,receiptId)).revision,exact.revision);
+  const versioned=quantity=>service.correctMovement(tenantId,receiptId,{
+    expectedCorrectionRevision:exact.revision,lines:[{itemId:'CORRECT',direction:'IN',quantity,unitCost:5}],
+  });
+  const exclusive=await Promise.allSettled([versioned(14),versioned(15)]);
+  assert.equal(exclusive.filter(result=>result.status==='fulfilled').length,1);
+  assert.equal(exclusive.find(result=>result.status==='rejected').reason.status,409);
+  const accepted=exclusive.find(result=>result.status==='fulfilled').value.correction;
+  assert.equal(accepted.rootMovementId,receiptId);assert.equal(accepted.applied,true);
+  assert.ok(accepted.movementId);
+  assert.notEqual(accepted.revision,exact.revision);
+  assert.equal((await service.correctionFacts(tenantId,receiptId)).revision,accepted.revision);
+  const beforeRevisionRetry=await corrections();
+  const physical=await correctionBalance();
+  const noOp=await service.correctMovement(tenantId,receiptId,{
+    expectedCorrectionRevision:accepted.revision,lines:[{itemId:'CORRECT',direction:'IN',quantity:physical,unitCost:5}],
+  });
+  assert.deepEqual(noOp.correction,{rootMovementId:receiptId,movementId:null,applied:false,revision:accepted.revision});
+  assert.equal((await corrections()).length,beforeRevisionRetry.length);
+  console.log('PASS: exact correction root beyond latest 600, backdated facts, revision conflict and persisted/no-op acknowledgement');
+
 
   console.log('PASS: PostgreSQL inventory ranks create/insert/move/clear/mass/archive/constraint');
 } finally {

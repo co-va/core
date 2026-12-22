@@ -4,7 +4,7 @@ import { ConsentPolicyService } from '../tenant-document-archive/consent-policy.
 import { NotificationService } from '../notification/notification.service';
 import { CommunicationService } from './communication.service';
 import { normalizeMessagePurpose } from './message-purpose';
-import { ProfessionalEmailService } from './professional-email.service';
+import { ProfessionalEmailRejectedError, ProfessionalEmailService } from './professional-email.service';
 
 function text(value: unknown) {
   return String(value ?? '').trim();
@@ -120,7 +120,7 @@ export class EmailChannelService implements OnModuleInit, OnModuleDestroy {
     const rows = await this.prisma.$queryRaw<Array<{ tenantId: string }>>`
       SELECT DISTINCT "tenantId"
       FROM "NotificationDelivery"
-      WHERE "channel" = 'EMAIL' AND "status" = 'created'
+      WHERE "channel" = 'EMAIL' AND "status" IN ('created','processing')
     `;
     return rows.map((row) => row.tenantId);
   }
@@ -137,32 +137,33 @@ export class EmailChannelService implements OnModuleInit, OnModuleDestroy {
         for (const delivery of deliveries) {
           try {
             const allowed = await this.notifications.canSendEmailDelivery(tenantId, delivery.notificationId);
+            if (!await this.notifications.claimEmailDelivery(tenantId, delivery.deliveryId)) continue;
             if (!allowed) {
-              await this.notifications.markEmailFailed(
-                tenantId,
-                delivery.deliveryId,
-                'Отправка запрещена для purpose/канала',
-              );
-              failed += 1;
+              if (await this.notifications.markEmailFailed(tenantId, delivery.deliveryId, 'Отправка запрещена для purpose/канала'))
+                failed += 1;
               continue;
             }
-
-            await this.professionalEmail.send(tenantId, {
-              to: delivery.recipientKey,
-              subject: delivery.title || 'Уведомление',
-              text: delivery.body || delivery.title,
-              html: `<div style="font-family:Arial,sans-serif;white-space:pre-wrap">${escapeHtml(delivery.body || delivery.title)}</div>`,
-              tag: `notification-${text(delivery.purpose).toLowerCase() || 'message'}`,
-            });
-            await this.notifications.markEmailSent(tenantId, delivery.deliveryId);
-            sent += 1;
+            try {
+              await this.professionalEmail.send(tenantId, {
+                to: delivery.recipientKey,
+                subject: delivery.title || 'Уведомление',
+                text: delivery.body || delivery.title,
+                html: `<div style="font-family:Arial,sans-serif;white-space:pre-wrap">${escapeHtml(delivery.body || delivery.title)}</div>`,
+                tag: `notification-${text(delivery.purpose).toLowerCase() || 'message'}`,
+              });
+            } catch (error) {
+              if (error instanceof ProfessionalEmailRejectedError || error instanceof BadRequestException) {
+                if (await this.notifications.markEmailFailed(tenantId, delivery.deliveryId, error.message))
+                  failed += 1;
+              } else {
+                await this.notifications.markEmailUnknown(tenantId, delivery.deliveryId);
+              }
+              continue;
+            }
+            if (await this.notifications.markEmailSent(tenantId, delivery.deliveryId)) sent += 1;
           } catch (error) {
-            await this.notifications.markEmailFailed(
-              tenantId,
-              delivery.deliveryId,
-              error instanceof Error ? error.message : String(error),
-            );
-            failed += 1;
+            // An acknowledged message whose database receipt failed must never be resent.
+            this.logger.error(`Email delivery state for tenant ${tenantId}: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
       }

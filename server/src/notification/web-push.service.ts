@@ -1,4 +1,5 @@
-import { BadRequestException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery } from './notification-delivery-claim';
+import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import * as webpush from 'web-push';
 import { PrismaService } from '../prisma.service';
@@ -36,6 +37,7 @@ function validEndpoint(value: string) {
 
 @Injectable()
 export class WebPushService {
+  private readonly logger = new Logger(WebPushService.name);
   constructor(private readonly prisma: PrismaService) {}
 
   private vapid() {
@@ -189,22 +191,12 @@ export class WebPushService {
   }
 
   private async markSent(tenantId: string, deliveryId: string) {
-    const now = new Date();
-    await this.prisma.$executeRaw`
-      UPDATE "NotificationDelivery"
-      SET "status" = 'sent', "sentAt" = ${now}, "failedAt" = NULL, "error" = ''
-      WHERE "tenantId" = ${tenantId} AND "id" = ${deliveryId} AND "channel" = 'PUSH'
-    `;
+    return settleExternalDelivery(this.prisma, tenantId, deliveryId, 'PUSH', 'sent', new Date());
   }
 
   private async markFailed(tenantId: string, deliveryId: string, error: unknown) {
-    const now = new Date();
     const message = error instanceof Error ? error.message : text(error);
-    await this.prisma.$executeRaw`
-      UPDATE "NotificationDelivery"
-      SET "status" = 'failed', "failedAt" = ${now}, "error" = ${message.slice(0, 2000)}
-      WHERE "tenantId" = ${tenantId} AND "id" = ${deliveryId} AND "channel" = 'PUSH'
-    `;
+    return settleExternalDelivery(this.prisma, tenantId, deliveryId, 'PUSH', 'failed', new Date(), message);
   }
 
   private async removeEndpoint(endpoint: string) {
@@ -258,6 +250,7 @@ export class WebPushService {
   }
 
   async dispatchNotification(tenantId: string, notificationId: string) {
+    await expireExternalDeliveryClaims(this.prisma, tenantId, 'PUSH');
     if (!this.vapid().enabled) return { sent: 0, failed: 0 };
     this.configureSender();
     const rows = await this.prisma.$queryRaw<PushDeliveryRow[]>`
@@ -299,18 +292,27 @@ export class WebPushService {
         badgeCount: unreadByAccount.get(row.accountId) || 0,
         url: this.targetUrl(tenantId),
       });
+      if (!await claimExternalDelivery(this.prisma, tenantId, row.deliveryId, 'PUSH')) continue;
       try {
-        await webpush.sendNotification({
-          endpoint: row.endpoint,
-          keys: { p256dh: row.p256dh, auth: row.auth },
-        }, payload, { TTL: 86400, urgency: 'normal' });
-        await this.markSent(tenantId, row.deliveryId);
-        sent += 1;
+        try {
+          await webpush.sendNotification({
+            endpoint: row.endpoint,
+            keys: { p256dh: row.p256dh, auth: row.auth },
+          }, payload, { TTL: 86400, urgency: 'normal', timeout: 10_000 });
+        } catch (error) {
+          const statusCode = Number((error as { statusCode?: unknown })?.statusCode || 0);
+          if (statusCode >= 400 && statusCode < 500) {
+            if (await this.markFailed(tenantId, row.deliveryId, error)) failed += 1;
+            if (statusCode === 404 || statusCode === 410) await this.removeEndpoint(row.endpoint);
+          } else {
+            await markExternalDeliveryUnknown(this.prisma, tenantId, row.deliveryId, 'PUSH');
+          }
+          continue;
+        }
+        // Do not transform a storage failure after acceptance into a failed send.
+        if (await this.markSent(tenantId, row.deliveryId)) sent += 1;
       } catch (error) {
-        const statusCode = Number((error as { statusCode?: unknown })?.statusCode || 0);
-        if (statusCode === 404 || statusCode === 410) await this.removeEndpoint(row.endpoint);
-        await this.markFailed(tenantId, row.deliveryId, error);
-        failed += 1;
+        this.logger.error(`Push delivery state for tenant ${tenantId}: ${error instanceof Error ? error.message : text(error)}`);
       }
     }
     return { sent, failed };

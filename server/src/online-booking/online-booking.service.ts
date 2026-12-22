@@ -116,6 +116,13 @@ function uniqueStrings(value: unknown, normalize: (item: unknown) => string, lim
   return [...new Set(arrayValue(value).map(normalize).filter(Boolean))].slice(0, limit);
 }
 
+const MAX_ACCOUNT_PHOTO_LENGTH = 5_000_000;
+function assertAccountPhotoSize(value: unknown) {
+  const source = objectValue(value);
+  if (typeof source.photo === 'string' && source.photo.length > MAX_ACCOUNT_PHOTO_LENGTH)
+    throw new BadRequestException('Фотография слишком большая. Выберите изображение меньшего размера.');
+}
+
 function normalizeProfileData(value: unknown) {
   const source = objectValue(value);
   const gender = text(source.gender);
@@ -126,7 +133,7 @@ function normalizeProfileData(value: unknown) {
   return {
     gender: ['male', 'female'].includes(gender) ? gender : '',
     birthDate: dateValue(source.birthDate),
-    photo: text(source.photo).slice(0, 5_000_000),
+    photo: text(source.photo),
     phones: uniqueStrings(source.phones, (item) => {
       const value = text(item);
       return /^\+\d{8,15}$/.test(value) ? value : '';
@@ -136,6 +143,7 @@ function normalizeProfileData(value: unknown) {
       return value.includes('@') ? value.slice(0, 254) : '';
     }),
     telegram: text(source.telegram).slice(0, 100),
+    telegrams: uniqueStrings(source.telegrams, (item) => typeof item === 'string' ? text(item).slice(0, 100) : ''),
     links,
   };
 }
@@ -557,6 +565,7 @@ export class OnlineBookingService {
     const name = text(body.name);
     const phone = text(body.phone);
     const telegramId = text(body.telegramId);
+    assertAccountPhotoSize(body.profileData);
     const profileData = normalizeProfileData(body.profileData);
     const accountTerms = objectValue(body.accountTerms);
     if (!email || !email.includes('@')) throw new BadRequestException('Введите корректный email');
@@ -663,6 +672,7 @@ export class OnlineBookingService {
 
     const phone = text(body.phone) || account.phone;
     if (!/^\+\d{8,15}$/.test(phone)) throw new BadRequestException('Введите телефон полностью');
+    assertAccountPhotoSize(body.profileData);
     const profileData = body.profileData == null
       ? normalizeProfileData(account.profileData)
       : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });
@@ -850,6 +860,7 @@ export class OnlineBookingService {
     const name = text(body.name);
     const phone = text(body.phone);
     const telegramId = text(body.telegramId);
+    assertAccountPhotoSize(body.profileData);
     const profileData = normalizeProfileData(body.profileData);
     const accountTerms = objectValue(body.accountTerms);
     if (!email || !email.includes('@')) throw new BadRequestException('Введите корректный email');
@@ -931,6 +942,7 @@ export class OnlineBookingService {
     if (!account) throw new UnauthorizedException('Аккаунт не найден');
     const phone = text(body.phone) || account.phone;
     if (!/^\+\d{8,15}$/.test(phone)) throw new BadRequestException('Введите телефон полностью');
+    assertAccountPhotoSize(body.profileData);
     const profileData = body.profileData == null
       ? normalizeProfileData(account.profileData)
       : normalizeProfileData({ ...objectValue(account.profileData), ...objectValue(body.profileData) });

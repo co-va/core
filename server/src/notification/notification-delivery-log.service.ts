@@ -111,8 +111,11 @@ export class NotificationDeliveryLogService {
       WITH facts AS (
         SELECT 'n:' || n."id" AS "id", 'd:' || d."id" AS "attemptId", d."createdAt" AS "attemptCreatedAt", n."type" AS "eventType", n."title",
           person."recipientName", person."recipientCode", n."personPhone" AS phone, d."channel", d."recipientKey" AS address,
-          lower(d."status") AS status, n."createdAt", (SELECT min(j."scheduledFor") FROM "NotificationDelayedEventOutbox" j WHERE j."tenantId"=n."tenantId" AND j."notificationId"=n."id") AS "scheduledAt", d."sentAt",
-          d."deliveredAt", d."readAt", d."failedAt", NULL::text AS "reasonCode", d."error" AS "rawError"
+          CASE WHEN d."status"='processing' AND d."processingAt" < CURRENT_TIMESTAMP - INTERVAL '2 minutes'
+            THEN 'unknown' ELSE lower(d."status") END AS status, n."createdAt", (SELECT min(j."scheduledFor") FROM "NotificationDelayedEventOutbox" j WHERE j."tenantId"=n."tenantId" AND j."notificationId"=n."id") AS "scheduledAt", d."sentAt",
+          d."deliveredAt", d."readAt", d."failedAt", NULL::text AS "reasonCode",
+          CASE WHEN d."status"='processing' AND d."processingAt" < CURRENT_TIMESTAMP - INTERVAL '2 minutes'
+            THEN 'DELIVERY_RESULT_UNCONFIRMED' ELSE d."error" END AS "rawError"
         FROM "NotificationDelivery" d
         JOIN "Notification" n ON n."id" = d."notificationId" AND n."tenantId" = d."tenantId"
         LEFT JOIN LATERAL (

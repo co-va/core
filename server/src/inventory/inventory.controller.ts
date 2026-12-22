@@ -19,8 +19,10 @@ export class InventoryController {
     private readonly recovery: InventoryCriteriaRecoveryService) {}
 
   @Get()
-  snapshot(@Req() request: AuthenticatedRequest) {
-    return this.inventory.snapshot(request.auth!.tenantId);
+  snapshot(@Req() request: AuthenticatedRequest, @Query('correctionMovementId') correctionMovementId?: string) {
+    return correctionMovementId === undefined
+      ? this.inventory.snapshot(request.auth!.tenantId)
+      : this.inventory.correctionFacts(request.auth!.tenantId, correctionMovementId);
   }
 
   @Post('cost-repair/preview')

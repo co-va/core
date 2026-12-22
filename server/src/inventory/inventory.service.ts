@@ -2559,43 +2559,100 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
 
-  async correctMovement(tenantId: string, movementId: string, body: unknown) {
-    const source = objectValue(body);
-    await this.prisma.$transaction(async (tx: Tx) => {
+  private async correctionDocument(tx: Tx, tenantId: string, movementId: string): Promise<AnyRecord | null> {
+    return tx.inventoryMovement.findFirst({
+      where: { tenantId, movementId },
+      include: { lines: { include: { item: { select: { itemId: true } } }, orderBy: [{position:'asc'},{id:'asc'}] } },
+    });
+  }
+
+  private assertCorrectionRoot(original: AnyRecord) {
+    if (original.sourceType === 'inventory-purchase-order-cancelled') throw new BadRequestException('Этот приход уже отменён.');
+    if (original.kind === 'CORRECTION' || original.sourceType === 'inventory-correction')
+      throw new BadRequestException('Исправляйте исходное движение.');
+    if (original.sourceType === 'inventory-count' || original.lines.some((row: AnyRecord) => row.expectedQuantity != null && row.actualQuantity != null))
+      throw new BadRequestException('Физическую инвентаризацию корректируйте новой инвентаризацией.');
+  }
+
+  private async correctionLineage(tx: Tx, tenantId: string, original: AnyRecord) {
+    this.assertCorrectionRoot(original);
+    const lineage = new Set([original.movementId]);
+    const documents: AnyRecord[] = [original];
+    let frontier = [original.movementId];
+    while (frontier.length) {
+      const corrections: AnyRecord[] = await tx.inventoryMovement.findMany({
+        where: { tenantId, kind: 'CORRECTION', sourceType: 'inventory-correction',
+          status: 'completed', originalMovementId: { in: frontier } },
+        orderBy: [{createdAt:'asc'},{movementId:'asc'}],
+        include: { lines: { include: { item: { select: { itemId: true } } }, orderBy: [{position:'asc'},{id:'asc'}] } },
+      });
+      frontier = [];
+      for (const correction of corrections) {
+        if (correction.sourceId !== correction.originalMovementId || lineage.has(correction.movementId))
+          throw new BadRequestException('Не удалось однозначно определить историю корректировок.');
+        lineage.add(correction.movementId);
+        frontier.push(correction.movementId);
+        documents.push(correction);
+      }
+    }
+    const lines: AnyRecord[] = documents.flatMap(document=>document.lines);
+    const facts = lines.map(row=>({
+      itemId: row.item.itemId, direction: row.direction, quantity: decimalNumber(row.quantity), unitCost: decimalNumber(row.unitCost),
+      storageLocationId: row.storageLocationId, containerDelta: row.containerDelta, actualContainerCount: row.actualContainerCount,
+      expectedQuantity: row.expectedQuantity == null ? null : decimalNumber(row.expectedQuantity),
+      actualQuantity: row.actualQuantity == null ? null : decimalNumber(row.actualQuantity),
+    }));
+    // A revision is storage identity, not pricing/quantity mathematics. Include
+    // all persisted facts with stable document/line ordering for exact stale checks.
+    const revision = createHash('sha256').update(JSON.stringify(documents.slice().sort((a,b)=>a.movementId.localeCompare(b.movementId))
+      .map(document=>[document.movementId,document.kind,document.sourceType,document.sourceId,document.status,document.occurredAt,document.updatedAt,
+        document.lines.slice().sort((a:AnyRecord,b:AnyRecord)=>a.id.localeCompare(b.id)).map((row:AnyRecord)=>[
+          row.id,row.item.itemId,row.direction,String(row.quantity),String(row.unitCost),row.storageLocationId,row.containerDelta,
+          row.expectedQuantity == null ? null : String(row.expectedQuantity),row.actualQuantity == null ? null : String(row.actualQuantity),
+          row.actualContainerCount,row.expectedContainerCount,row.costKnown,
+        ])
+      ]))).digest('hex');
+    return {lines, facts, revision};
+  }
+
+  // Existing GET inventory query mode: resolve the exact root even when it is
+  // outside the latest-600 movement table. Never substitute partial snapshot data.
+  async correctionFacts(tenantId: string, clickedId: string) {
+    const id=text(clickedId);
+    if (!id) throw new BadRequestException('Движение не выбрано.');
+    return this.prisma.$transaction(async (tx: Tx) => {
+      let root=await this.correctionDocument(tx,tenantId,id);
+      const traversed=new Set<string>();
+      while (root && (root.kind === 'CORRECTION' || root.sourceType === 'inventory-correction')) {
+        if (root.kind !== 'CORRECTION' || root.sourceType !== 'inventory-correction'
+          || root.status !== 'completed' || !root.originalMovementId || root.sourceId !== root.originalMovementId
+          || traversed.has(root.movementId))
+          throw new BadRequestException('Не удалось однозначно определить исходное движение.');
+        traversed.add(root.movementId);
+        root=await this.correctionDocument(tx,tenantId,root.originalMovementId);
+      }
+      if (!root) throw new NotFoundException('Движение не найдено');
+      const movementId=text(root.movementId);
       await tx.$queryRaw`SELECT id FROM "InventoryMovement"
         WHERE "tenantId"=${tenantId} AND "movementId"=${movementId} FOR UPDATE`;
-      const original = await tx.inventoryMovement.findFirst({
-        where: { tenantId, movementId },
-        include: { lines: { include: { item: { select: { itemId: true } } } } },
-      });
+      const original=await this.correctionDocument(tx,tenantId,movementId);
       if (!original) throw new NotFoundException('Движение не найдено');
-      if(original.sourceType==='inventory-purchase-order-cancelled')throw new BadRequestException('Этот приход уже отменён.');
-      if (original.kind === 'CORRECTION' || original.sourceType === 'inventory-correction')
-        throw new BadRequestException('Исправляйте исходное движение.');
-      if (original.sourceType === 'inventory-count' || original.lines.some((row: AnyRecord) => row.expectedQuantity != null && row.actualQuantity != null))
-        throw new BadRequestException('Физическую инвентаризацию корректируйте новой инвентаризацией.');
-      // The requested quantities describe the full corrected original, not another delta.
-      // Keep every historical correction as a fact, including old explicitly nested corrections.
-      // The original row is locked above; all corrections to the root serialize on that lock.
-      const lineage = new Set([movementId]);
-      const correctionLines: AnyRecord[] = [];
-      let frontier = [movementId];
-      while (frontier.length) {
-        const corrections = await tx.inventoryMovement.findMany({
-          where: { tenantId, kind: 'CORRECTION', sourceType: 'inventory-correction',
-            status: 'completed', originalMovementId: { in: frontier } },
-          include: { lines: { include: { item: { select: { itemId: true } } } } },
-        });
-        frontier = [];
-        for (const correction of corrections) {
-          if (correction.sourceId !== correction.originalMovementId || lineage.has(correction.movementId))
-            throw new BadRequestException('Не удалось однозначно определить историю корректировок.');
-          lineage.add(correction.movementId);
-          frontier.push(correction.movementId);
-          correctionLines.push(...correction.lines);
-        }
-      }
-      const effectiveLines = [...original.lines, ...correctionLines];
+      const {facts,revision}=await this.correctionLineage(tx,tenantId,original);
+      return { movementId,kind:original.kind,sourceType:original.sourceType,status:original.status,
+        occurredAt:original.occurredAt,note:original.note,facts,revision };
+    }, {timeout:30000});
+  }
+
+  async correctMovement(tenantId: string, movementId: string, body: unknown) {
+    const source = objectValue(body);
+    const correction = await this.prisma.$transaction(async (tx: Tx) => {
+      await tx.$queryRaw`SELECT id FROM "InventoryMovement"
+        WHERE "tenantId"=${tenantId} AND "movementId"=${movementId} FOR UPDATE`;
+      const original = await this.correctionDocument(tx,tenantId,movementId);
+      if (!original) throw new NotFoundException('Движение не найдено');
+      const {lines:effectiveLines,facts,revision}=await this.correctionLineage(tx,tenantId,original);
+      if (Object.hasOwn(source,'expectedCorrectionRevision') && source.expectedCorrectionRevision !== revision)
+        throw new ConflictException('Движение изменилось. Обновите данные и повторите корректировку.');
       const requestedIds = [...new Set<string>((Array.isArray(source.lines) ? source.lines : [])
         .map((row: AnyRecord) => text(row?.itemId)).filter(Boolean))];
       const touched = [...new Set<string>([...requestedIds, ...effectiveLines.map((row: AnyRecord) => row.item.itemId)])];
@@ -2606,10 +2663,6 @@ export class InventoryService {
         select: { itemId: true, unit: true, receiptUnit: true, grossWeight: true, tareWeight: true,
           packageQuantity: true, nominalQuantity: true, nominalUnit: true, conversionRules: true },
       });
-      const facts = effectiveLines.map((row: AnyRecord) => ({
-        itemId: row.item.itemId, direction: row.direction, quantity: row.quantity, unitCost: row.unitCost,
-        storageLocationId: row.storageLocationId, containerDelta: row.containerDelta, actualContainerCount: row.actualContainerCount,
-      }));
       const planned = await planProfessionalPurchaseOrder('movement-correction', {
         kind: original.kind, sourceType: original.sourceType, facts, rows: source.lines, items: desiredItems,
       });
@@ -2619,8 +2672,8 @@ export class InventoryService {
         (row.containerDelta != null && !Number.isSafeInteger(row.containerDelta)) ||
         (row.unitCost !== null && (!Number.isFinite(row.unitCost) || row.unitCost < 0))))
         throw new BadRequestException('Некорректный план корректировки.');
-      if (!planned.lines.length) return;
-      await this.createMovementInTx(tx, tenantId, {
+      if (!planned.lines.length) return {rootMovementId:movementId,movementId:null,applied:false,revision};
+      const created = await this.createMovementInTx(tx, tenantId, {
         kind: 'CORRECTION',
         sourceType: 'inventory-correction',
         sourceId: movementId,
@@ -2634,9 +2687,11 @@ export class InventoryService {
         note: optionalText(source.note) || 'Корректировка движения',
         lines: planned.lines,
       });
+      const next = await this.correctionLineage(tx,tenantId,original);
+      return {rootMovementId:movementId,movementId:created.movementId,applied:true,revision:next.revision};
     }, { timeout: 30000 });
 
-    return this.snapshot(tenantId);
+    return {...await this.snapshot(tenantId), correction};
   }
 
   async resolveTransferredItem(tenantId: string, input: AnyRecord, tx: Tx) {
