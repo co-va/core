@@ -196,12 +196,12 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   await policy('loyalty.changed',{enabled:true,delayMinutes:0});
   await policy('personal-account.changed',{enabled:true,delayMinutes:0});
   const programId='notify-deposit-'+randomUUID();
-  await db.loyaltyDepositProgram.create({data:{tenantId,programId,data:{id:programId,name:'Fixture program',status:'active',amountMode:'fixed',amount:12000,benefitType:'none',showToAll:true}}});
-  const deposit=await request('POST','/loyalty/deposits/fund',{programId,person:client.person,amount:6000,walletId:'cash',walletName:'Касса',occurredAt:new Date().toISOString()});
+  await db.loyaltyDepositProgram.create({data:{tenantId,programId,data:{id:programId,name:'Fixture program',status:'active',amountMode:'fixed',amount:12000,benefitType:'none',termMode:'dated',termStartDate:'2000-01-01',termEndDate:'2099-12-31',showToAll:true}}});
+  const deposit=await request('POST','/loyalty/deposits/fund',{programId,person:client.person,amount:6000,walletId:'cash',walletName:'Касса',occurredAt:past+'T08:00:00Z'});
   assert.equal(deposit.balance,6000);assert.ok(deposit.fundingOperationId);
   const [depositNotice]=await checkType('loyalty.changed',deposit.depositId);
   const paPath='/loyalty/personal-accounts/person/'+client.person.key;
-  const account=await request('POST',paPath+'/fund',{amount:5000,walletId:'cash',walletName:'Касса',occurredAt:new Date().toISOString()});
+  const account=await request('POST',paPath+'/fund',{amount:5000,walletId:'cash',walletName:'Касса',occurredAt:past+'T08:15:00Z'});
   assert.equal(account.balance,5000);
   const [fundNotice]=await checkType('personal-account.changed',client.person.key);
   const liveFunding=await mail.dispatchPendingNotifications();assert.equal(liveFunding.sent,2);
