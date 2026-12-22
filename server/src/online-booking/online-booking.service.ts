@@ -1227,8 +1227,28 @@ export class OnlineBookingService {
     });
     const groups = await Promise.all(links.map(async (link) => {
       try {
-        const rows = await this.getMyRecords(link.tenantId, accountId);
-        return arrayValue(rows).map((row) => ({ ...row, tenantId: link.tenantId }));
+        const rows = arrayValue(await this.getMyRecords(link.tenantId, accountId));
+        if (!rows.length) return [];
+        const keys = [...new Set(rows.map((row) => text(row.workplaceId || row.workplaceKey)).filter(Boolean))];
+        const [profile, workplaces] = await Promise.all([
+          this.prisma.profile.findFirst({ where: { tenantId: link.tenantId }, orderBy: { createdAt: 'asc' },
+            select: { name: true, surname: true } }),
+          this.prisma.workplace.findMany({ where: { tenantId: link.tenantId, key: { in: keys } },
+            select: { key: true, name: true, city: true, address: true } }),
+        ]);
+        const professionalName = [profile?.name, profile?.surname].filter(Boolean).join(' ').trim();
+        const places = new Map(workplaces.map((place) => [place.key, place]));
+        return rows.map((row) => {
+          const place = places.get(text(row.workplaceId || row.workplaceKey));
+          return {
+            ...row,
+            tenantId: link.tenantId,
+            professionalName: text(row.professionalName) || professionalName,
+            workplaceName: text(row.workplaceName || row.workplaceTitle) || place?.name || '',
+            workplaceCity: text(row.workplaceCity) || place?.city || '',
+            workplaceAddress: text(row.workplaceAddress) || place?.address || '',
+          };
+        });
       } catch {
         return [];
       }

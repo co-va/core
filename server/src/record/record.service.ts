@@ -132,6 +132,12 @@ export class RecordService {
     )).percent;
   }
 
+  async bookingSettlement(tenantId: string, person: JsonObject, visitDate: unknown, procedures: JsonObject[],
+    products: JsonObject[] = [], loyaltyProgram: unknown = null) {
+    const pricePercent = await this.pricePercent(tenantId, person, loyaltyProgram, visitDate);
+    return this.finance.calculateSettlement(this.settlementSources(procedures, products), pricePercent);
+  }
+
   private async validateAvailability(
     tenantId: string,
     { date, workplaceId, from, to }: { date: string; workplaceId: string; from: string; to: string },
@@ -258,8 +264,7 @@ export class RecordService {
     const group = normalizeGroup(input.group, person, groupCapacityFromProcedures(procedureSnapshots));
     if (group?.participants?.length) person = clone(group.participants[0]);
     const loyaltyProgram = nullableObject(input.loyaltyProgram);
-    const pricePercent = await this.pricePercent(tenantId, person, loyaltyProgram, date);
-    const settlement = await this.finance.calculateSettlement(this.settlementSources(procedureSnapshots, products), pricePercent);
+    const settlement = await this.bookingSettlement(tenantId, person, date, procedureSnapshots, products, loyaltyProgram);
 
     const now = new Date().toISOString();
     const createdAt = text(input.createdAt) || now;
