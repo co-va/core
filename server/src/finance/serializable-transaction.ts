@@ -2,8 +2,13 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
 
 function retryable(error: unknown) {
-  const code=error && typeof error==='object' && 'code' in error ? String(error.code) : '';
-  return code==='P2034'||code==='40001';
+  const value=error && typeof error==='object' ? error as {code?:unknown;meta?:{code?:unknown}} : null;
+  const code=String(value?.code ?? '');
+  // Prisma wraps raw SQL failures as P2010. PostgreSQL's SQLSTATE is in
+  // meta.code, not the top-level Prisma code; only known transaction aborts
+  // can be replayed. Do not retry other raw errors or uncertain commits.
+  const sqlState=code==='P2010'?String(value?.meta?.code ?? ''):code;
+  return code==='P2034'||sqlState==='40001'||sqlState==='40P01';
 }
 
 // Replay only an entire, definitely rolled-back serializable DB transaction;

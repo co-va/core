@@ -56,7 +56,16 @@ test('assigning an unpaid program is durable, idempotent and adds no ledger entr
     deposits.createFundingOperation=async(...args)=>{
       attemptedIds.add(args[3]);
       await actualFunding(...args);
-      if(++attempts<=3)throw Object.assign(Error('Isolated aborted serializable deposit funding after real ledger insert'),{code:'P2034'});
+      attempts++;
+      if(attempts<=2)throw Object.assign(Error('Isolated aborted serializable deposit funding after real ledger insert'),{code:'P2034'});
+      if(attempts===3){
+        // Exercise the real Prisma raw-query rejection shape. The preceding
+        // ledger writes and this transaction must be rolled back, not retried
+        // individually; PostgreSQL reports SQLSTATE 40001 in P2010.meta.code.
+        try { await args[0].$executeRawUnsafe("DO $$ BEGIN RAISE EXCEPTION 'Isolated serialization abort' USING ERRCODE = '40001'; END; $$"); }
+        catch(error){assert.equal(error.code,'P2010');assert.equal(error.meta?.code,'40001');throw error;}
+        assert.fail('Expected PostgreSQL transaction abort');
+      }
     };
     const funded = await deposits.fund(tenantId, { programId, person: { key: personKey },
       amount: 600, walletId: 'cash', walletName: 'Касса', occurredAt: now.toISOString() });
