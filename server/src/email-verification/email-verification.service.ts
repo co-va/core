@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomBytes } from 'crypto';
 import { PrismaService } from '../prisma.service';
 import { TransactionalEmailService } from '../transactional-email/transactional-email.service';
@@ -126,11 +126,25 @@ export class EmailVerificationService {
     });
 
     const url = this.verifyUrl(kind, token);
-    await this.email.send({
-      to: email,
-      tag: 'email-verification',
-      ...verificationEmail(kind, email, url),
-    });
+    try {
+      await this.email.send({
+        to: email,
+        tag: 'email-verification',
+        ...verificationEmail(kind, email, url),
+      });
+    } catch (error) {
+      // TransactionalEmailService raises 503 only before SMTP is attempted
+      // (unsupported provider or missing settings). Remove this exact unused
+      // ticket so a retry after configuration recovery is not throttled.
+      // An uncertain SMTP/502 failure may already have delivered a valid
+      // link; preserve that ticket and the established resend cooldown.
+      if (error instanceof ServiceUnavailableException) {
+        await this.prisma.$executeRaw`
+          DELETE FROM "EmailVerificationTicket" WHERE "id" = ${ticketId} AND "usedAt" IS NULL
+        `;
+      }
+      throw error;
+    }
     return { accepted: true, sent: true, throttled: false };
   }
 

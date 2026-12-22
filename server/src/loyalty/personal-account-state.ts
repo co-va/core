@@ -84,9 +84,9 @@ function percent(value: unknown, fallback = 100) {
   return Math.max(0, Math.min(100, Math.round(raw * 100) / 100));
 }
 
-export class MissingPersonalAccountPerson extends BadRequestException {}
+class MissingPersonalAccountPerson extends BadRequestException {}
 
-async function resolvePersonalAccountIdentity(db: Db, tenantId: string, personKeyValue: unknown): Promise<PersonalAccountIdentity> {
+export async function resolvePersonalAccountIdentity(db: Db, tenantId: string, personKeyValue: unknown): Promise<PersonalAccountIdentity> {
   const requestedKey = text(personKeyValue);
   if (!requestedKey) throw new BadRequestException('Человек не выбран');
   const [rows, identityRow] = await Promise.all([

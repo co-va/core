@@ -248,3 +248,61 @@ test('User reads only the selected tenant record, even when both share one recor
     await api.close();
   }
 });
+
+test('definite pre-SMTP configuration failure does not consume email verification resend cooldown',{skip:!fixture},async()=>{
+  const dbUrl=new URL(process.env.DATABASE_URL);
+  assert.equal(dbUrl.hostname,'127.0.0.1');
+  assert.equal(dbUrl.port,'54329');
+  assert.equal(dbUrl.pathname,'/book_staging');
+  const req=createRequire(new URL('../server/package.json',import.meta.url));
+  const {PrismaService}=req('./dist/prisma.service.js');
+  const {EmailVerificationService}=req('./dist/email-verification/email-verification.service.js');
+  const {TransactionalEmailService}=req('./dist/transactional-email/transactional-email.service.js');
+  const {BadGatewayException}=req('@nestjs/common');
+  const db=new PrismaService();
+  const accounts=[],platformAccounts=[];
+  const oldProvider=process.env.TRANSACTIONAL_EMAIL_PROVIDER;
+  try{
+    // Exercise actual known pre-SMTP exception, without any real external mail.
+    process.env.TRANSACTIONAL_EMAIL_PROVIDER='isolated-unsupported-provider';
+    const unavailable=new EmailVerificationService(db,new TransactionalEmailService());
+    const delivered=[];
+    const fakeSuccess=new EmailVerificationService(db,{send:async(data)=>{delivered.push(data.to);return {messageId:'fixture'};}});
+    const uncertain=new EmailVerificationService(db,{send:async()=>{throw new BadGatewayException('Isolated uncertain SMTP result');}});
+    for(const kind of ['ACCOUNT','PLATFORM']){
+      const create=async()=>{
+        const model=kind==='ACCOUNT'?db.account:db.platformAccount;
+        const row=await model.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
+        (kind==='ACCOUNT'?accounts:platformAccounts).push(row.id);
+        return row;
+      };
+      const request=(service,id)=>kind==='ACCOUNT'?service.requestAccount(id):service.requestPlatform(id);
+      const ticketCount=async(id)=>(await db.$queryRaw`SELECT COUNT(*)::int AS count FROM "EmailVerificationTicket"
+        WHERE "subjectKind"=${kind} AND ("accountId"=${id} OR "platformAccountId"=${id}) AND "usedAt" IS NULL`)[0].count;
+      const definite=await create();
+      await assert.rejects(()=>request(unavailable,definite.id),/Неподдерживаемый провайдер/);
+      assert.equal(await ticketCount(definite.id),0);
+      assert.deepEqual(await request(fakeSuccess,definite.id),{accepted:true,sent:true,throttled:false});
+      assert.equal(delivered.at(-1),definite.email);
+      assert.equal(await ticketCount(definite.id),1);
+      assert.deepEqual(await request(fakeSuccess,definite.id),{accepted:true,sent:false,throttled:true});
+      const maybeSent=await create();
+      await assert.rejects(()=>request(uncertain,maybeSent.id),/uncertain SMTP/);
+      assert.equal(await ticketCount(maybeSent.id),1);
+      assert.deepEqual(await request(fakeSuccess,maybeSent.id),{accepted:true,sent:false,throttled:true});
+    }
+    assert.equal(delivered.length,2);
+  }finally{
+    if(oldProvider===undefined)delete process.env.TRANSACTIONAL_EMAIL_PROVIDER;
+    else process.env.TRANSACTIONAL_EMAIL_PROVIDER=oldProvider;
+    if(accounts.length){
+      await db.$executeRaw`DELETE FROM "EmailVerificationTicket" WHERE "accountId"=ANY(${accounts}::text[])`;
+      await db.account.deleteMany({where:{id:{in:accounts}}});
+    }
+    if(platformAccounts.length){
+      await db.$executeRaw`DELETE FROM "EmailVerificationTicket" WHERE "platformAccountId"=ANY(${platformAccounts}::text[])`;
+      await db.platformAccount.deleteMany({where:{id:{in:platformAccounts}}});
+    }
+    await db.$disconnect();
+  }
+});
