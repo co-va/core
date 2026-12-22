@@ -324,12 +324,19 @@ export class PaymentSettlementService {
       if (!prepayment && !historicalRecordPayment && source.type === 'record' && fullyPaid) {
         const row = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: source.id } } });
         const record = objectValue(row?.data);
-        if (row && Array.isArray(record.consumableTemplates) && record.consumableTemplates.length) {
+        if (row) {
           const facts=await readProfessionalRecordStockFacts(tx,tenantId,source.id,[]);
           if(!facts)throw new ConflictException('Запись расхода изменилась.');
-          const plan=await planProfessionalStock('post',facts);
-          if(plan.recipe?.posted!==true)throw new ConflictException('Professional не подтвердил проведение расхода.');
-          await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,source.id,[],plan);
+          const hasConcrete=Array.isArray(record.consumableTemplates)&&record.consumableTemplates.length>0;
+          if(hasConcrete||facts.procedureGroupNorms.length){
+            const plan=await planProfessionalStock('post',facts);
+            if(!plan.recipe||hasConcrete&&plan.recipe.posted!==true)
+              throw new ConflictException('Professional не подтвердил проведение расхода.');
+            // During a rolling release an older planner may legitimately
+            // return no group facts. Do not mark an unposted norm as used.
+            if(plan.recipe.posted||Array.isArray(plan.recipe.consumptionGroupExpenses))
+              await this.inventory.persistProfessionalRecordStockPlanInTx(tx,tenantId,source.id,[],plan);
+          }
         }
       }
       await this.saveSettlement(tx, tenantId, source, settlement);

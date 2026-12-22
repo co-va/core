@@ -78,7 +78,7 @@ assert.deepEqual(moved.ranks.map(row=>row.position),[1,2,3,5]);
 
 const methods=[
   source.slice(source.indexOf('  private async lockInventoryOrder('),source.indexOf('  private stockCardProposal(')),
-  source.slice(source.indexOf('  async archiveSelectedItems('),source.indexOf('  async updateItem(')),
+  source.slice(source.indexOf('  private async unlinkArchivedConsumptionMembers('),source.indexOf('  async updateItem(')),
   source.slice(source.indexOf('  async repairItemPositions('),source.lastIndexOf('\n}')),
 ];
 assert.ok(methods.every(text=>text.length>100));
@@ -86,7 +86,7 @@ const Prisma={sql:(strings,...values)=>({values}),join:(values)=>({joined:values
 const stripped=stripTypeScriptTypes('class RankStorage {'+methods.join('\n')+'}');
 const Engine=new Function('Prisma','objectValue','text','BadRequestException','planProfessionalPurchaseOrder',stripped+';return RankStorage;')(
   Prisma,value=>value&&typeof value==='object'?value:{},value=>String(value??'').trim(),Error,planWithProfessionalFixture);
-function fixture(rows, offers=[]){
+function fixture(rows, offers=[], groups=[]){
   let writes=0,locks=0;
   const matches=(row,where)=>Object.entries(where).every(([key,value])=>value&&typeof value==='object'&&'in' in value
     ? value.in.includes(row[key]) : row[key]===value);
@@ -101,7 +101,13 @@ function fixture(rows, offers=[]){
     inventorySupplierOffer:{updateMany:async({where,data})=>{
       const selected=offers.filter(row=>matches(row,where));selected.forEach(row=>Object.assign(row,data));return {count:selected.length};
     }},
-    $executeRaw:async query=>{
+    $executeRaw:async (query,...parameters)=>{
+      if(Array.isArray(query)&&query.join('').includes('UPDATE "InventoryConsumptionGroup"')){
+        const [ids,tenantId]=parameters;
+        for(const group of groups)if(group.tenantId===tenantId&&!group.archivedAt)
+          group.itemIds=group.itemIds.filter(id=>!ids.values[0].joined.includes(id));
+        return;
+      }
       assert.equal(query.values[1],'tenant');
       for(const entry of query.values[0].joined){
         const [id,position]=entry.values;
@@ -166,7 +172,11 @@ const offers=[
   {tenantId:'tenant',inventoryItemId:'Wella0',isActive:true},
   {tenantId:'foreign',inventoryItemId:'CHI1',isActive:true},
 ];
-const archive=fixture(archiveRows,offers);
+const groups=[
+  {tenantId:'tenant',itemIds:['CHI-1','CHI-2']},
+  {tenantId:'foreign',itemIds:['CHI-1']},
+];
+const archive=fixture(archiveRows,offers,groups);
 const archived=await archive.engine.archiveSelectedItems('tenant',{itemIds:['CHI-1']});
 assert.deepEqual(archived.archivedItemIds,['CHI-1']);
 assert.deepEqual(archived.positions.map(row=>row.position),[1,2,3,4]);
@@ -175,6 +185,7 @@ assert.ok(archiveRows[1].archivedAt instanceof Date);
 assert.equal(archiveRows[0].balance,110);
 assert.deepEqual(offers.map(row=>row.isActive),[false,false,true,true]);
 assert.equal(offers[0].catalogItemId,'historical');
+assert.deepEqual(groups.map(group=>group.itemIds),[['CHI-2'],['CHI-1']]);
 offers[0].isActive=true;
 assert.deepEqual((await archive.engine.archiveSelectedItems('tenant',{itemIds:['CHI-1']})).positions,[]);
 assert.equal(offers[0].isActive,false);
