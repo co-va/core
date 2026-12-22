@@ -1,0 +1,113 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {randomUUID} from 'node:crypto';
+
+test('purchase payment, supplier return and refund accept only exact repeated persisted commands',
+  {skip:process.env.PURCHASE_RUNTIME_TEST!=='isolated-postgres'},async()=>{
+  const url=new URL(process.env.DATABASE_URL);
+  assert.equal(url.hostname,'127.0.0.1');assert.equal(url.port,'54329');assert.equal(url.pathname,'/book_staging');
+  const req=createRequire(new URL('../server/package.json',import.meta.url));
+  const service=(file,name)=>req('./dist/'+file+'.js')[name];
+  const db=new (service('prisma.service','PrismaService'))();
+  const access=new (service('saas-access/saas-access.service','SaasAccessService'))(db);
+  const finance=new (service('finance/finance.service','FinanceService'))(db,access);
+  const inventory=new (service('inventory/inventory.service','InventoryService'))(db,finance,
+    new (service('inventory/inventory-criteria.service','InventoryCriteriaService'))(db));
+  const tid='isolated-purchase-'+randomUUID();
+  try{
+    await db.tenant.create({data:{id:tid,name:'Isolated exact purchase retry'}});
+    await db.tenantAccess.create({data:{tenantId:tid,status:'ACTIVE',commercialMode:'LIVE'}});
+    await db.businessAuxiliaryState.create({data:{tenantId:tid,data:{wallets:[{id:'cash',name:'Касса'},{id:'bank',name:'Банк'}]}}});
+    await db.inventoryStorageLocation.create({data:{tenantId:tid,locationId:'secondary',name:'Второй склад'}});
+    await inventory.createItem(tid,{itemId:'ITEM',manufacturer:'FIXTURE',name:'Isolated item',unit:'шт.',packageQuantity:1,referencePrice:100});
+    const create=async note=>{
+      await inventory.createPurchaseOrder(tid,{supplier:'Fixture supplier',note,lines:[{itemId:'ITEM',packages:3,packPrice:100}]});
+      const order=await db.inventoryPurchaseOrder.findFirst({where:{tenantId:tid,note},include:{lines:true}});
+      assert.ok(order);return order;
+    };
+    const getOrder=id=>db.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId:tid,orderId:id}}});
+    const paidAt='2026-01-02T10:00:00.000Z',receivedAt='2026-01-03T10:00:00.000Z',returnedAt='2026-01-04T10:00:00.000Z';
+    const paymentCount=orderId=>db.financeOperation.count({where:{tenantId:tid,sourceType:'inventory-purchase-order',sourceId:orderId,status:'completed'}});
+    const conflicts=async fn=>assert.rejects(fn,error=>error?.status===409);
+    const order=await create('unscoped');
+    const payment={walletId:'cash',walletName:'Касса',paidAt,supplierInvoiceNumber:'A1',
+      expectedUpdatedAt:order.updatedAt.toISOString(),paymentAllocations:[{walletId:'cash',walletName:'Касса',amount:300}]};
+    await inventory.payPurchaseOrder(tid,order.orderId,payment);
+    const paid=await getOrder(order.orderId);assert.ok(paid.financeOperationId);
+    await inventory.payPurchaseOrder(tid,order.orderId,payment);
+    await conflicts(()=>inventory.payPurchaseOrder(tid,order.orderId,{...payment,paidAt:'2026-01-02T11:00:00.000Z'}));
+    await conflicts(()=>inventory.payPurchaseOrder(tid,order.orderId,{...payment,walletId:'bank'}));
+    await conflicts(()=>inventory.payPurchaseOrder(tid,order.orderId,{...payment,supplierInvoiceNumber:'A2'}));
+    assert.equal(await paymentCount(order.orderId),1);
+    await inventory.receivePurchaseOrder(tid,order.orderId,{receivedAt,storageLocationId:'primary'});
+    const received=await getOrder(order.orderId);assert.equal(received.status,'received');
+    const command={returnId:'same-return',storageLocationId:'primary',receiptMovementId:received.receiptMovementId,
+      occurredAt:returnedAt,note:'Fixture return',lines:[{lineId:order.lines[0].id,itemId:'ITEM',packages:1,reason:'Defective'}]};
+    const returned=await inventory.returnPurchaseOrderToSupplier(tid,order.orderId,command);
+    assert.deepEqual(returned.supplierReturn,{orderId:order.orderId,returnId:'same-return',movementId:'inventory-supplier-return-same-return',
+      storageLocationId:'primary',claimIds:returned.supplierReturn.claimIds,applied:true});
+    const retry=await inventory.returnPurchaseOrderToSupplier(tid,order.orderId,command);
+    assert.deepEqual(retry.supplierReturn,{...returned.supplierReturn,applied:false});
+    for(const changed of [
+      {...command,storageLocationId:'secondary'},
+      {...command,receiptMovementId:'unrelated-receipt'},
+      {...command,occurredAt:'2026-01-04T11:00:00.000Z'},
+      {...command,note:'Other note'},
+      {...command,lines:[{...command.lines[0],packages:2}]},
+      {...command,lines:[{...command.lines[0],reason:'Other reason'}]},
+    ])await conflicts(()=>inventory.returnPurchaseOrderToSupplier(tid,order.orderId,changed));
+    const claims=await db.inventorySupplierClaim.findMany({where:{tenantId:tid,orderId:order.orderId}});
+    assert.equal(claims.length,1);const claim=claims[0];
+    assert.equal(claim.claimId,returned.supplierReturn.claimIds[0]);assert.equal(claim.packages,1);
+    const movement=await db.inventoryMovement.findUnique({where:{tenantId_movementId:{tenantId:tid,movementId:claim.movementId}},include:{lines:true}});
+    assert.equal(movement.lines.length,1);assert.equal(Number(movement.lines[0].quantity),1);
+    assert.equal(movement.lines[0].storageLocationId,'primary');
+
+    const refund={settlementId:'same-refund',walletId:'cash',walletName:'Касса',amount:25,occurredAt:'2026-01-05T10:00:00.000Z'};
+    await inventory.refundSupplierClaim(tid,claim.claimId,refund);
+    await inventory.refundSupplierClaim(tid,claim.claimId,refund);
+    for(const changed of [{...refund,walletId:'bank',walletName:'Банк'},{...refund,amount:30},
+      {...refund,occurredAt:'2026-01-05T11:00:00.000Z'}])await conflicts(()=>inventory.refundSupplierClaim(tid,claim.claimId,changed));
+    const refunds=await db.inventorySupplierClaimSettlement.findMany({where:{tenantId:tid,claimId:claim.claimId}});
+    assert.equal(refunds.length,1);assert.equal(Number(refunds[0].amount),25);assert.equal(refunds[0].walletId,'cash');
+    const operation=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:tid,operationId:refunds[0].financeOperationId}},include:{ledgerEntries:true}});
+    assert.equal(operation.ledgerEntries.length,1);assert.equal(operation.ledgerEntries[0].walletId,'cash');
+    assert.equal(Number(operation.ledgerEntries[0].amount),25);
+    assert.equal(Number((await db.inventorySupplierClaim.findUnique({where:{tenantId_claimId:{tenantId:tid,claimId:claim.claimId}}})).settledAmount),25);
+
+    // Stage payment and return use the same physical order identity and distinct list.
+    const staged=await create('staged');
+    const stagePay={...payment,stage:0,expectedUpdatedAt:staged.updatedAt.toISOString(),supplierInvoiceNumber:'S1'};
+    await inventory.payPurchaseOrder(tid,staged.orderId,stagePay);
+    await inventory.payPurchaseOrder(tid,staged.orderId,stagePay);
+    await conflicts(()=>inventory.payPurchaseOrder(tid,staged.orderId,{...stagePay,paidAt:'2026-01-02T12:00:00.000Z'}));
+    assert.equal(await paymentCount(staged.orderId),1);
+    const paidStage=await getOrder(staged.orderId);
+    const stageFact=paidStage.stageLifecycle.stages['0'];
+    await inventory.receivePurchaseOrder(tid,staged.orderId,{stage:0,expectedUpdatedAt:paidStage.updatedAt.toISOString(),
+      financeOperationId:stageFact.financeOperationId,receivedAt,storageLocationId:'primary'});
+    const stagedReceipt=(await getOrder(staged.orderId)).stageLifecycle.stages['0'].receipt;
+    const stageReturn={...command,returnId:'stage-return',stage:0,receiptMovementId:stagedReceipt.receiptMovementId,
+      lines:[{...command.lines[0],lineId:staged.lines[0].id}]};
+    const stagedDone=await inventory.returnPurchaseOrderToSupplier(tid,staged.orderId,stageReturn);
+    assert.equal(stagedDone.supplierReturn.applied,true);
+    assert.equal((await inventory.returnPurchaseOrderToSupplier(tid,staged.orderId,stageReturn)).supplierReturn.applied,false);
+    await conflicts(()=>inventory.returnPurchaseOrderToSupplier(tid,staged.orderId,{...stageReturn,stage:1}));
+    await conflicts(()=>inventory.returnPurchaseOrderToSupplier(tid,staged.orderId,{...stageReturn,receiptMovementId:received.receiptMovementId}));
+    assert.equal(await db.inventorySupplierClaim.count({where:{tenantId:tid,orderId:staged.orderId}}),1);
+    await conflicts(()=>inventory.refundSupplierClaim(tid,stagedDone.supplierReturn.claimIds[0],refund));
+    // Historical callers without allocations must still match their actual sole wallet.
+    const legacy=await create('legacy');
+    const legacyPay={walletId:'cash',walletName:'Касса',paidAt};
+    await inventory.payPurchaseOrder(tid,legacy.orderId,legacyPay);
+    await inventory.payPurchaseOrder(tid,legacy.orderId,legacyPay);
+    await conflicts(()=>inventory.payPurchaseOrder(tid,legacy.orderId,{...legacyPay,walletId:'bank',walletName:'Банк'}));
+    await conflicts(()=>inventory.payPurchaseOrder(tid,legacy.orderId,{...legacyPay,paidAt:returnedAt}));
+    assert.equal(await paymentCount(legacy.orderId),1);
+    console.log('PASS: PostgreSQL exact stage/unscoped purchase payment, return location/packages/reason/stage identity and supplier wallet refund retries');
+  }finally{
+    await db.tenant.deleteMany({where:{id:tid}});
+    await db.$disconnect();
+  }
+});

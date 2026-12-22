@@ -1011,15 +1011,27 @@ export class FinanceService {
     });
   }
 
-  async matchesInventoryPurchasePaymentInTx(tx: Prisma.TransactionClient,tenantId:string,orderId:string,operationId:string,requested:unknown){
+  async matchesInventoryPurchasePaymentInTx(tx: Prisma.TransactionClient,tenantId:string,orderId:string,operationId:string,
+    requested:unknown,walletId?:unknown,paidAt?:unknown){
+    if(!operationId)return false;
     const current=await tx.financeOperation.findUnique({
-      where:{tenantId_operationId:{tenantId,operationId}},
+      where:{tenantId_operationId:{tenantId,operationId}},include:{ledgerEntries:true},
     });
-    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||current.status!=='completed')return false;
+    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||current.status!=='completed'||
+      (paidAt!=null&&paidAt!==''&&Date.parse(text(paidAt))!==current.occurredAt.getTime()))return false;
     const signature=(rows:ReturnType<FinanceService['inventoryPurchaseWallets']>)=>
       JSON.stringify(rows.map(row=>[row.walletId,row.amount]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
-    const stored=arrayValue(objectValue(current.data).purchasePaymentAllocations);
-    return stored.length>0&&signature(this.inventoryPurchaseWallets(stored))===signature(this.inventoryPurchaseWallets(requested));
+    const data=objectValue(current.data),stored=arrayValue(data.purchasePaymentAllocations);
+    if(requested!==undefined){
+      const allocations=this.inventoryPurchaseWallets(requested);
+      return stored.length>0&&allocations[0].walletId===text(walletId)&&signature(this.inventoryPurchaseWallets(stored))===signature(allocations);
+    }
+    // Legacy single-wallet callers may omit allocations, but they must still
+    // identify the same actual wallet, not silently accept a different payment.
+    const physicalWallet=text(walletId);
+    if(!physicalWallet||!current.ledgerEntries.length||
+      current.ledgerEntries.some(row=>row.walletId!==physicalWallet||row.direction!=='OUT'))return false;
+    return !stored.length||stored.length===1&&text(objectValue(stored[0]).walletId)===physicalWallet;
   }
 
   // This runs in the very same transaction that moves the order to "paid".

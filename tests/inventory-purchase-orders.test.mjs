@@ -31,9 +31,9 @@ assert.ok(start>0&&end>start);
 const text=value=>String(value??'').trim();
 let sequence=0;
 const body=stripTypeScriptTypes('class TestedPurchaseOwner {'+service.slice(start,end)+'}');
-const Purchase=new Function('objectValue','text','optionalText','BadRequestException','NotFoundException','randomUUID','planProfessionalPurchaseOrder','Prisma','decimalNumber',
+const Purchase=new Function('objectValue','text','optionalText','BadRequestException','NotFoundException','ConflictException','randomUUID','planProfessionalPurchaseOrder','Prisma','decimalNumber',
   body+'; return TestedPurchaseOwner;')(
-  value=>value&&typeof value==='object'?value:{},text,text,Error,Error,()=>'order-'+(++sequence),planWithProfessionalFixture,{join:rows=>rows},Number);
+  value=>value&&typeof value==='object'?value:{},text,text,Error,Error,Error,()=>'order-'+(++sequence),planWithProfessionalFixture,{join:rows=>rows},Number);
 const catalog = [
   { id: 'db-a', itemId: 'a', name: 'Color', manufacturer: 'CHI',
     unit: 'г', packageQuantity: 60, referencePrice: 500 },
@@ -106,10 +106,14 @@ owner.prisma = {
   } },
 };
 owner.finance = {
+  matchesInventoryPurchasePaymentInTx:async(_tx,_tenant,orderId,operationId,_allocations,walletId,paidAt)=>{
+    const fact=paymentFacts.get(operationId);
+    return fact?.sourceId===orderId&&fact.walletId===walletId&&(!paidAt||Date.parse(paidAt)===Date.parse(fact.paidAt));
+  },
   recordInventoryPurchaseExpenseInTx: async (...args) => {
     expenses.push(args);
     const id='inventory-purchase-'+args[2];
-    paymentFacts.set(id,{id,sourceType:'inventory-purchase-order',sourceId:args[2],status:'completed',data:{}});
+    paymentFacts.set(id,{id,sourceType:'inventory-purchase-order',sourceId:args[2],status:'completed',data:{},walletId:args[3],paidAt:args[5]});
     return { id, operationId:id };
   },
 };
@@ -145,6 +149,7 @@ await owner.updatePurchaseOrder('tenant', orderId, {
 assert.equal(orders[0].lines[0].packages, 3);
 await owner.payPurchaseOrder('tenant', orderId, { walletId: 'wallet', walletName: 'Cash' });
 await owner.payPurchaseOrder('tenant', orderId, { walletId: 'wallet', walletName: 'Cash' });
+await assert.rejects(()=>owner.payPurchaseOrder('tenant',orderId,{walletId:'other',walletName:'Other'}),/другими реквизитами/);
 assert.equal(expenses.length, 1);
 assert.equal(orders[0].status, 'paid');
 await owner.receivePurchaseOrder('tenant', orderId, { receivedAt: '2026-11-16T12:00:00Z' });

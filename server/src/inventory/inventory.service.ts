@@ -1043,7 +1043,7 @@ export class InventoryService {
       });
       if(planned.noop===true&&current.financeOperationId){
         if(current.supplierInvoiceNumber!==supplierInvoiceNumber||
-           !await this.finance.matchesInventoryPurchasePaymentInTx(tx as Prisma.TransactionClient,tenantId,orderId,current.financeOperationId,raw.paymentAllocations))
+           !await this.finance.matchesInventoryPurchasePaymentInTx(tx as Prisma.TransactionClient,tenantId,orderId,current.financeOperationId,raw.paymentAllocations,raw.walletId,raw.paidAt))
           throw new ConflictException('Список уже оплачен с другими реквизитами.');
         return;
       }
@@ -1140,9 +1140,10 @@ export class InventoryService {
         order:order?{status:order.status,lines:order.lines.map((l:AnyRecord)=>({name:l.name,packages:l.packages,packPrice:l.packPrice}))}:null,
       });
       if(plan.noop===true&&order&&['paid','received'].includes(order.status)){
-        if(explicit&&(order.supplierInvoiceNumber!==supplierInvoiceNumber||
-          !await this.finance.matchesInventoryPurchasePaymentInTx(tx as Prisma.TransactionClient,tenantId,orderId,order.financeOperationId,raw.paymentAllocations)))
-          throw new BadRequestException('Заказ уже оплачен с другими реквизитами. Обновите заказ.');
+        if((explicit||Object.hasOwn(raw,'supplierInvoiceNumber'))&&order.supplierInvoiceNumber!==supplierInvoiceNumber||
+          !await this.finance.matchesInventoryPurchasePaymentInTx(tx as Prisma.TransactionClient,tenantId,orderId,order.financeOperationId,
+            explicit?raw.paymentAllocations:undefined,raw.walletId,raw.paidAt))
+          throw new ConflictException('Заказ уже оплачен с другими реквизитами. Обновите заказ.');
         return;
       }
       if(expected&&order?.updatedAt.getTime()!==expected.getTime())
@@ -1479,13 +1480,62 @@ export class InventoryService {
 
   // An accepted purchase can be returned to its supplier. This is a separate
   // OUT movement, never an ordinary RETURN (which means goods coming IN).
+  private async matchesStoredSupplierReturn(tx: Tx, tenantId: string, orderId: string, previous: AnyRecord,
+    source: AnyRecord, locationId:string, stage:number|null) {
+    if (previous.kind!=='SUPPLIER_RETURN'||previous.sourceType!=='inventory-supplier-return'||
+      previous.sourceId!==orderId||previous.status!=='completed') return null;
+    const requested=Array.isArray(source.lines)?source.lines.map(objectValue):[];
+    if(!requested.length||requested.length>100||
+      (source.occurredAt!=null&&source.occurredAt!==''&&Date.parse(text(source.occurredAt))!==previous.occurredAt.getTime())||
+      (text(source.note)||'Возврат товара поставщику')!==previous.note) return null;
+    const [claims,lines,order]=await Promise.all([
+      tx.inventorySupplierClaim.findMany({where:{tenantId,orderId,sourceKind:'supplier-return',movementId:previous.movementId}}),
+      tx.inventoryMovementLine.findMany({where:{tenantId,inventoryMovementId:previous.id}}),
+      tx.inventoryPurchaseOrder.findFirst({where:{tenantId,orderId},include:{lines:true}}),
+    ]);
+    if(!order||claims.length!==requested.length||lines.length!==claims.length||
+      lines.some((row:AnyRecord)=>row.direction!=='OUT'||row.storageLocationId!==locationId))return null;
+    // Match persisted claim identity, not current prices/balances or a similar title.
+    const allStages=objectValue(objectValue(order.stageLifecycle).stages);
+    const claimIds=new Set<string>(claims.map((row:AnyRecord)=>row.claimId));
+    const linkedStages=Object.entries(allStages).filter(([,state])=>{
+      const ids=objectValue(objectValue(state).receipt).returnIds;
+      return Array.isArray(ids)&&ids.some(id=>claimIds.has(id));
+    });
+    let orderLines=order.lines;
+    if(stage!==null){
+      if(linkedStages.length!==1||linkedStages[0][0]!==String(stage))return null;
+      const receipt=objectValue(objectValue(linkedStages[0][1]).receipt);
+      if(text(source.receiptMovementId)!==text(receipt.receiptMovementId)||
+        !Array.isArray(receipt.returnIds)||[...claimIds].some(id=>!receipt.returnIds.includes(id)))return null;
+      orderLines=Array.isArray(receipt.actual)?receipt.actual:order.lines.filter((row:AnyRecord)=>purchaseListStage(row.availability)===stage);
+    }else{
+      if(linkedStages.length)return null;
+      const receipt=objectValue(order.receiptDetails);
+      if(text(source.receiptMovementId)&&text(source.receiptMovementId)!==text(receipt.receiptMovementId||order.receiptMovementId))return null;
+      if(Array.isArray(receipt.actual))orderLines=receipt.actual;
+    }
+    const matched=new Set<string>();
+    for(const row of requested){
+      const itemId=text(row.itemId),lineId=text(row.lineId);
+      const possible=orderLines.filter((line:AnyRecord)=>lineId?text(line.id)===lineId&&(!itemId||line.itemId===itemId):line.itemId===itemId);
+      if(possible.length!==1)return null;
+      const exact=claims.filter((claim:AnyRecord)=>claim.itemId===possible[0].itemId&&
+        (claim.orderLineId?claim.orderLineId===possible[0].id:true));
+      if(exact.length!==1||matched.has(exact[0].claimId)||Number(row.packages)!==exact[0].packages||
+        text(row.reason)!==exact[0].reason)return null;
+      matched.add(exact[0].claimId);
+    }
+    return matched.size===claimIds.size?[...matched]:null;
+  }
+
   async returnPurchaseOrderToSupplier(tenantId: string, orderId: string, body: unknown) {
     const source=objectValue(body),locationId=text(source.storageLocationId),returnId=text(source.returnId);
     if(!returnId||returnId.length>128)throw new BadRequestException('Не указан идентификатор возврата.');
     if(!locationId)throw new BadRequestException('Выберите склад возврата.');
     const stage=Object.hasOwn(source,'stage')?this.purchaseStageIndex(source.stage):null;
     const clock=new Date().toISOString();
-    await this.prisma.$transaction(async(tx:Tx)=>{
+    const supplierReturn=await this.prisma.$transaction(async(tx:Tx)=>{
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${orderId})) ) AS guard`;
       // Serialize claims with cancellation of the originating receipt.
       await tx.$queryRaw`SELECT id FROM "InventoryPurchaseOrder" WHERE "tenantId"=${tenantId} AND "orderId"=${orderId} FOR UPDATE`;
@@ -1493,13 +1543,16 @@ export class InventoryService {
       const movementId='inventory-supplier-return-'+returnId;
       const previous=await tx.inventoryMovement.findFirst({where:{tenantId,movementId}});
       if(previous){
-        if(previous.kind==='SUPPLIER_RETURN'&&previous.sourceId===orderId)return;
-        throw new BadRequestException('Идентификатор возврата уже занят.');
+        const claimIds=await this.matchesStoredSupplierReturn(tx,tenantId,orderId,previous,source,locationId,stage);
+        if(claimIds)return {orderId,returnId,movementId,storageLocationId:locationId,claimIds,applied:false};
+        throw new ConflictException('Идентификатор возврата уже использован с другими данными. Обновите заказ.');
       }
       const row:PurchaseOrderWithLines|null=await tx.inventoryPurchaseOrder.findFirst({where:{tenantId,orderId},include:{lines:true}});
       const lifecycle=objectValue(row?.stageLifecycle),stages=objectValue(lifecycle.stages);
       const scoped=stage===null?null:objectValue(stages[String(stage)]);
       const relevant=objectValue(scoped?.receipt);
+      if(stage===null&&text(source.receiptMovementId)&&text(source.receiptMovementId)!==text(row?.receiptMovementId))
+        throw new ConflictException('Откройте актуальный полученный список.');
       if(stage!==null&&(scoped?.status!=='received'||text(source.receiptMovementId)!==text(relevant.receiptMovementId)))
         throw new ConflictException('Откройте актуальный полученный список.');
       const order=stage===null?row:row&&{...row,status:text(scoped?.status),receiptDetails:relevant,
@@ -1570,8 +1623,9 @@ export class InventoryService {
         await tx.inventoryPurchaseOrder.update({where:{id:order.id},data:{stageLifecycle:{...lifecycle,stages} as Prisma.InputJsonValue,
           updatedAt:new Date(Math.max(Date.now(),order.updatedAt.getTime()+1))}});
       }
+      return {orderId,returnId,movementId,storageLocationId:locationId,claimIds:returnIds,applied:true};
     },{timeout:60000,maxWait:10000});
-    return this.snapshot(tenantId);
+    return {...await this.snapshot(tenantId),supplierReturn};
   }
 
   // The claim exists before money moves. A reimbursement is posted atomically
@@ -1580,8 +1634,13 @@ export class InventoryService {
     const source=objectValue(body),settlementId=text(source.settlementId),clock=new Date().toISOString();
     if(!settlementId||settlementId.length>128)throw new BadRequestException('Не указан идентификатор погашения.');
     await this.prisma.$transaction(async(tx:Tx)=>{
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${'supplier-claim-settlement:'+settlementId}))::text`;
       await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}), hashtext(${claimId}))) AS guard`;
-      const previous=await tx.inventorySupplierClaimSettlement.findFirst({where:{tenantId,settlementId},select:{claimId:true,amount:true}});
+      const previous=await tx.inventorySupplierClaimSettlement.findFirst({where:{tenantId,settlementId},select:{claimId:true,amount:true,walletId:true,walletName:true,occurredAt:true}});
+      if(previous&&(previous.claimId!==claimId||decimalNumber(previous.amount)!==Number(String(source.amount??'').replace(',','.'))||
+        previous.walletId!==text(source.walletId)||previous.walletName!==text(source.walletName)||
+        (source.occurredAt!=null&&source.occurredAt!==''&&Date.parse(text(source.occurredAt))!==previous.occurredAt.getTime())))
+        throw new ConflictException('Идентификатор погашения уже использован с другими данными. Обновите заказ.');
       const claim=await tx.inventorySupplierClaim.findFirst({where:{tenantId,claimId},select:{id:true,amount:true,settledAmount:true}});
       const plan=await planProfessionalPurchaseOrder('claim-settlement',{
         command:{settlementId,walletId:source.walletId,walletName:source.walletName,amount:source.amount,occurredAt:source.occurredAt},
