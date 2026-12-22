@@ -1,3 +1,4 @@
+import {serializableTransaction} from './serializable-transaction';
 import { planProfessionalPersonalRefund, planProfessionalRepricedSettlement, planProfessionalSettlementExecution } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
@@ -56,11 +57,6 @@ function optionalOccurredAt(value: unknown, fallback = new Date()) {
   return Number.isFinite(date.getTime()) ? date : fallback;
 }
 
-function isRetryableTransactionError(error: unknown) {
-  const code = text(objectValue(error).code);
-  return code === 'P2034' || code === '40001';
-}
-
 function settlementPlanTotal(value: unknown) {
   return personalAccountMoney(objectValue(value).planTotal);
 }
@@ -106,17 +102,8 @@ export class PersonalAccountFinanceService {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        return await this.prisma.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-      } catch (error) {
-        lastError = error;
-        if (!isRetryableTransactionError(error) || attempt === 2) throw error;
-      }
-    }
-    throw lastError;
+  private async serializable<T>(work:(tx:Prisma.TransactionClient)=>Promise<T>){
+    return serializableTransaction(this.prisma,work);
   }
 
   private async createMoneyFact(tx: Prisma.TransactionClient, tenantId: string, input: {
@@ -331,6 +318,11 @@ export class PersonalAccountFinanceService {
     let nextDue = 0;
     let fullyPaid = false;
     await this.serializable(async (tx) => {
+      if(source.type==='record') {
+        await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${source.id} FOR UPDATE`;
+        if(!await tx.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:source.id}},select:{id:true}}))
+          throw new BadRequestException('Запись для оплаты не найдена');
+      }
       const settlement = await this.settlementWith(tx, tenantId, source, person, input.settlement, occurredAt);
       const planTotal = settlementPlanTotal(settlement);
       const paid = await this.serviceNet(tx, tenantId, source);
@@ -378,8 +370,11 @@ export class PersonalAccountFinanceService {
           } as Prisma.InputJsonValue,
         },
       });
-      nextDue = plan.remainingDue;
-      fullyPaid = plan.fullyPaid;
+      const debt=await tx.$queryRaw<Array<{personKey:string}>>`SELECT "personKey" FROM "LoyaltyPersonalAccountDebt"
+        WHERE "tenantId"=${tenantId} AND "sourceType"=${source.type} AND "sourceId"=${source.id} FOR UPDATE`;
+      if(debt[0])await syncPersonalAccountDebt(tx,{tenantId,personKey:debt[0].personKey,sourceType:source.type,sourceId:source.id,
+        outstandingAmount:plan.remainingDue,occurredAt,data:{settlement,workplace:text(input.workplace),paymentOperationId:operationId}});
+      nextDue=plan.remainingDue;fullyPaid=plan.fullyPaid;
     });
     return {
       account: await personalAccountSnapshot(this.prisma, tenantId, person.key),
@@ -439,6 +434,17 @@ export class PersonalAccountFinanceService {
           } as Prisma.InputJsonValue,
         },
       });
+      const debt=await tx.$queryRaw<Array<{personKey:string;data:unknown}>>`SELECT "personKey","data" FROM "LoyaltyPersonalAccountDebt"
+        WHERE "tenantId"=${tenantId} AND "sourceType"=${payment.sourceType} AND "sourceId"=${payment.sourceId} FOR UPDATE`;
+      if(debt[0]){
+        const source={type:payment.sourceType,id:payment.sourceId};
+        const stored=await tx.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:source.type,sourceId:source.id}}});
+        const settlement=objectValue(stored?.data||paymentData.settlement||objectValue(debt[0].data).settlement);
+        if(settlement.planTotal==null)throw new BadRequestException('Не удалось сверить сумму задолженности');
+        const plan=await planProfessionalSettlementExecution({planTotal:settlement.planTotal,paid:await this.serviceNet(tx,tenantId,source),occurredAt});
+        await syncPersonalAccountDebt(tx,{tenantId,personKey:debt[0].personKey,sourceType:source.type,sourceId:source.id,
+          outstandingAmount:plan.remainingDue,occurredAt,data:{settlement,workplace:text(paymentData.workplace),refundOperationId:refundId}});
+      }
     });
     return personalAccountSnapshot(this.prisma, tenantId, personKey);
   }
@@ -452,6 +458,11 @@ export class PersonalAccountFinanceService {
     let due = 0;
     let fullyPaid = false;
     await this.serializable(async (tx) => {
+      if(source.type==='record'){
+        await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${source.id} FOR UPDATE`;
+        if(!await tx.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:source.id}},select:{id:true}}))
+          throw new BadRequestException('Запись для задолженности не найдена');
+      }
       const stored = await tx.financeSettlement.findUnique({
         where: { tenantId_sourceType_sourceId: { tenantId, sourceType: source.type, sourceId: source.id } },
       });
@@ -490,6 +501,8 @@ export class PersonalAccountFinanceService {
     if (amount <= 0) throw new BadRequestException('Введите сумму оплаты');
     let personKey = '';
     await this.serializable(async (tx) => {
+      const before=await personalAccountDebtById(tx,tenantId,debtId);
+      if(before?.sourceType==='record')await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${before.sourceId} FOR UPDATE`;
       const debt = await personalAccountDebtById(tx, tenantId, debtId, true);
       if (!debt) throw new BadRequestException('Задолженность не найдена');
       personKey = debt.personKey;

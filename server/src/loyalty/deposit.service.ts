@@ -598,10 +598,13 @@ export class DepositService {
 
     const funding = await tx.financeOperation.findMany({
       where: { tenantId, sourceType: 'deposit', sourceId: id, kind: 'deposit-funding' },
-      select: { data: true },
+      select: { data: true,linkedRecordId:true },
     });
-    if (funding.some(entry => text(objectValue(objectValue(entry.data).receiptCredit).recordId))) {
-      throw new BadRequestException('Сначала отмените перенос предоплаты в исходной записи');
+    for(const entry of funding){
+      const recordId=text(objectValue(objectValue(entry.data).receiptCredit).recordId);
+      if(!recordId)continue;
+      const original=await tx.record.findUnique({where:{tenantId_recordId:{tenantId,recordId}},select:{id:true}});
+      if(original||text(entry.linkedRecordId))throw new BadRequestException('Сначала отмените перенос предоплаты в исходной записи');
     }
     const operations = await tx.financeOperation.findMany({
       where: { tenantId, kind: { in: ['payment', 'refund'] } },

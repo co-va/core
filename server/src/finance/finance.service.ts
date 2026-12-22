@@ -1,9 +1,10 @@
+import {serializableTransaction} from './serializable-transaction';
 import { planProfessionalCashComponents,
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
   planProfessionalReceiptDestinations, planProfessionalDepositOpening,
   planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
   planProfessionalSpecialFinance, planProfessionalRepricedSettlement, planProfessionalStoredSettlement,
-  planProfessionalDepositDiscountPayment, planProfessionalDepositDiscountRefund, planProfessionalImportedFinance,
+  planProfessionalDepositDiscountPayment, planProfessionalDepositDiscountRefund, planProfessionalImportedFinance,planProfessionalSettlementExecution,
 } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -22,7 +23,7 @@ import {
   restoreDepositAllocations,
   reconsumeDepositAllocations,
 } from '../loyalty/deposit-state';
-import { applyPersonalAccountMovement } from '../loyalty/personal-account-state';
+import { applyPersonalAccountMovement, syncPersonalAccountDebt } from '../loyalty/personal-account-state';
 import { zonedDateTimeParts } from '../../../core/time/zone.js';
 import { resolvePersonPricePercent } from '../loyalty/price-condition';
 import { articleIdentityForRoute, planArticleSnapshot, planManualArticle, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
@@ -1571,7 +1572,9 @@ export class FinanceService {
     const id = text(operationId);
     const input = objectValue(body);
     const occurredAt = requiredOccurredAt(input.occurredAt);
-    await this.serializable(async (tx) => {
+    await serializableTransaction(this.prisma,async (tx) => {
+      const before=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:id}},select:{sourceType:true,sourceId:true}});
+      if(before?.sourceType==='record')await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${before.sourceId} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
       const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
       if (!original) throw new NotFoundException('Операция не найдена');
@@ -1591,6 +1594,7 @@ export class FinanceService {
         const refunds = await tx.financeOperation.findMany({ where: { tenantId, kind: 'refund', originalOperationId: original.operationId, status: 'completed' } });
         targets.push(...refunds);
       }
+      const debtSources=new Map<string,{type:string;id:string}>();
       for (const target of targets) {
         const targetData = objectValue(target.data);
         const depositAllocations = depositAllocationsValue(targetData.depositAllocations);
@@ -1600,8 +1604,39 @@ export class FinanceService {
         if (target.kind === 'refund' && depositAllocations.length) {
           await reconsumeDepositAllocations(tx, tenantId, depositAllocations, personKey(targetData.person), occurredAt);
         }
+        const personalAmount=target.kind==='payment'?money(targetData.personalAccountAmount)
+          :target.kind==='refund'?money(targetData.personalAccountRestored):0;
+        if(personalAmount>0){
+          const rows=await tx.$queryRaw<Array<{personKey:string;direction:string;amount:unknown}>>`
+            SELECT "personKey","direction","amount" FROM "LoyaltyPersonalAccountMovement"
+            WHERE "tenantId"=${tenantId} AND id=${'personal-account:'+target.operationId}
+              AND "sourceType"=${target.sourceType} AND "sourceId"=${target.sourceId} FOR UPDATE`;
+          const actual=rows[0],expectedDirection=target.kind==='payment'?'OUT':'IN';
+          if(!actual||actual.direction!==expectedDirection||money(actual.amount)!==personalAmount)
+            throw new ConflictException('Движение Личного счёта не совпадает с оплатой. Отмена не выполнена.');
+          await applyPersonalAccountMovement(tx,{eventId:'personal-account:cancel:'+target.operationId,
+            tenantId,personKey:actual.personKey,kind:target.kind==='payment'?'payment-cancelled':'refund-cancelled',
+            direction:target.kind==='payment'?'IN':'OUT',amount:personalAmount,sourceType:target.sourceType,
+            sourceId:target.sourceId,occurredAt,data:{operationId:target.operationId,cancelledOperationId:target.operationId}});
+        }
+        if(target.kind==='payment'||target.kind==='refund')debtSources.set(JSON.stringify([target.sourceType,target.sourceId]),{type:target.sourceType,id:target.sourceId});
         await this.createReversalFor(tx, tenantId, target.operationId, text(input.reason) || 'incorrect-entry', occurredAt);
         await tx.financeOperation.update({ where: { id: target.id }, data: { status: 'cancelled' } });
+      }
+      for(const source of debtSources.values()){
+        const existing=await tx.$queryRaw<Array<{personKey:string;data:unknown}>>`
+          SELECT "personKey","data" FROM "LoyaltyPersonalAccountDebt" WHERE "tenantId"=${tenantId}
+            AND "sourceType"=${source.type} AND "sourceId"=${source.id} FOR UPDATE`;
+        if(!existing[0])continue;
+        const settlement=await tx.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:source.type,sourceId:source.id}}});
+        const data=objectValue(existing[0].data);
+        const planTotal=objectValue(settlement?.data||data.settlement).planTotal;
+        if(planTotal==null)throw new ConflictException('Не удалось сверить сумму задолженности. Отмена не выполнена.');
+        const actual=await tx.financeOperation.findMany({where:{tenantId,sourceType:source.type,sourceId:source.id,status:'completed',kind:{in:['payment','refund']}},select:{kind:true,data:true}});
+        const paid=money(actual.reduce((sum,row)=>sum+(row.kind==='refund'?-1:1)*money(objectValue(row.data).serviceAmount),0));
+        const projection=await planProfessionalSettlementExecution({planTotal,paid,occurredAt});
+        await syncPersonalAccountDebt(tx,{tenantId,personKey:existing[0].personKey,sourceType:source.type,sourceId:source.id,
+          outstandingAmount:projection.remainingDue,occurredAt,data:{...data,settlement:objectValue(settlement?.data||data.settlement)}});
       }
     });
     return this.snapshot(tenantId);

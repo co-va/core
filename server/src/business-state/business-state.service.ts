@@ -1,6 +1,7 @@
+import {serializableTransaction} from '../finance/serializable-transaction';
 import { lockTenantUEIInTx } from './uei-lock';
 // Core checks imported contact identity; deposit discount conflicts use Professional policy.
-import { deleteRecordRowsInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
+import { deleteRecordRowsInTx, restoreRecordMoneyInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
 import { deletePersonChainInTx } from './person-deletion';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { normalizeUEI as normalizeUEIValue } from '../../../core/uei-format.js';
@@ -414,20 +415,30 @@ export class BusinessStateService {
   }
 
   async deleteRecord(
-    tenantId: string,
-    recordId: string,
-    actor: { platformAccountId: string; role: string } = { platformAccountId: '', role: '' },
+    tenantId:string,recordId:string,
+    actor:{platformAccountId:string;role:string}={platformAccountId:'',role:''},
   ) {
-    const id = text(recordId);
-    return this.prisma.$transaction(async (tx) => {
-      // The existing BusinessRecord DELETE trigger captures the full OLD.data
-      // in BusinessHistoryEvent. Supply the authenticated actor to that trigger
-      // within this transaction instead of writing a second history system.
+    const id=text(recordId);
+    return serializableTransaction(this.prisma,async tx=>{
+      // Record -> Finance -> loyalty/stock is the same lock order as payment.
+      await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${id} FOR UPDATE`;
+      const existing=await tx.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:id}}});
+      if(!existing)return {recordId:id,deleted:0,deletedEvents:0,deletedFinanceOperations:0,deletedSettlements:0,
+        affectedPersonKeys:[],affectedDepositIds:[],preservedNotes:0};
       await setRecordHistoryActorInTx(tx, actor);
-      // Restore only inventory movements from this record, atomically with deletion.
-      await this.records.releaseRecordSalesInTx(tx, tenantId, id);
-      return deleteRecordRowsInTx(tx, tenantId, id);
-    },{isolationLevel:'Serializable',timeout:12000});
+      const affected=await restoreRecordMoneyInTx(tx,tenantId,id,existing.data);
+      const record=objectValue(existing.data),person=objectValue(record.person);
+      const events=await tx.recordEvent.findMany({where:{tenantId,recordId:id},select:{data:true}});
+      const lifecycle=this.records.projectLifecycle(record,events.map(row=>objectValue(row.data)));
+      const targetSnapshot={type:'record',id,date:text(record.date).slice(0,10),from:text(record.from).slice(0,5),to:text(record.to).slice(0,5),
+        workplaceId:text(record.workplaceId),status:text(lifecycle.status||record.status),person:{id:text(person.id),key:text(person.key),uei:text(person.uei),name:text(person.name),surname:text(person.surname)}};
+      const preservedNotes=await tx.$executeRaw`UPDATE "Note" SET "context"=CASE WHEN jsonb_typeof("context")='object' THEN "context" ELSE '{}'::jsonb END
+        || jsonb_build_object('targetSnapshot',${JSON.stringify(targetSnapshot)}::jsonb),"updatedAt"=CURRENT_TIMESTAMP
+        WHERE "tenantId"=${tenantId} AND "ownerType"='profile' AND "targetType"='record' AND "targetId"=${id}`;
+      await this.records.releaseRecordSalesInTx(tx,tenantId,id);
+      const facts=await deleteRecordRowsInTx(tx, tenantId, id);
+      return {recordId:id,...facts,...affected,preservedNotes};
+    },12000);
   }
 
   async deleteRecordEvents(tenantId: string, recordId: string) {
