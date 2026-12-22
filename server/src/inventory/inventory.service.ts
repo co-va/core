@@ -2887,13 +2887,16 @@ export class InventoryService {
     const movementId = targetId || randomUUID();
     const item = await this.resolveTransferredItem(tenantId, input, tx);
     await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId} AND id=${item.id} FOR UPDATE`;
+    // A queued catalog revision may reprice this existing line; give the
+    // planner the actual saved post-revision amount and rate.
+    await flushProfessionalWarehouseCosts(tx as Prisma.TransactionClient,tenantId,[item.id],1);
     const existing = await tx.inventoryMovement.findFirst({ where: { tenantId,movementId }, include: { lines:true } });
     if (!existing && targetId && !initialStock) throw new NotFoundException('Перенесённое складское движение не найдено');
     // Keep source credentials and all person/record fields out of the planner.
     const current = existing && {
       kind:existing.kind, occurredAt:existing.occurredAt, lines:existing.lines.map((line:AnyRecord)=>({
         id:line.id,inventoryItemId:line.inventoryItemId,direction:line.direction,quantity:line.quantity,
-        unitCost:line.unitCost,costKnown:line.costKnown,
+        unitCost:line.unitCost,amount:line.amount,costKnown:line.costKnown,
       })),
     };
     const priorLine = current?.lines.length===1 ? current.lines[0] : null;
@@ -2901,7 +2904,6 @@ export class InventoryService {
       where:{tenantId,inventoryMovementLineId:priorLine.id,lot:{tenantId,inventoryItemId:item.id}},
       select:{id:true,inventoryLotId:true,lot:{select:{quantityRemaining:true}}},
     }) : [];
-    await flushProfessionalWarehouseCosts(tx as Prisma.TransactionClient,tenantId,[item.id],1);
     const periods=await tx.inventoryUnitCostPeriod.findMany({
       where:{tenantId,inventoryItemId:item.id}, select:{effectiveFrom:true,unitCost:true},
     });

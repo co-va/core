@@ -17,6 +17,8 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
  const Record=get('record/record.service','RecordService'),records=new Record(db,time,finance,procedures,inventory);
  const Business=get('business-state/business-state.service','BusinessStateService'),business=new Business(db,records,procedures);
  const Payment=get('finance/payment-settlement.service','PaymentSettlementService'),payments=new Payment(db,finance,inventory);
+ const Deposit=get('loyalty/deposit.service','DepositService'),deposits=new Deposit(db,finance);
+ const PA=get('loyalty/personal-account.service','PersonalAccountService'),personal=new PA(db,new (get('finance/personal-account-finance.service','PersonalAccountFinanceService'))(db));
  const Log=get('notification/notification-delivery-log.service','NotificationDeliveryLogService'),log=new Log(db);
  const Notification=get('notification/notification.service','NotificationService');
  const fakePush={listAccountEndpoints:async()=>[],dispatchNotification:async()=>assert.fail('No push endpoint may be dispatched in this fixture')};
@@ -36,12 +38,13 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
  const BusinessController=get('business-state/business-state.controller','BusinessStateController');
  const FinanceController=get('finance/finance.controller','FinanceController');
  const NotificationController=get('notification/notification.controller','NotificationController');
+ const LoyaltyController=get('loyalty/loyalty.controller','LoyaltyController');
  const OnlineController=get('online-booking/online-booking.controller','OnlineBookingController');
  class App{}
- Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[BusinessController,FinanceController,NotificationController,OnlineController],
+ Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[BusinessController,FinanceController,NotificationController,OnlineController,LoyaltyController],
  providers:[JwtGuard,AccountGuard,
   {provide:PrismaService,useValue:db},{provide:Access,useValue:access},{provide:Finance,useValue:finance},{provide:Time,useValue:time},
-  {provide:Business,useValue:business},{provide:Payment,useValue:payments},{provide:Log,useValue:log},{provide:Notification,useValue:notifications},
+  {provide:Business,useValue:business},{provide:Payment,useValue:payments},{provide:Deposit,useValue:deposits},{provide:PA,useValue:personal},{provide:Log,useValue:log},{provide:Notification,useValue:notifications},
   {provide:EventNotification,useValue:events},{provide:get('tenant-document-archive/consent-policy.service','ConsentPolicyService'),useValue:consent},{provide:get('notification/professional-service-notice.service','ProfessionalServiceNoticeService'),useValue:ownerNotices},
   ...[['event/event.service','EventService'],['note/note.service','NoteService'],['profile/profile.service','ProfileService'],
        ['online-booking/online-booking.service','OnlineBookingService'],['account/account-record.service','AccountRecordService'],
@@ -59,8 +62,8 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   await db.membership.create({data:{tenantId,platformAccountId:platform.id,role:'OWNER'}});
   const profile=await db.profile.create({data:{tenantId,platformAccountId:platform.id,name:'Fixture',phones:[],emails:[],telegrams:[],customProfessions:[]}});
   await db.workplace.create({data:{tenantId,profileId:profile.id,key:'studio',name:'Fixture',timeZone:'UTC',links:[]}});
-  const first=new Date(Date.now()+7*86400000).toISOString().slice(0,10),second=new Date(Date.now()+8*86400000).toISOString().slice(0,10);
-  await db.businessOperationalState.create({data:{tenantId,data:{days:[first,second].map(date=>({workplaceId:'studio',date,from:'09:00',to:'18:00'})),breaks:[],
+  const first=new Date(Date.now()+7*86400000).toISOString().slice(0,10),second=new Date(Date.now()+8*86400000).toISOString().slice(0,10),past=new Date(Date.now()-86400000).toISOString().slice(0,10);
+  await db.businessOperationalState.create({data:{tenantId,data:{days:[first,second,past].map(date=>({workplaceId:'studio',date,from:'09:00',to:'18:00'})),breaks:[],
     procedures:[{id:'haircut',name:'Haircut',duration:60,cost:{mode:'amount',amount:7000},workplaces:[{workplaceId:'studio'}]}]}}});
   await db.businessAuxiliaryState.create({data:{tenantId,data:{wallets:[{id:'cash',name:'Касса'}]}}});
   const seed=async(key)=>{
@@ -187,6 +190,65 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   const email=deletion.deliveries.find(d=>d.channel==='EMAIL');
   assert.equal(email.status,'sent');assert.equal(email.deliveredAt,null);
   console.log('PASS actual record lifecycle → delay and three reminders → payment/refund/cancel/delete → User feed/read and Professional log → no duplicate or late fake Email, no false delivery confirmation');
+  // The actual existing loyalty and Personal Account controllers must publish
+  // their configured events, and actual finance operations preserve distinct
+  // causation when an account payment and refund are delivered.
+  await policy('loyalty.changed',{enabled:true,delayMinutes:0});
+  await policy('personal-account.changed',{enabled:true,delayMinutes:0});
+  const programId='notify-deposit-'+randomUUID();
+  await db.loyaltyDepositProgram.create({data:{tenantId,programId,data:{id:programId,name:'Fixture program',status:'active',amountMode:'fixed',amount:12000,benefitType:'none',showToAll:true}}});
+  const deposit=await request('POST','/loyalty/deposits/fund',{programId,person:client.person,amount:6000,walletId:'cash',walletName:'Касса',occurredAt:new Date().toISOString()});
+  assert.equal(deposit.balance,6000);assert.ok(deposit.fundingOperationId);
+  const [depositNotice]=await checkType('loyalty.changed',deposit.depositId);
+  const paPath='/loyalty/personal-accounts/person/'+client.person.key;
+  const account=await request('POST',paPath+'/fund',{amount:5000,walletId:'cash',walletName:'Касса',occurredAt:new Date().toISOString()});
+  assert.equal(account.balance,5000);
+  const [fundNotice]=await checkType('personal-account.changed',client.person.key);
+  const liveFunding=await mail.dispatchPendingNotifications();assert.equal(liveFunding.sent,2);
+  assert.equal((await mail.dispatchPendingNotifications()).sent,0);
+  const paidId=randomUUID(),paidPath='/business-state/records/'+paidId;
+  await request('PUT',paidPath,{record:{...draft,id:paidId,date:past,from:'10:00'}});
+  const paidSettlement=await db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:'record',sourceId:paidId}}});
+  const paid=await request('POST','/finance/operations/payment',{source:{type:'record',id:paidId},person:client.person,workplace:'studio',occurredAt:new Date().toISOString(),paymentTiming:'settlement',
+    settlement:paidSettlement.data,serviceAmount:2000,personalAccountAmount:1000,depositAllocations:[{depositId:deposit.depositId,amount:1000}]});
+  const paidOperation=paid.financePatch.operation.operationId;
+  const [paidNotice]=await checkType('personal-account.changed',paidOperation);
+  await checkType('finance.payment',paidOperation);
+  assert.equal((await request('GET',paPath)).balance,4000);
+  const paidRefund=await request('POST','/finance/operations/'+paidOperation+'/refund',{occurredAt:new Date().toISOString(),walletId:'cash',walletName:'Касса',amount:500});
+  const [refundNotice]=await checkType('personal-account.changed',paidRefund.refundOperationId);
+  await checkType('finance.refund',paidRefund.refundOperationId);
+  assert.ok(paidNotice.id!==refundNotice.id);
+  const paidLive=await mail.dispatchPendingNotifications();assert.equal(paidLive.sent,5);
+  assert.equal((await mail.dispatchPendingNotifications()).sent,0);
+  const paidReport=await request('GET','/notifications/delivery-log?limit=100');
+  for(const entry of [depositNotice,fundNotice,paidNotice,refundNotice]){
+    const exact=paidReport.items.find(row=>row.id==='n:'+entry.id);assert.ok(exact);
+    assert.equal(exact.deliveries.find(d=>d.channel==='EMAIL').status,'sent');
+    assert.equal(exact.deliveries.find(d=>d.channel==='IN_APP').status,'delivered');
+  }
+  // An actual delayed PA notification associated with an exact finance payment
+  // cannot be sent after that visit and its payment are permanently deleted.
+  await policy('personal-account.changed',{enabled:true,delayMinutes:2});
+  const nextPaid=await request('POST','/finance/operations/payment',{source:{type:'record',id:paidId},person:client.person,workplace:'studio',occurredAt:new Date().toISOString(),paymentTiming:'settlement',
+    settlement:paidSettlement.data,serviceAmount:1000,personalAccountAmount:1000});
+  const nextOperation=nextPaid.financePatch.operation.operationId;
+  await checkType('personal-account.changed',nextOperation,0);
+  const nextDelayed=await db.$queryRaw`SELECT id,"scheduledFor","status" FROM "NotificationDelayedEventOutbox" WHERE "tenantId"=${tenantId} AND "entityId"=${nextOperation} AND "eventType"='personal-account.changed'`;
+  assert.equal(nextDelayed.length,1);assert.equal(nextDelayed[0].status,'PENDING');
+  await request('DELETE',paidPath);
+  const nextDue=new Date(new Date(nextDelayed[0].scheduledFor).getTime()+1000);
+  await worker.scan(nextDue);await checkType('personal-account.changed',nextOperation,0);
+  assert.deepEqual((await db.$queryRaw`SELECT "status","lastError" FROM "NotificationDelayedEventOutbox" WHERE id=${nextDelayed[0].id}`)[0],{status:'SKIPPED',lastError:'SOURCE_DELETED'});
+  assert.equal((await request('GET',paPath)).balance,5000);
+  const depositAfter=(await request('GET','/loyalty/deposits/person/'+client.person.key)).find(row=>row.depositId===deposit.depositId);
+  assert.equal(depositAfter.balance,6000);
+  assert.equal((await feed(other.token)).items.length,0);
+  const deletedPaid=await checkType('booking.deleted',paidId);assert.equal(deletedPaid.length,1);
+  assert.equal((await mail.dispatchPendingNotifications()).sent,1);
+  assert.equal((await mail.dispatchPendingNotifications()).sent,0);
+  console.log('PASS actual deposit and PA funding → distinct paid/refund service events → fake Email and Professional audit, delayed PA payment skipped on exact permanent deletion with both balances restored and foreign User untouched');
+
  }finally{
   if(tenant)await db.tenant.delete({where:{id:tenant.id}});
   if(platform)await db.platformAccount.delete({where:{id:platform.id}});

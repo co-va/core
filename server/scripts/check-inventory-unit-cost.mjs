@@ -121,6 +121,22 @@ try{
     assert.equal(Number(facts.movements[0].lines[0].amount),31.7647);
     assert.equal(Number((await byMovement(receipt.id)).unitCost),10,'A price revision must never rewrite the purchase receipt');
     assert.equal(Number((await byMovement(current.id)).amount),48,'Physical chronology rebuild must not rewrite undated saved cost');
+    // Import itself must flush a pending dated revision before reading the
+    // authoritative existing line. The precise raw amount is not a second
+    // multiplication of the rounded display rate.
+    const queued=await version('2012-01-01',5,1050);
+    await tx.$queryRaw`SELECT 1 AS queued FROM (SELECT inventory_capture_catalog_periods(${tenantId},${queued.list.id})) AS pending`;
+    await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:card.itemId,quantity:3,occurredAt:'2012-03-01T12:00:00Z',
+      recordId:'old-visit',procedureKey:'dye'},historicId,tx);
+    const repriced=await byMovement(historical.id);
+    assert.equal(Number(repriced.unitCost),12.3529);
+    assert.equal(Number(repriced.amount),37.0588,'Queued historical raw price survives identical import without rounding drift');
+    await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:card.itemId,quantity:3,occurredAt:'2012-03-01T12:00:00Z',
+      recordId:'old-visit',procedureKey:'dye'},historicId,tx);
+    assert.equal(Number((await byMovement(historical.id)).amount),37.0588);
+    assert.equal(Number((await byMovement(receipt.id)).unitCost),10);
+    assert.equal(Number((await byMovement(current.id)).amount),48);
+
 
     const unknownReceipt=await service.createMovementInTx(tx,tenantId,{kind:'RECEIPT',lines:[{itemId:unknown.itemId,quantity:5}]});
     assert.equal((await byMovement(unknownReceipt.id)).costKnown,false);
