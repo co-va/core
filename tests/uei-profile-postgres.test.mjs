@@ -315,7 +315,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     const legacyMessageId=randomUUID();
     await db.$executeRaw`INSERT INTO "CommunicationMessage" ("id","tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","conversationId","createdAt")
       VALUES (${legacyMessageId},${chatTid},${oldDigits},'','outbound','message','DIRECT','IN_APP','Private stable legacy chat','sent',${aConversation},CURRENT_TIMESTAMP)`;
-    assert.equal((await db.$queryRaw`SELECT communication_legacy_account_id(${chatTid},${oldDigits},'',CURRENT_TIMESTAMP) AS id`)[0].id,accountId);
+    assert.equal((await db.$queryRaw`SELECT communication_legacy_account_id(m."tenantId",m."personPhone",m."uei",m."createdAt") AS id FROM "CommunicationMessage" m WHERE m.id=${legacyMessageId}`)[0].id,accountId);
     const nextPhone='+797'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
     assert.equal((await update({phone:nextPhone})).status,200);
     assert.equal((await db.$queryRaw`SELECT "accountId" FROM "Notification" WHERE id=${stableLegacy}`)[0].accountId,accountId);
