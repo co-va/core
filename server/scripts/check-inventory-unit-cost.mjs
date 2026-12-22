@@ -45,7 +45,8 @@ try{
     const display=quoteWarehousePurchase(await fresh(tube),{purchasePrice:1389.75,receiptUnit:'шт.'},32,'г');
     assert.equal(display.unitCost,16.35);assert.equal(display.amount,523.2);
     assert.equal(await rate(tube),display.unitCost);
-    assert.equal(await rate(tube,'2012-01-01'),null,'A future price never prices an earlier visit');
+    assert.equal(await rate(tube,'2012-01-01'),16.35,'When no historical quote exists, use the known current price without inventing a historical period');
+    assert.equal(await tx.inventoryUnitCostPeriod.count({where:{tenantId,inventoryItemId:tube.id,effectiveFrom:{lt:new Date('2013-01-01T00:00:00Z')}}}),0);
     const bottle=await create('bottle',{unit:'мл',receiptUnit:'шт.',packageQuantity:1,
       nominalQuantity:250,nominalUnit:'мл',referencePrice:1000});
     assert.equal(await finish(bottle),4);
@@ -88,7 +89,7 @@ try{
     await version('2012-01-01',2,740);
     await version('2012-07-01',3,800);
     assert.equal(await finish(card),16,'Archived imports cannot overwrite the current edition');
-    assert.equal(await rate(card,'2011-12-31'),null);
+    assert.equal(await rate(card,'2011-12-31'),16,'Use known current quote only when no dated price is available');
     assert.equal(await rate(card,'2012-06-30'),8.7059);
     assert.equal(await rate(card,'2012-07-01'),9.4118);
 
