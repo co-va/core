@@ -1659,11 +1659,16 @@ export class FinanceService {
   async hardDeleteOperation(tenantId: string, operationId: string) {
     const id = text(operationId);
     if (!id) throw new BadRequestException('Операция не найдена');
-    const current = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } }, select: { operationId: true, sourceType: true } });
-    if (!current) return this.snapshot(tenantId);
-    if(current.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
-    if (current.sourceType === 'inventory-purchase-order') throw new BadRequestException('Оплату заказа нельзя удалить отдельно от заказа');
-    await this.serializable(async (tx) => {
+    await serializableTransaction(this.prisma,async(tx)=>{
+      const before=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:id}},select:{sourceType:true,sourceId:true}});
+      if(!before)return;
+      if(before.sourceType==='record')await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${before.sourceId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
+      const current=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:id}}});
+      if(!current)return;
+      if(current.kind==='cancel')throw new BadRequestException('Удаляйте исходную отменённую операцию, а не её обратное движение.');
+      if(current.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
+      if(current.sourceType==='inventory-purchase-order')throw new BadRequestException('Оплату заказа нельзя удалить отдельно от заказа');
       const operationIds = new Set([current.operationId]);
       let frontier = [current.operationId];
       while (frontier.length) {
@@ -1672,15 +1677,23 @@ export class FinanceService {
         next.forEach((relatedId) => operationIds.add(relatedId));
         frontier = next;
       }
-      const operations = await tx.financeOperation.findMany({ where: { tenantId, operationId: { in: [...operationIds] } }, select: { kind: true, data: true, sourceType: true } });
-      if (operations.some(row => objectValue(objectValue(row.data).receiptCredit).recordId))
-        throw new BadRequestException('Перенесённый платёж нельзя удалить из финансовой истории.');
-      if (operations.some(row => row.sourceType === 'inventory-purchase-order'))
-        throw new BadRequestException('Оплату заказа нельзя удалить отдельно от заказа');
-      if (operations.some((row) => row.kind === 'deposit-funding' || row.kind === 'deposit-withdrawal' || depositAllocationsValue(objectValue(row.data).depositAllocations).length)) {
-        throw new BadRequestException('Операция связана с Депозитом. Используйте отмену или удаление из контура Депозита.');
+      const operations = await tx.financeOperation.findMany({where:{tenantId,operationId:{in:[...operationIds]}}});
+      if(operations.some(row=>row.sourceType!==current.sourceType||row.sourceId!==current.sourceId))
+        throw new ConflictException('Связанная финансовая операция относится к другому источнику. Удаление не выполнено.');
+      for(const row of operations){
+        const data=objectValue(row.data);
+        if(objectValue(data.receiptCredit).recordId)throw new BadRequestException('Перенесённый платёж нельзя удалить из финансовой истории.');
+        if(row.kind==='deposit-funding'||row.kind==='deposit-withdrawal'||depositAllocationsValue(data.depositAllocations).length
+          ||(row.kind==='payment'&&await paymentDepositDiscountId(data))
+          ||(row.kind==='refund'&&objectValue(data.depositDiscount).depositId))
+          throw new BadRequestException('Операция связана с Депозитом. Используйте отмену или удаление из контура Депозита.');
+        if(row.kind==='personal-account-funding'||row.kind==='personal-account-withdrawal'
+          ||money(data.personalAccountAmount)>0||money(data.personalAccountRestored)>0)
+          throw new BadRequestException('Операция связана с Личным счётом. Используйте отмену или возврат.');
       }
       await tx.financeOperation.deleteMany({ where: { tenantId, operationId: { in: [...operationIds] } } });
+      if(operations.some(row=>row.kind==='payment'||row.kind==='refund'))
+        await this.reconcileExistingOperationDebt(tx,tenantId,current.sourceType,current.sourceId,new Date());
     });
     return this.snapshot(tenantId);
   }

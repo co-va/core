@@ -263,6 +263,27 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
   assert.ok((await accountRecords(cashOwner)).some(row=>row.id===cashRow.id));
   await cancelMoney(split);assert.equal((await ownPA()).debts.find(row=>row.sourceId===cashRow.id).outstandingAmount,cashRow.settlement.planTotal);
   await deleteRecord(cashRow,null,{person:cashOwner});
+  // Ordinary DDS hard-delete keeps the visit and unrelated payments but
+  // removes the selected original/refund ledger and reprojects that debt.
+  const ddsRow=await create(cashOwner.person);
+  const ddsFirst=await pay(ddsRow,{serviceAmount:3000,allocations:[{walletId:'cash',walletName:'Касса',amount:3000}],finalizeDebt:true});
+  await refund(ddsFirst,500);
+  const ddsOther=await pay(ddsRow,{serviceAmount:1000,allocations:[{walletId:'card',walletName:'Карта',amount:1000}]});
+  const ddsBefore=await facts(ddsRow),otherFact=ddsBefore.find(op=>op.operationId===ddsOther.operationId);
+  assert.equal((await ownPA()).debts.find(row=>row.sourceId===ddsRow.id).outstandingAmount,ddsRow.settlement.planTotal-3500);
+  await request('DELETE','/finance/operations/'+ddsFirst.operationId+'/hard');
+  assert.deepEqual(await facts(ddsRow),[otherFact]);
+  assert.equal((await ownPA()).debts.find(row=>row.sourceId===ddsRow.id).outstandingAmount,ddsRow.settlement.planTotal-1000);
+  assert.ok((await accountRecords(cashOwner)).some(row=>row.id===ddsRow.id));
+  await request('DELETE','/finance/operations/'+ddsFirst.operationId+'/hard');assert.deepEqual(await facts(ddsRow),[otherFact]);
+  await cancelMoney(ddsOther);
+  const cancelled=await facts(ddsRow),reversal=cancelled.find(op=>op.kind==='cancel');assert.ok(reversal);
+  await request('DELETE','/finance/operations/'+reversal.operationId+'/hard',undefined,ownerToken,400);
+  assert.deepEqual(await facts(ddsRow),cancelled);
+  await request('DELETE','/finance/operations/'+ddsOther.operationId+'/hard');assert.deepEqual(await facts(ddsRow),[]);
+  assert.equal((await ownPA()).debts.find(row=>row.sourceId===ddsRow.id).outstandingAmount,ddsRow.settlement.planTotal);
+  await deleteRecord(ddsRow,null,{person:cashOwner});
+  console.log('PASS: existing ordinary cash DDS hard-delete removes exact original/refund/reversal chain, not other payment or active visit; debt and repeat correct');
   // Direct use of the cash correction endpoint cannot erase a genuine PA
   // movement that the existing UI explicitly excludes from cash correction.
   await request('POST',paPath(cashOwner.person)+'/fund',{amount:5000,walletId:'cash',walletName:'Касса',occurredAt:now()});
@@ -270,8 +291,13 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
   const paidFacts=await facts(mixedRow),paidPA=await ownPA();
   await request('PUT','/finance/operations/'+mixed.operationId,{allocations:[{walletId:'cash',walletName:'Касса',amount:2000}],serviceAmount:2000,occurredAt:now()},ownerToken,400);
   assert.deepEqual(await facts(mixedRow),paidFacts);assert.deepEqual(await ownPA(),paidPA);
+  await request('DELETE','/finance/operations/'+mixed.operationId+'/hard',undefined,ownerToken,400);
+  assert.deepEqual(await facts(mixedRow),paidFacts);assert.deepEqual(await ownPA(),paidPA);
   await cancelMoney(mixed);assert.equal((await ownPA()).balance,ownBefore.balance);
-  await deleteRecord(mixedRow,null,{person:cashOwner});assert.deepEqual(await ownPA(),ownBefore);
+  await deleteRecord(mixedRow,null,{person:cashOwner});
+  const afterMixedDelete=await ownPA();
+  assert.ok(afterMixedDelete.updatedAt>=ownBefore.updatedAt);
+  assert.deepEqual({...afterMixedDelete,updatedAt:ownBefore.updatedAt},ownBefore);
   console.log('PASS: existing wallet split correction→exact debt/ledger/visit; direct unsupported PA rewrite rejected, actual cancel restores funds, then exact deletion');
   // Historical payment by account followed by later independent top-up: removing
   // the paid visit adjusts its later running balance, not the top-up amount.
@@ -291,6 +317,16 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
     lines:[{itemId:product,quantity:3,unitCost:500},{itemId:shampoo,quantity:100,unitCost:10}]}),{timeout:30000});
   const stock=async item=>(await db.inventoryMovementLine.findMany({where:{tenantId,item:{itemId:item}},select:{direction:true,quantity:true}}))
     .reduce((sum,line)=>sum+(line.direction==='OUT'?-1:1)*Number(line.quantity),0);
+  // Money deletion does not erase real consumption on a retained visit.
+  // Removing the actual visit afterwards restores the physical stock exactly.
+  const ddsStock=await create(cashOwner.person,{products:[{id:product,inventoryItemId:product,name:'Товар',quantity:1,unit:'шт.',price:1000,cost:1000}]});
+  await request('PUT','/business-state/records/'+ddsStock.id+'/consumables',{templates:[{procedureId:'haircut',groups:[{name:'Расход',items:[{itemId:shampoo,quantity:10,unit:'г'}]}]}],note:'Retained record recipe'});
+  const ddsStockPay=await pay(ddsStock,{allocations:[{walletId:'cash',walletName:'Касса',amount:ddsStock.settlement.planTotal}]});
+  assert.equal(await stock(product),2);assert.equal(await stock(shampoo),90);
+  await request('DELETE','/finance/operations/'+ddsStockPay.operationId+'/hard');
+  assert.deepEqual(await facts(ddsStock),[]);assert.ok((await accountRecords(cashOwner)).some(row=>row.id===ddsStock.id));
+  assert.equal(await stock(product),2);assert.equal(await stock(shampoo),90);
+  await deleteRecord(ddsStock,null,{person:cashOwner});assert.equal(await stock(product),3);assert.equal(await stock(shampoo),100);
   const stockBefore=await beforeMoney(),stockRow=await create(client.person,{products:[{id:product,inventoryItemId:product,name:'Товар',quantity:1,unit:'шт.',price:1000,cost:1000}]});
   assert.equal(await stock(product),2);
   await request('PUT','/business-state/records/'+stockRow.id+'/consumables',{templates:[{procedureId:'haircut',groups:[{name:'Расход',items:[{itemId:shampoo,quantity:10,unit:'г'}]}]}],note:'Exact fixture recipe'});
