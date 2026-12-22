@@ -208,6 +208,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   assert.equal((await mail.dispatchPendingNotifications()).sent,0);
   const paidId=randomUUID(),paidPath='/business-state/records/'+paidId;
   await request('PUT',paidPath,{record:{...draft,id:paidId,date:past,from:'10:00'}});
+  await checkType('booking.created',paidId,0); // Backdated visits do not send a new appointment alert.
   const paidSettlement=await db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:'record',sourceId:paidId}}});
   const paid=await request('POST','/finance/operations/payment',{source:{type:'record',id:paidId},person:client.person,workplace:'studio',occurredAt:new Date().toISOString(),paymentTiming:'settlement',
     settlement:paidSettlement.data,serviceAmount:2000,personalAccountAmount:1000,depositAllocations:[{depositId:deposit.depositId,amount:1000}]});
@@ -219,7 +220,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   const [refundNotice]=await checkType('personal-account.changed',paidRefund.refundOperationId);
   await checkType('finance.refund',paidRefund.refundOperationId);
   assert.ok(paidNotice.id!==refundNotice.id);
-  const paidLive=await mail.dispatchPendingNotifications();assert.equal(paidLive.sent,5);
+  const paidLive=await mail.dispatchPendingNotifications();assert.equal(paidLive.sent,4,'Two actual finance events and two PA events, no backdated creation alert');
   assert.equal((await mail.dispatchPendingNotifications()).sent,0);
   const paidReport=await request('GET','/notifications/delivery-log?limit=100');
   for(const entry of [depositNotice,fundNotice,paidNotice,refundNotice]){
