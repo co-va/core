@@ -205,7 +205,8 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
   assert.equal((await db.$queryRaw`SELECT COUNT(*)::int count FROM "AccountPersonalRecordReminder" WHERE "tenantId"=${tenantId} AND "recordId"=${first.id}`)[0].count,0);
   assert.deepEqual((await db.$queryRaw`SELECT status,"lastError" FROM "NotificationDelayedEventOutbox" WHERE id=${delayedId}`)[0],{status:'SKIPPED',lastError:'SOURCE_DELETED'});
   assert.deepEqual((await db.$queryRaw`SELECT status,error FROM "NotificationDelivery" WHERE id=${deliveryId}`)[0],{status:'skipped',error:'SOURCE_DELETED'});
-  assert.ok((await db.$queryRaw`SELECT id FROM "BusinessHistoryEvent" WHERE "tenantId"=${tenantId} AND "recordId"=${first.id} AND "eventType"='delete'`).length===1);
+  const deletionAudit=await db.$queryRaw`SELECT "data" FROM "BusinessHistoryEvent" WHERE "tenantId"=${tenantId} AND "recordId"=${first.id} AND "entityType"='record' AND "entityId"=${first.id} AND "eventType"='delete'`;
+  assert.equal(deletionAudit.length,1);assert.equal(deletionAudit[0].data.deleted.id,first.id);assert.equal(deletionAudit[0].data.actor.platformAccountId,platform.id);
   await unaffected();
   console.log('PASS: exact screenshot 19.12.26 19:15 haircut 7000 less 20%=5600, nominal 75000 funded 35000 balance 29400 → failed delete atomic → exact delete restores 35000/repeat, user/prof/deposit/ledger/note/debt/import/future reminder cleanup, unrelated person unchanged');
   const variants=[
@@ -249,6 +250,29 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
   assert.equal((await pa()).debts.find(row=>row.id===debt.id).outstandingAmount,debt.outstandingAmount-1000);
   await deleteRecord(debtRow,debtInitial);
   console.log('PASS: actual partial payment → personal debt → separate wallet debt settlement → record delete/repeat');
+  // Existing split wallet editor removes one allocation without removing visit.
+  // Existing debt must be recalculated from actual persisted service payment.
+  const cashOwner=await seed('cash-correction-owner'),cashRow=await create(cashOwner.person);
+  const ownPA=()=>request('GET',paPath(cashOwner.person));
+  const split=await pay(cashRow,{serviceAmount:4000,allocations:[{walletId:'cash',walletName:'Касса',amount:2000},{walletId:'card',walletName:'Карта',amount:2000}],finalizeDebt:true});
+  assert.equal((await ownPA()).debts.find(row=>row.sourceId===cashRow.id).outstandingAmount,cashRow.settlement.planTotal-4000);
+  await request('PUT','/finance/operations/'+split.operationId,{allocations:[{walletId:'cash',walletName:'Касса',amount:2000}],serviceAmount:2000,occurredAt:now()});
+  const corrected=(await facts(cashRow)).find(op=>op.operationId===split.operationId);
+  assert.equal(corrected.data.serviceAmount,2000);assert.equal(corrected.ledgerEntries.length,1);assert.equal(corrected.ledgerEntries[0].walletId,'cash');
+  assert.equal((await ownPA()).debts.find(row=>row.sourceId===cashRow.id).outstandingAmount,cashRow.settlement.planTotal-2000);
+  assert.ok((await accountRecords(cashOwner)).some(row=>row.id===cashRow.id));
+  await cancelMoney(split);assert.equal((await ownPA()).debts.find(row=>row.sourceId===cashRow.id).outstandingAmount,cashRow.settlement.planTotal);
+  await deleteRecord(cashRow,null,{person:cashOwner});
+  // Direct use of the cash correction endpoint cannot erase a genuine PA
+  // movement that the existing UI explicitly excludes from cash correction.
+  await request('POST',paPath(cashOwner.person)+'/fund',{amount:5000,walletId:'cash',walletName:'Касса',occurredAt:now()});
+  const ownBefore=await ownPA(),mixedRow=await create(cashOwner.person),mixed=await pay(mixedRow,{serviceAmount:2000,personalAccountAmount:1000,allocations:[{walletId:'cash',walletName:'Касса',amount:1000}]});
+  const paidFacts=await facts(mixedRow),paidPA=await ownPA();
+  await request('PUT','/finance/operations/'+mixed.operationId,{allocations:[{walletId:'cash',walletName:'Касса',amount:2000}],serviceAmount:2000,occurredAt:now()},ownerToken,400);
+  assert.deepEqual(await facts(mixedRow),paidFacts);assert.deepEqual(await ownPA(),paidPA);
+  await cancelMoney(mixed);assert.equal((await ownPA()).balance,ownBefore.balance);
+  await deleteRecord(mixedRow,null,{person:cashOwner});assert.deepEqual(await ownPA(),ownBefore);
+  console.log('PASS: existing wallet split correction→exact debt/ledger/visit; direct unsupported PA rewrite rejected, actual cancel restores funds, then exact deletion');
   // Historical payment by account followed by later independent top-up: removing
   // the paid visit adjusts its later running balance, not the top-up amount.
   const paStart=await pa(),historyRow=await create();

@@ -1,5 +1,5 @@
 import {BadRequestException,ConflictException} from '@nestjs/common';
-import {normalizedDepositAllocations,restoreDepositAllocations,assertDepositDiscountRefundAllowed} from '../loyalty/deposit-state';
+import {normalizedDepositAllocations,restoreDepositAllocations,assertDepositDiscountRefundAllowed,paymentDepositDiscountId} from '../loyalty/deposit-state';
 import {deleteRecordPersonalAccountMovementsInTx,resolvePersonalAccountIdentity} from '../loyalty/personal-account-state';
 import type { Prisma } from '@prisma/client';
 
@@ -45,8 +45,7 @@ export async function restoreRecordMoneyInTx(tx:Prisma.TransactionClient,tenantI
   for(const op of operations) {
     const data=object(op.data),owner=personKey(data.person)||recordPerson;
     if(owner)personKeys.add(owner);
-    const condition=object(data.priceCondition),discount=object(data.depositDiscount);
-    const discountId=text(discount.depositId||condition.depositId);
+    const discountId=op.kind==='payment'?await paymentDepositDiscountId(data):text(object(data.depositDiscount).depositId);
     if(discountId)depositIds.add(discountId);
     if(op.status!=='completed'||(op.kind!=='payment'&&op.kind!=='refund'))continue;
     if(op.kind==='refund'&&op.originalOperationId&&!directIds.includes(op.originalOperationId))
