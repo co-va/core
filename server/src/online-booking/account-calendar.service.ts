@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
@@ -200,60 +200,64 @@ export class AccountCalendarService {
   ) {
     const account = await this.prisma.account.findUnique({ where: { id: accountId }, select: { id: true } });
     if (!account) throw new BadRequestException('Аккаунт не найден');
-    const box = this.encrypt(credentials);
-    const existing = await this.prisma.accountCalendarConnection.findUnique({
-      where: { accountId_provider: { accountId, provider } },
-    });
-    let connection: any;
-    if (existing) {
-      await this.prisma.accountCalendarItemLink.deleteMany({ where: { connectionId: existing.id } });
-      await this.prisma.accountCalendarBinding.deleteMany({ where: { connectionId: existing.id } });
-      connection = await this.prisma.accountCalendarConnection.update({
-        where: { id: existing.id },
-        data: {
-          label,
-          status: 'active',
-          encryptedCredentials: box.encrypted,
-          credentialsIv: box.iv,
-          credentialsTag: box.tag,
-          exportCalendarId: '',
-          lastError: '',
-          lastSyncAt: null,
-        },
-      });
-    } else {
-      connection = await this.prisma.accountCalendarConnection.create({
-        data: {
-          accountId,
-          provider,
-          label,
-          status: 'active',
-          encryptedCredentials: box.encrypted,
-          credentialsIv: box.iv,
-          credentialsTag: box.tag,
-        },
-      });
-    }
     const rows = calendars.filter((calendar) => text(calendar.id));
     if (!rows.length) throw new BadRequestException('В календаре нет доступных календарей');
-    await this.prisma.accountCalendarBinding.createMany({
-      data: rows.map((calendar) => ({
-        connectionId: connection.id,
-        externalCalendarId: text(calendar.id),
-        name: text(calendar.name) || provider,
-        enabled: true,
-        writable: Boolean(calendar.writable),
-        primary: Boolean(calendar.primary),
-        timeZone: text(calendar.timeZone) || 'UTC',
-        collectionUrl: text((calendar as YandexCalendar).collectionUrl),
-      })),
-    });
-    const exportCalendar = rows.find((calendar) => calendar.primary && calendar.writable)
-      || rows.find((calendar) => calendar.writable)
-      || null;
-    await this.prisma.accountCalendarConnection.update({
-      where: { id: connection.id },
-      data: { exportCalendarId: text(exportCalendar?.id) },
+    if (new Set(rows.map(calendar => text(calendar.id))).size !== rows.length)
+      throw new BadRequestException('Календарь вернул повторяющиеся календари');
+    const box = this.encrypt(credentials);
+    await this.prisma.$transaction(async tx => {
+      const existing = await tx.accountCalendarConnection.findUnique({
+        where: { accountId_provider: { accountId, provider } },
+      });
+      let connection: any;
+      if (existing) {
+        await tx.accountCalendarItemLink.deleteMany({ where: { connectionId: existing.id } });
+        await tx.accountCalendarBinding.deleteMany({ where: { connectionId: existing.id } });
+        connection = await tx.accountCalendarConnection.update({
+          where: { id: existing.id },
+          data: {
+            label,
+            status: 'active',
+            encryptedCredentials: box.encrypted,
+            credentialsIv: box.iv,
+            credentialsTag: box.tag,
+            exportCalendarId: '',
+            lastError: '',
+            lastSyncAt: null,
+          },
+        });
+      } else {
+        connection = await tx.accountCalendarConnection.create({
+          data: {
+            accountId,
+            provider,
+            label,
+            status: 'active',
+            encryptedCredentials: box.encrypted,
+            credentialsIv: box.iv,
+            credentialsTag: box.tag,
+          },
+        });
+      }
+      await tx.accountCalendarBinding.createMany({
+        data: rows.map((calendar) => ({
+          connectionId: connection.id,
+          externalCalendarId: text(calendar.id),
+          name: text(calendar.name) || provider,
+          enabled: true,
+          writable: Boolean(calendar.writable),
+          primary: Boolean(calendar.primary),
+          timeZone: text(calendar.timeZone) || 'UTC',
+          collectionUrl: text((calendar as YandexCalendar).collectionUrl),
+        })),
+      });
+      const exportCalendar = rows.find((calendar) => calendar.primary && calendar.writable)
+        || rows.find((calendar) => calendar.writable)
+        || null;
+      await tx.accountCalendarConnection.update({
+        where: { id: connection.id },
+        data: { exportCalendarId: text(exportCalendar?.id) },
+      });
     });
   }
 
@@ -326,6 +330,55 @@ export class AccountCalendarService {
     };
   }
 
+  // Record IDs are tenant-local. Store a stable opaque compound key in
+  // the existing link field and external metadata; do not expose tenant IDs.
+  private recordCalendarKey(record: any) {
+    const tenantId = text(record?.tenantId), recordId = text(record?.id);
+    if (!tenantId || !recordId) throw new BadRequestException('Не удалось однозначно определить запись календаря');
+    return 'va-record-v2-' + sha([tenantId, recordId]);
+  }
+
+  private legacyRecordCandidates(rawId: string, records: Map<string, any>) {
+    return [...records.entries()].filter(([, record]) => text(record?.id) === rawId);
+  }
+
+  private remoteRecordKey(rawKey: string, records: Map<string, any>) {
+    if (records.has(rawKey)) return rawKey;
+    // A previous export without a stored link may be recognized only by
+    // an unambiguous old identifier. Never overwrite an unknown shared item.
+    const candidates = this.legacyRecordCandidates(rawKey, records);
+    if (candidates.length > 1)
+      throw new BadRequestException('Неоднозначная старая запись календаря. Синхронизация не изменена.');
+    return candidates[0]?.[0] || '';
+  }
+
+  private async migrateLegacyRecordLinks(connectionId: string, records: Map<string, any>) {
+    const links = await this.prisma.accountCalendarItemLink.findMany({
+      where: { connectionId, localType: 'record' },
+    });
+    const occupied = new Set(links.map(link => link.localId));
+    const moves: Array<{ id: string; localId: string }> = [];
+    // Preflight every legacy link before modifying any. If several tenant
+    // records share the old ID, only the exact stored payload hash may
+    // distinguish the original export. An unknown link remains untouched.
+    for (const link of links) {
+      if (records.has(link.localId) || /^va-record-v2-[a-f0-9]{64}$/.test(link.localId)) continue;
+      const candidates = this.legacyRecordCandidates(link.localId, records);
+      if (!candidates.length) continue;
+      const matching = candidates.length === 1 ? candidates : candidates.filter(([, record]) =>
+        link.payloadHash && this.payloadHash({ ...this.recordPayload(record), localId: link.localId }) === link.payloadHash);
+      if (matching.length !== 1 || occupied.has(matching[0][0]))
+        throw new BadRequestException('Неоднозначная старая запись календаря. Синхронизация не изменена.');
+      const [localId] = matching[0];
+      occupied.add(localId);
+      moves.push({ id: link.id, localId });
+    }
+    if (moves.length) await this.prisma.$transaction(moves.map(move =>
+      this.prisma.accountCalendarItemLink.update({
+        where: { id: move.id }, data: { localId: move.localId, payloadHash: '' },
+      })));
+  }
+
   private async syncConnection(connection: any) {
     const provider = providerValue(connection.provider);
     const bindings = await this.prisma.accountCalendarBinding.findMany({
@@ -333,7 +386,9 @@ export class AccountCalendarService {
     });
     if (!bindings.length) return;
     const records = await this.booking.globalAccountRecords(connection.accountId);
-    const recordById = new Map<string, any>(records.map((record: any): [string, any] => [text(record?.id), record]).filter(([id]) => Boolean(id)));
+    const recordById = new Map<string, any>();
+    for (const record of records) recordById.set(this.recordCalendarKey(record), record);
+    await this.migrateLegacyRecordLinks(connection.id, recordById);
 
     if (provider === 'google') {
       const credentials = this.decrypt<GoogleCalendarCredentials>(connection);
@@ -375,13 +430,14 @@ export class AccountCalendarService {
       });
 
       if (!link && remote.localType && remote.localId) {
-        if (remote.localType === 'record' && recordById.has(remote.localId)) {
+        const recordKey = remote.localType === 'record' ? this.remoteRecordKey(remote.localId, recordById) : '';
+        if (recordKey) {
           link = await this.prisma.accountCalendarItemLink.create({
             data: {
               connectionId: connection.id,
               bindingId: binding.id,
               localType: 'record',
-              localId: remote.localId,
+              localId: recordKey,
               externalId: remote.id,
               externalHref: text(remote.href),
               externalEtag: remote.etag,
@@ -390,7 +446,7 @@ export class AccountCalendarService {
             },
           });
         } else if (remote.localType === 'event') {
-          const local = await this.events.getOwned('account', connection.accountId, remote.localId).catch(() => null);
+          const local = await this.events.getOwned('account', connection.accountId, remote.localId).catch(error => { if (error instanceof NotFoundException) return null; throw error; });
           if (local) {
             link = await this.prisma.accountCalendarItemLink.create({
               data: {
@@ -411,6 +467,10 @@ export class AccountCalendarService {
       }
 
       if (!link) {
+        // A stale export of a removed Record is not a new personal Event.
+        // Leave unmatched external records untouched; never invent a local
+        // event or delete an unknown item in a shared calendar.
+        if (remote.localType === 'record') continue;
         if (remote.deleted || !remote.date || !remote.from || !remote.to) continue;
         const localId = randomUUID();
         const saved = await this.events.upsertOwned('account', connection.accountId, localId, {
@@ -482,7 +542,7 @@ export class AccountCalendarService {
       const remoteChanged = text(link.externalEtag) !== text(remote.etag)
         || text(link.lastExternalUpdatedAt) !== text(remote.updated);
       if (!remoteChanged) continue;
-      const current = await this.events.getOwned('account', connection.accountId, link.localId).catch(() => null);
+      const current = await this.events.getOwned('account', connection.accountId, link.localId).catch(error => { if (error instanceof NotFoundException) return null; throw error; });
       const localChanged = current && text(link.lastLocalUpdatedAt) && text(current.updatedAt) !== text(link.lastLocalUpdatedAt);
       if (localChanged && new Date(current.updatedAt).getTime() > externalTimestamp(remote.updated)) {
         await this.prisma.accountCalendarItemLink.update({ where: { id: link.id }, data: { payloadHash: '' } });
@@ -562,7 +622,7 @@ export class AccountCalendarService {
       from: text(record?.from),
       to: text(record?.to),
       localType: 'record',
-      localId: text(record?.id),
+      localId: this.recordCalendarKey(record),
       updatedAt: text(record?.updatedAt || record?.createdAt),
     };
   }
@@ -626,8 +686,12 @@ export class AccountCalendarService {
       if (link.localType === 'event' && localEventById.has(link.localId)) continue;
       if (link.localType === 'record' && recordById.has(link.localId) && text(recordById.get(link.localId)?.status).toLowerCase() !== 'cancelled') continue;
       const binding = bindingById.get(link.bindingId);
-      if (binding) await this.deleteRemote(connection.provider, credentials, binding, link).catch(() => null);
-      await this.prisma.accountCalendarItemLink.delete({ where: { id: link.id } }).catch(() => null);
+      if (!binding) continue; // Disabled binding retains its link for later sync.
+      // Delete only after the external provider confirms absence. On failure
+      // keep the exact link and surface a retryable sync error; otherwise a
+      // stale export could be imported as a new personal Event next time.
+      await this.deleteRemote(connection.provider, credentials, binding, link);
+      await this.prisma.accountCalendarItemLink.delete({ where: { id: link.id } });
     }
   }
 

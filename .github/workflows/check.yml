@@ -954,6 +954,7 @@ jobs:
           node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-data-transfer.mjs
           node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-deposit-excel.mjs
           ADMIN_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/admin-runtime-postgres.test.mjs
+          CALENDAR_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/account-calendar-postgres.test.mjs
           docker compose -f docker-compose.staging.yml up -d backend
           for attempt in $(seq 1 60); do
             if curl -fsS http://localhost:3000/health >/dev/null 2>&1; then exit 0; fi
