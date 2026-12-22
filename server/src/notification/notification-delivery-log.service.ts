@@ -224,11 +224,13 @@ export class NotificationDeliveryLogService {
             OR (length(${clientPhone}) >= 4 AND strpos(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), ${clientPhone}) > 0)
         ))
         AND (${channel} = '' OR "channel" = ${channel}) AND (${status} = '' OR "displayStatus" = ${status})
-        AND (${q} = '' OR strpos(lower(coalesce("recipientName", '')), ${q}) > 0
+        AND (${q} = '' OR "id" IN (
+          SELECT "id" FROM normalized
+          WHERE strpos(lower(coalesce("recipientName", '')), ${q}) > 0
           OR strpos(lower(coalesce("recipientCode", '')), ${q}) > 0
           OR ("channel" = 'EMAIL' AND strpos(lower(coalesce(address,'')), ${q}) > 0)
           OR strpos(lower("title"), ${q}) > 0 OR "eventType" = ANY(${matchingTypes}::text[])
-          OR (length(${searchPhone}) >= 4 AND strpos(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), ${searchPhone}) > 0))
+          OR (length(${searchPhone}) >= 4 AND strpos(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), ${searchPhone}) > 0)))
         GROUP BY "id", "createdAt"
         ORDER BY "createdAt" ${direction}, "id" ${direction}
         LIMIT ${limit + 1}
