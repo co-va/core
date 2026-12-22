@@ -171,29 +171,53 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     await conflicts(()=>inventory.transferStock(tid,{...transfer,lines:[{...transfer.lines[0],quantity:1}]}));
     await conflicts(()=>inventory.transferStock(tid,{...transfer,lines:[{itemId:'ITEM',fullBalance:true}]}));
     assert.equal(await db.inventoryMovement.count({where:{tenantId:tid,movementId:transfer.transferId}}),1);
-    // New observed count at the destination and an explicit stock write-off,
+    // New aggregate observed count after transfer and an explicit stock write-off,
     // preserving the source stock and the exact purchasing money.
-    await count('observed-secondary','secondary',2,1);assert.deepEqual(await stock(),[4,1]);
+    // Existing stocktake is a physical observation of the aggregate
+    // warehouse, not a second location-specific count mode. Verify the
+    // total after transfer, and that the other storage facts stay intact.
+    await assert.rejects(()=>count('unsupported-secondary','secondary',2,1),/общего склада/);
+    assert.deepEqual(await stock(),[4,2]);
+    await count('observed-total','primary',6,5);assert.deepEqual(await stock(),[3,2]);
     await inventory.createMovement(tid,{movementId:'manual-writeoff',kind:'WRITE_OFF',sourceType:'inventory-manual',occurredAt:new Date().toISOString(),
       lines:[{itemId:'ITEM',storageLocationId:'secondary',direction:'OUT',quantity:1}]});
-    assert.deepEqual(await stock(),[4,0]);
+    assert.deepEqual(await stock(),[3,1]);
     // The existing resource-usage chain accumulates a physical use and
     // writes off exactly one resource only when its configured limit is met.
     await inventory.updateItem(tid,'ITEM',{resourceLimit:10,resourceUnit:'цикл',resourceExhaustionAction:'WRITE_OFF',resourceStockQuantity:1});
     const use=(eventId,quantity)=>({eventId,itemId:'ITEM',storageLocationId:'primary',quantity,occurredAt:'2026-12-22T11:00:00.000Z',note:'Resource chain'});
     const progress=async()=>Number((await db.inventoryResourceProgress.findUnique({where:{tenantId_inventoryItemId_storageLocationId:{tenantId:tid,inventoryItemId:itemInternal,storageLocationId:'primary'}}})).progress);
     const firstUse=use('resource-first',6);
-    await inventory.recordResourceUse(tid,firstUse);assert.deepEqual(await stock(),[4,0]);assert.equal(await progress(),6);
+    await inventory.recordResourceUse(tid,firstUse);assert.deepEqual(await stock(),[3,1]);assert.equal(await progress(),6);
     await inventory.recordResourceUse(tid,firstUse);assert.equal(await progress(),6);
     for(const changed of [{...firstUse,quantity:7},{...firstUse,storageLocationId:'secondary'},{...firstUse,note:'Changed'}])
       await conflicts(()=>inventory.recordResourceUse(tid,changed));
-    await inventory.recordResourceUse(tid,use('resource-exhaustion',4));assert.deepEqual(await stock(),[3,0]);assert.equal(await progress(),0);
+    await inventory.recordResourceUse(tid,use('resource-exhaustion',4));assert.deepEqual(await stock(),[2,1]);assert.equal(await progress(),0);
     const third=use('resource-concurrent',10);
     await Promise.all([inventory.recordResourceUse(tid,third),inventory.recordResourceUse(tid,third)]);
-    assert.deepEqual(await stock(),[2,0]);assert.equal(await progress(),0);
+    assert.deepEqual(await stock(),[1,1]);assert.equal(await progress(),0);
     assert.equal(await db.inventoryResourceEvent.count({where:{tenantId:tid,inventoryItemId:itemInternal}}),3);
     assert.equal(await db.inventoryMovement.count({where:{tenantId:tid,sourceType:'inventory-resource-usage'}}),2);
     assert.equal(ledgerFacts(await db.financeOperation.findMany({where:{tenantId:tid},include:{ledgerEntries:true},orderBy:{operationId:'asc'}})),ledgerFacts(allLedger));
+    // The real Core consumption-group endpoint must forward the same raw
+    // quantity and purchase facts that the Professional UI uses, not only
+    // a stale derived baseUnitPrice. Exercise stock → group → current price
+    // change → physical consumption → weighted result from the same API.
+    await db.tenantAccess.update({where:{tenantId:tid},data:{isOwnerBook:true}});
+    const measured=(itemId,referencePrice,conversionRules)=>({itemId,manufacturer:'FIXTURE',name:itemId,unit:'шт.',receiptUnit:'шт.',consumeUnit:'г',
+      grossWeight:1000,tareWeight:150,referencePrice,conversionRules,quantity:1,occurredAt:'2026-01-03T10:00:00.000Z'});
+    await inventory.createItem(tid,measured('MEASURE-A',8000,[{unit:'г',stockPerUnit:1}]));
+    await inventory.createItem(tid,measured('MEASURE-B',12000,[]));
+    const groups=new (service('inventory/inventory-consumption-groups.service','InventoryConsumptionGroupsService'))(db,access,inventory);
+    const group=(await groups.create(tid,{name:'Linked weighted group',unit:'г',itemIds:['MEASURE-A','MEASURE-B']})).groups.find(row=>row.name==='Linked weighted group');
+    assert.ok(group);assert.equal(group.physicalBalance,1700);assert.equal(group.knownStockValue,20000);assert.equal(group.averageUnitCost,11.7647);
+    const readGroup=async()=>(await groups.list(tid)).groups.find(row=>row.groupId===group.groupId);
+    await inventory.updateItem(tid,'MEASURE-A',{referencePrice:10000});
+    let updatedGroup=await readGroup();assert.equal(updatedGroup.physicalBalance,1700);assert.equal(updatedGroup.knownStockValue,22000);assert.equal(updatedGroup.averageUnitCost,12.9412);
+    await inventory.createMovement(tid,{movementId:'measured-consumption',kind:'CONSUMPTION',sourceType:'inventory-manual',occurredAt:'2026-01-06T10:00:00.000Z',
+      lines:[{itemId:'MEASURE-A',direction:'OUT',quantity:1}]});
+    updatedGroup=await readGroup();assert.equal(updatedGroup.physicalBalance,850);assert.equal(updatedGroup.knownStockValue,12000);assert.equal(updatedGroup.averageUnitCost,14.1176);
+    console.log('PASS actual group stock → fresh reference quote → physical consumption → same weighted current projection');
     console.log('PASS actual supplier payment/receipt/return/refund → stocktake → exact location transfer/retry → recount/write-off/resource exhaustion → final stock and unchanged finance');
     console.log('PASS: PostgreSQL exact stage/unscoped purchase payment, receipt date/location/discrepancy and legacy facts, return location/packages/reason/stage identity and supplier wallet refund retries');
   }finally{

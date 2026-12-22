@@ -3089,6 +3089,10 @@ export class InventoryService {
     // persisting, verify the returned movement describes the observed count.
     // Generic and historical movements keep their established contract.
     if(kind==='ADJUSTMENT'&&text(raw.sourceType)==='inventory-count'&&!raw.historicalTransfer){
+      // The existing Professional inventory count is an aggregate warehouse
+      // observation; a location-only adjustment is a different operation and
+      // must not be interpreted as a total count.
+      if(lines.some(line=>line.storageLocationId!==PRIMARY_STORAGE))throw new BadRequestException('Инвентаризация доступна для общего склада.');
       const requested=Array.isArray(raw.lines)?raw.lines:[];
       const byId=new Map<string,AnyRecord>(requested.map((row:AnyRecord)=>[text(row?.itemId),row]));
       const finite=(value:unknown)=>value!=null&&String(value).trim()!==''&&Number.isFinite(numberValue(value,NaN));
