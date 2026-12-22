@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
   UnauthorizedException,
@@ -798,6 +799,10 @@ export class OnlineBookingService {
 
   async getMyRecords(tenantId: string, accountId: string) {
     await this.access.assertRealOperationsAllowed(tenantId);
+    return this.myRecordsForAuthorizedTenant(tenantId, accountId);
+  }
+
+  private async myRecordsForAuthorizedTenant(tenantId: string, accountId: string) {
     const account = await this.prisma.account.findUnique({ where: { id: accountId } });
     if (!account) throw new UnauthorizedException('Аккаунт не найден');
     await this.bindAccountTenant(tenantId, account);
@@ -1227,11 +1232,15 @@ export class OnlineBookingService {
     });
     const groups = await Promise.all(links.map(async (link) => {
       try {
-        const rows = await this.getMyRecords(link.tenantId, accountId);
-        return arrayValue(rows).map((row) => ({ ...row, tenantId: link.tenantId }));
-      } catch {
-        return [];
+        await this.access.assertRealOperationsAllowed(link.tenantId);
+      } catch (error) {
+        // Deliberately unavailable/deleted professional spaces are excluded.
+        // A DB/finance read error is not proof of empty client history.
+        if (error instanceof ForbiddenException || error instanceof NotFoundException) return [];
+        throw error;
       }
+      const rows = await this.myRecordsForAuthorizedTenant(link.tenantId, accountId);
+      return arrayValue(rows).map((row) => ({ ...row, tenantId: link.tenantId }));
     }));
     return groups.flat();
   }

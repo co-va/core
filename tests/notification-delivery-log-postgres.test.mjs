@@ -213,7 +213,10 @@ test('User reads only the selected tenant record, even when both share one recor
         VALUES (${randomUUID()},${tenantId},${id},'IN_APP',${phone},'sent',${createdAt},${createdAt},'')`;
       return id;
     };
+    const recordWithoutNotice=randomUUID();
     const nx=await notice(x,shared),ny=await notice(y,shared),nf=await notice(foreign,shared),nu=await notice(y,unique);
+    const nr=await notice(y,recordWithoutNotice);
+    await db.record.create({data:{tenantId:x,recordId:recordWithoutNotice,data:{id:recordWithoutNotice}}});
     const url=await api.getUrl()+'/account/service-unseen';
     const headers={'Content-Type':'application/json',authorization:'Bearer '+await jwt.signAsync({sub:account.id,kind:'account'})};
     async function seen(data){
@@ -225,13 +228,15 @@ test('User reads only the selected tenant record, even when both share one recor
       return result.seen;
     }
     const unread=async()=>new Set((await (await fetch(url,{headers})).json()).items.map(row=>row.id));
-    assert.deepEqual(await unread(),new Set([nx,ny,nu]));
+    assert.deepEqual(await unread(),new Set([nx,ny,nu,nr]));
     assert.equal(await seen({recordIds:[shared]}),0);
     assert.equal(await seen({tenantId:x,recordIds:[shared]}),1);
-    assert.deepEqual(await unread(),new Set([ny,nu]));
+    assert.deepEqual(await unread(),new Set([ny,nu,nr]));
     assert.equal(await seen({recordIds:[shared]}),0);
     assert.equal((await fetch(url+'/seen',{method:'POST',headers,body:JSON.stringify({tenantId:foreign,recordIds:[shared]})})).status,403);
     assert.equal(await seen({recordIds:[unique]}),1);
+    assert.equal(await seen({recordIds:[recordWithoutNotice]}),0);
+    assert.equal(await seen({tenantId:y,recordIds:[recordWithoutNotice]}),1);
     assert.equal(await seen({tenantId:y,recordIds:[shared]}),1);
     assert.deepEqual(await unread(),new Set());
     const otherDelivery=await db.$queryRaw`SELECT "readAt" FROM "NotificationDelivery" WHERE "notificationId"=${nf}`;

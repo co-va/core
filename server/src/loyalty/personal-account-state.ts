@@ -84,7 +84,9 @@ function percent(value: unknown, fallback = 100) {
   return Math.max(0, Math.min(100, Math.round(raw * 100) / 100));
 }
 
-export async function resolvePersonalAccountIdentity(db: Db, tenantId: string, personKeyValue: unknown): Promise<PersonalAccountIdentity> {
+export class MissingPersonalAccountPerson extends BadRequestException {}
+
+async function resolvePersonalAccountIdentity(db: Db, tenantId: string, personKeyValue: unknown): Promise<PersonalAccountIdentity> {
   const requestedKey = text(personKeyValue);
   if (!requestedKey) throw new BadRequestException('Человек не выбран');
   const [rows, identityRow] = await Promise.all([
@@ -93,7 +95,7 @@ export async function resolvePersonalAccountIdentity(db: Db, tenantId: string, p
   ]);
   const people = rows.map((row) => ({ row, person: objectValue(row.data) }));
   const matched = people.find(({ row, person }) => text(person.key || row.key) === requestedKey);
-  if (!matched) throw new BadRequestException('Человек не найден');
+  if (!matched) throw new MissingPersonalAccountPerson('Человек не найден');
 
   const identity = objectValue(identityRow?.data);
   const relations = objectValue(identity.relations);
@@ -269,8 +271,10 @@ export async function listPersonalAccountsWithActivity(db: Db, tenantId: string)
       if (!snapshot.hasActivity || seen.has(snapshot.personKey)) continue;
       seen.add(snapshot.personKey);
       result.push(snapshot);
-    } catch {
-      // Historical money facts stay in Finance even if the profile card was removed.
+    } catch (error) {
+      // Missing/deleted profile cards intentionally stop appearing here, but
+      // an infrastructure/projection error must not look like zero debt.
+      if (!(error instanceof MissingPersonalAccountPerson)) throw error;
     }
   }
   return result;

@@ -336,6 +336,19 @@ export class FinanceService {
     return settlement;
   }
 
+  // Record-write owner prepares the authoritative snapshot before opening
+  // its transaction, then persists it with the Record/stock/history facts.
+  // Never perform an independent settlement write after a Record commits.
+  async prepareRecordSettlement(value: unknown) {
+    const settlement = await validSettlement(value);
+    if (!settlement) throw new BadRequestException('Расчёт не содержит суммы');
+    return settlement;
+  }
+
+  async persistPreparedRecordSettlement(tx: Prisma.TransactionClient, tenantId: string, recordId: string, settlement: JsonObject) {
+    return this.persistVerifiedSettlement(tx, tenantId, 'record', recordId, settlement);
+  }
+
   async upsertSettlement(tenantId: string, sourceType: string, sourceId: string, value: unknown) {
     return this.saveSettlementWith(this.prisma, tenantId, sourceType, sourceId, value);
   }

@@ -280,6 +280,7 @@ export class RecordService {
     const settlement = await this.bookingSettlement(tenantId, person, date, procedureSnapshots, products, loyaltyProgram,
       text(input.source) === 'account-journal');
 
+    const preparedSettlement = await this.finance.prepareRecordSettlement(settlement);
     const now = new Date().toISOString();
     const createdAt = text(input.createdAt) || now;
     const actor = clone(objectValue(input.createdBy ?? input.actor));
@@ -324,8 +325,8 @@ export class RecordService {
       if (createHistory) await tx.recordEvent.create({
         data: { tenantId, eventId: event.id, recordId: id, position: 0, data: json(event) },
       });
+      await this.finance.persistPreparedRecordSettlement(tx, tenantId, id, preparedSettlement);
     });
-    await this.finance.upsertSettlement(tenantId, 'record', id, settlement);
     return record;
   }
 
@@ -831,6 +832,7 @@ export class RecordService {
         ? await this.finance.repriceSettlement(nextSettlementSources, currentSettlement, nextPricePercent)
         : null;
 
+    const preparedSettlement = settlement ? await this.finance.prepareRecordSettlement(settlement) : null;
     const { finance: _financeProjection, ...currentRecord } = current;
     const stored = {
       ...currentRecord,
@@ -874,8 +876,8 @@ export class RecordService {
           data: json(stored),
         },
       });
+      if (preparedSettlement) await this.finance.persistPreparedRecordSettlement(tx, tenantId, id, preparedSettlement);
     });
-    if (settlement) await this.finance.upsertSettlement(tenantId, 'record', id, settlement);
     return stored;
   }
 }

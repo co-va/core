@@ -375,6 +375,14 @@ export class AccountUnreadService {
               AND other."tenantId" <> n."tenantId"
               AND other."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
           ))
+          AND (${tenantId} <> '' OR NOT EXISTS (
+            SELECT 1 FROM "BusinessRecord" otherRecord
+            JOIN "AccountTenantLink" otherLink
+              ON otherLink."accountId" = ${accountId}
+             AND otherLink."tenantId" = otherRecord."tenantId"
+            WHERE otherRecord."recordId" = ${recordId}
+              AND otherRecord."tenantId" <> n."tenantId"
+          ))
           AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
           AND l."accountId" = ${accountId}
           AND l."tenantId" = n."tenantId"

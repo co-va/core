@@ -34,17 +34,19 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
   const payment=new (service('finance/payment-settlement.service','PaymentSettlementService'))(db,finance,inventory);
   const refundController=new (service('finance/finance.controller','FinanceController'))(finance,payment,
     {createEventForPerson:async(_tenant,_person,event)=>{refundNotices.push(event)}},db);
-  const {Module}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
+  const {Module,ServiceUnavailableException}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
+  const OnlineBookingService=service('online-booking/online-booking.service','OnlineBookingService');
+  const online=new OnlineBookingService(db,{}, {},business,{},consent,{},identity,time,records,procedures,access);
   class FixtureApp {}
   Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountRuntimeController],providers:[
     AccountGuard,{provide:PrismaService,useValue:db},{provide:AccountRecordService,useValue:accountRecords},
-    {provide:AccountContactRecordService,useValue:contact},
-    ...[['online-booking/online-booking.service','OnlineBookingService'],['document-registry/account-document.service','AccountDocumentService'],
+    {provide:AccountContactRecordService,useValue:contact},{provide:OnlineBookingService,useValue:online},
+    ...[['document-registry/account-document.service','AccountDocumentService'],
       ['email-verification/email-verification.service','EmailVerificationService'],['notification/web-push.service','WebPushService'],
       ['history/history.service','HistoryService']].map(([file,name])=>({provide:service(file,name),useValue:{}})),
   ]})(FixtureApp);
   const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
-  let tenant,platform;
+  let tenant,platform,disabledTenant;
   const clients=[];
   try {
     await api.listen(0,'127.0.0.1');
@@ -135,8 +137,97 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
         assert.equal((await records.listForPeople(tenantId,[{key:client.key,id:client.key}])).find(x=>x.id===id).finance.planTotal,total);
       }finally{t.mock.timers.reset();}
     }
+
+    // Exercise the real record + stock + settlement persistence transaction.
+    await inventory.createItem(tenantId,{itemId:'ATOMIC-PRODUCT',manufacturer:'Fixture',name:'Fixture Sale Product',unit:'шт.',canSell:true,
+      saleUnit:'шт.',receiptUnit:'шт.',quantity:3,lastPurchasePrice:10,occurredAt:new Date().toISOString()});
+    await db.person.create({data:{tenantId,key:'atomic-person',data:{key:'atomic-person',name:'Fixture'}}});
+    const atomicId=randomUUID();
+    const sale={id:atomicId,date,workplaceId:'studio',from:'16:00',person:{key:'atomic-person',name:'Fixture'},
+      procedureIds:['haircut'],products:[{id:'p1',inventoryItemId:'ATOMIC-PRODUCT',quantity:1,unit:'шт.',cost:100}],source:'manual'};
+    const actualPersist=finance.persistVerifiedSettlement.bind(finance);
+    const fault=async(fn)=>{
+      finance.persistVerifiedSettlement=async(...args)=>{
+        await actualPersist(...args);
+        throw new ServiceUnavailableException('Isolated settlement persistence fault');
+      };
+      try{await assert.rejects(fn,/Isolated settlement persistence fault/);}
+      finally{finance.persistVerifiedSettlement=actualPersist;}
+    };
+    const exactStock=async()=>await db.inventoryMovement.count({where:{tenantId,sourceType:'record-sale',sourceId:atomicId}});
+    const exactRecord=async()=>await db.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:atomicId}}});
+    const exactSettlement=async()=>await db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:'record',sourceId:atomicId}}});
+    await fault(()=>records.create(tenantId,sale));
+    assert.equal(await exactRecord(),null);
+    assert.equal(await exactSettlement(),null);
+    assert.equal(await db.recordEvent.count({where:{tenantId,recordId:atomicId}}),0);
+    assert.equal(await exactStock(),0);
+    await records.create(tenantId,sale);
+    assert.equal(await db.recordEvent.count({where:{tenantId,recordId:atomicId}}),1);
+    assert.equal(await exactStock(),1);
+    const beforeRecord=(await exactRecord()).data;
+    const beforeSettlement=(await exactSettlement()).data;
+    const changed={...beforeRecord,products:[{...beforeRecord.products[0],quantity:2,cost:200}]};
+    await fault(()=>records.upsertFromOwner(tenantId,atomicId,changed));
+    assert.deepEqual((await exactRecord()).data,beforeRecord);
+    assert.deepEqual((await exactSettlement()).data,beforeSettlement);
+    assert.equal(await exactStock(),1);
+    await records.upsertFromOwner(tenantId,atomicId,changed);
+    assert.equal((await exactRecord()).data.products[0].quantity,2);
+    assert.equal(await exactStock(),2);
+    assert.notEqual((await exactSettlement()).data.planTotal,beforeSettlement.planTotal);
+    // A real unpaid record's debt remains visible on recovery; a legacy
+    // removed-person entry is intentionally excluded only for that reason.
+    const {syncPersonalAccountDebt,listPersonalAccountsWithActivity}=req('./dist/loyalty/personal-account-state.js');
+    const latestSettlement=(await exactSettlement()).data;
+    const due=latestSettlement.planTotal;
+    await db.$transaction(tx=>syncPersonalAccountDebt(tx,{tenantId,personKey:'atomic-person',sourceType:'record',sourceId:atomicId,
+      outstandingAmount:due,occurredAt:new Date(),data:{settlement:latestSettlement}}));
+    let outage=false;
+    const scopedDb={person:db.person,ueiState:db.ueiState,$executeRaw:db.$executeRaw.bind(db),$queryRaw:async(...args)=>{
+      const sql=String(args[0]);
+      if(outage&&sql.includes('SELECT * FROM "LoyaltyPersonalAccountDebt"'))throw new ServiceUnavailableException('Isolated debt read fault');
+      const result=await db.$queryRaw(...args);
+      return sql.includes('SELECT account.*')?[...result,{personKey:'fixture-legacy-removed'}]:result;
+    }};
+    const list=()=>listPersonalAccountsWithActivity(scopedDb,tenantId);
+    assert.equal((await list()).find(row=>row.personKey==='atomic-person').debtTotal,due);
+    outage=true;
+    await assert.rejects(list,/Isolated debt read fault/);
+    outage=false;
+    assert.equal((await list()).find(row=>row.personKey==='atomic-person').debtTotal,due);
+
+    // Global history must fail visibly on projection outage, never replace
+    // the UI's prior data with a false empty array; access-denied tenant
+    // exclusion still works through the real SaasAccess service.
+    disabledTenant=await db.tenant.create({data:{name:'Unavailable linked professional '+randomUUID()}});
+    await db.tenantAccess.create({data:{tenantId:disabledTenant.id,status:'ACTIVE',commercialMode:'DEMO'}});
+    await db.accountTenantLink.create({data:{tenantId:disabledTenant.id,accountId:manual.account.id}});
+    const globalUrl=await api.getUrl()+'/account/records';
+    const before=await fetch(globalUrl,{headers:manual.headers});
+    assert.equal(before.status,200,await (before.ok?Promise.resolve(''):before.clone().text()));
+    const known=await before.json();
+    assert.equal(known.length,1);
+    assert.equal(known[0].tenantId,tenantId);
+    const originalList=records.listForPeople.bind(records);
+    records.listForPeople=async()=>{throw new ServiceUnavailableException('Isolated projection outage');};
+    try{
+      const failure=await fetch(globalUrl,{headers:manual.headers});
+      assert.equal(failure.status,503,await failure.text());
+    }finally{records.listForPeople=originalList;}
+    const recovered=await fetch(globalUrl,{headers:manual.headers});
+    assert.equal(recovered.status,200);
+    assert.deepEqual((await recovered.json()).map(row=>[row.tenantId,row.id]),known.map(row=>[row.tenantId,row.id]));
   } finally{
-    if(tenant)await db.tenant.delete({where:{id:tenant.id}});
+    if(disabledTenant)await db.tenant.delete({where:{id:disabledTenant.id}});
+    if(tenant){
+      await db.inventoryMovement.deleteMany({where:{tenantId:tenant.id}});
+      await db.inventoryItem.deleteMany({where:{tenantId:tenant.id}});
+      await db.inventoryCostRefresh.deleteMany({where:{tenantId:tenant.id}});
+      await db.inventoryClassificationGroup.deleteMany({where:{tenantId:tenant.id}});
+      await db.inventoryCriteriaCatalog.deleteMany({where:{tenantId:tenant.id}});
+      await db.tenant.delete({where:{id:tenant.id}});
+    }
     if(clients.length)await db.account.deleteMany({where:{id:{in:clients}}});
     if(platform)await db.platformAccount.delete({where:{id:platform.id}});
     await api.close();
