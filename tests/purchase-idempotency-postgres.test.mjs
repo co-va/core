@@ -177,8 +177,24 @@ test('purchase payment, supplier return and refund accept only exact repeated pe
     await inventory.createMovement(tid,{movementId:'manual-writeoff',kind:'WRITE_OFF',sourceType:'inventory-manual',occurredAt:new Date().toISOString(),
       lines:[{itemId:'ITEM',storageLocationId:'secondary',direction:'OUT',quantity:1}]});
     assert.deepEqual(await stock(),[4,0]);
+    // The existing resource-usage chain accumulates a physical use and
+    // writes off exactly one resource only when its configured limit is met.
+    await inventory.updateItem(tid,'ITEM',{resourceLimit:10,resourceUnit:'цикл',resourceExhaustionAction:'WRITE_OFF',resourceStockQuantity:1});
+    const use=(eventId,quantity)=>({eventId,itemId:'ITEM',storageLocationId:'primary',quantity,occurredAt:'2026-12-22T11:00:00.000Z',note:'Resource chain'});
+    const progress=async()=>Number((await db.inventoryResourceProgress.findUnique({where:{tenantId_inventoryItemId_storageLocationId:{tenantId:tid,inventoryItemId:itemInternal,storageLocationId:'primary'}}})).progress);
+    const firstUse=use('resource-first',6);
+    await inventory.recordResourceUse(tid,firstUse);assert.deepEqual(await stock(),[4,0]);assert.equal(await progress(),6);
+    await inventory.recordResourceUse(tid,firstUse);assert.equal(await progress(),6);
+    for(const changed of [{...firstUse,quantity:7},{...firstUse,storageLocationId:'secondary'},{...firstUse,note:'Changed'}])
+      await conflicts(()=>inventory.recordResourceUse(tid,changed));
+    await inventory.recordResourceUse(tid,use('resource-exhaustion',4));assert.deepEqual(await stock(),[3,0]);assert.equal(await progress(),0);
+    const third=use('resource-concurrent',10);
+    await Promise.all([inventory.recordResourceUse(tid,third),inventory.recordResourceUse(tid,third)]);
+    assert.deepEqual(await stock(),[2,0]);assert.equal(await progress(),0);
+    assert.equal(await db.inventoryResourceEvent.count({where:{tenantId:tid,inventoryItemId:itemInternal}}),3);
+    assert.equal(await db.inventoryMovement.count({where:{tenantId:tid,sourceType:'inventory-resource-usage'}}),2);
     assert.equal(ledgerFacts(await db.financeOperation.findMany({where:{tenantId:tid},include:{ledgerEntries:true},orderBy:{operationId:'asc'}})),ledgerFacts(allLedger));
-    console.log('PASS actual supplier payment/receipt/return/refund → stocktake → exact location transfer/retry → recount/write-off → final stock and unchanged finance');
+    console.log('PASS actual supplier payment/receipt/return/refund → stocktake → exact location transfer/retry → recount/write-off/resource exhaustion → final stock and unchanged finance');
     console.log('PASS: PostgreSQL exact stage/unscoped purchase payment, receipt date/location/discrepancy and legacy facts, return location/packages/reason/stage identity and supplier wallet refund retries');
   }finally{
     await db.tenant.deleteMany({where:{id:tid}});

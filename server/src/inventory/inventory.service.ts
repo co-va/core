@@ -2625,8 +2625,18 @@ export class InventoryService {
     const eventId = text(source.eventId) || randomUUID();
     if (!itemId) throw new BadRequestException('Укажите позицию и количество использования.');
     await this.prisma.$transaction(async (tx: Tx) => {
-      const old = await tx.inventoryResourceEvent.findFirst({ where: { tenantId, eventId } });
-      if (old) return;
+      // Two retries of the same event must read the same committed facts.
+      // No changed item, place, time or amount can be acknowledged as a prior use.
+      await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantId}),hashtext(${'inventory-resource-event:'+eventId}))) AS guard`;
+      const old = await tx.inventoryResourceEvent.findFirst({ where: { tenantId, eventId },include:{item:{select:{itemId:true}}} });
+      if (old) {
+        const amount=numberValue(source.quantity,NaN),occurred=optionalDate(source.occurredAt,'Дата использования');
+        if(old.item.itemId!==itemId||old.storageLocationId!==locationId||!Number.isFinite(amount)||amount<=0||
+          Math.abs(Math.round(amount*1000)/1000-Number(old.quantity))>EPSILON||text(old.note)!==optionalText(source.note)||
+          occurred&&occurred.getTime()!==old.occurredAt.getTime())
+          throw new ConflictException('Использование уже сохранено с другими данными. Обновите склад.');
+        return;
+      }
       await this.assertStorageLocations(tx, tenantId, [locationId]);
       await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId" = ${tenantId} AND "itemId" = ${itemId} FOR UPDATE`;
       const item = await tx.inventoryItem.findFirst({

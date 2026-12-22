@@ -64,8 +64,9 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   await db.businessAuxiliaryState.create({data:{tenantId,data:{wallets:[{id:'cash',name:'Касса'}]}}});
   const seed=async(key)=>{
    const phone='+799'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
-   const account=await db.account.create({data:{email:randomUUID()+'@example.invalid',emailVerifiedAt:new Date(),phone,name:'Fixture '+key,passwordHash:'fixture'}});
-   clients.push(account.id);await db.accountTenantLink.create({data:{tenantId,accountId:account.id}});
+   const account=await db.account.create({data:{email:randomUUID()+'@example.invalid',phone,name:'Fixture '+key,passwordHash:'fixture'}});
+   clients.push(account.id);await db.$executeRaw`UPDATE "Account" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE id=${account.id}`;await db.accountTenantLink.create({data:{tenantId,accountId:account.id}});
+   await db.accountContact.createMany({data:[{accountId:account.id,type:'PHONE',value:phone.replace(/\D/g,''),isPrimary:true},{accountId:account.id,type:'EMAIL',value:account.email,isPrimary:true}]});
    const person={id:key,key,name:account.name,phone,phones:[phone],email:account.email,emails:[account.email],accounts:[account.id]};
    await db.person.create({data:{tenantId,key,data:person}});
    return {account,person,token:await jwt.signAsync({sub:account.id,kind:'account'})};
