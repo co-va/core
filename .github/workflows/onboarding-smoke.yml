@@ -207,12 +207,19 @@ jobs:
           docker compose -f docker-compose.staging.yml exec -T db \
             psql -U book -d book_staging -c "UPDATE \"PlatformAccount\" SET \"emailVerifiedAt\" = CURRENT_TIMESTAMP WHERE \"id\" = '$account_id';" >/dev/null
 
+          # This onboarding environment deliberately has no real SMTP credentials.
+          # Successful verified delivery and confirmation use the fake provider in Check Core.
+          docker compose -f docker-compose.staging.yml exec -T backend node -e "const {TransactionalEmailService}=require('./dist/transactional-email/transactional-email.service.js'); if(new TransactionalEmailService().configurationStatus().configured) throw Error('Onboarding must not send real mail');"
           reset_request=$(curl -fsS \
             -H 'Content-Type: application/json' \
             -d "$(node -e "process.stdout.write(JSON.stringify({identifier:process.argv[1],surface:'app'}))" "$registration_phone")" \
             http://localhost:3000/auth/password-reset/request)
           node -e "const p=JSON.parse(process.argv[1]); if(p.accepted!==true) throw new Error('Verified password reset request was not accepted')" "$reset_request"
-          assert_one "Password reset ticket for verified email" "SELECT COUNT(*) FROM \"PasswordResetTicket\" WHERE \"subjectType\" = 'PLATFORM' AND \"subjectId\" = '$account_id' AND \"usedAt\" IS NULL;"
+          reset_unsent_count=$(db_count "SELECT COUNT(*) FROM \"PasswordResetTicket\" WHERE \"subjectType\" = 'PLATFORM' AND \"subjectId\" = '$account_id' AND \"usedAt\" IS NULL;")
+          if [ "$reset_unsent_count" != "0" ]; then
+            echo "Unconfigured SMTP unexpectedly left an active, undelivered password reset ticket"
+            exit 1
+          fi
 
           consent_count=$(db_count "SELECT COUNT(*) FROM \"PlatformConsentEvent\" WHERE \"tenantId\" = '$tenant_id' AND \"platformAccountId\" = '$account_id';")
           if [ "$consent_count" -lt 1 ]; then
