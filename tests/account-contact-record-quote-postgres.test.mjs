@@ -273,6 +273,24 @@ test('User contact quote is the persisted visit and settlement and lawful prepay
     const concurrentOps=await db.financeOperation.findMany({where:{tenantId,sourceType:'record',sourceId:movedOwner.id,kind:'payment'}});
     assert.equal(concurrentOps.length,3);
     assert.equal(concurrentOps.reduce((sum,row)=>sum+row.data.serviceAmount,0),6000);
+    // Force three known-aborted real DB transactions after their payment
+    // writes. The fourth retry must commit once, not duplicate its ledger.
+    let attempts=0;
+    const retryDb=new Proxy(db,{get(target,key){
+      if(key==='$transaction')return (fn,opts)=>db.$transaction(async tx=>{
+        const result=await fn(tx);
+        if(++attempts<=3)throw Object.assign(new Error('Isolated serialization conflict'),{code:'P2034'});
+        return result;
+      },opts);
+      const value=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+    }});
+    const retryPayment=new (service('finance/payment-settlement.service','PaymentSettlementService'))(retryDb,finance,inventory);
+    await retryPayment.recordPayment(tenantId,{source:{type:'record',id:movedOwner.id},workplace:'studio',occurredAt:new Date().toISOString(),
+      paymentTiming:'prepayment',settlement:moveSettlement,allocations:[{walletId:'cash',walletName:'Касса',amount:100}],serviceAmount:100});
+    assert.equal(attempts,4);
+    const retriedOps=await db.financeOperation.findMany({where:{tenantId,sourceType:'record',sourceId:movedOwner.id,kind:'payment'}});
+    assert.equal(retriedOps.length,4);
+    assert.equal(retriedOps.reduce((sum,row)=>sum+row.data.serviceAmount,0),6100);
 
     const jointUrl=await api.getUrl()+'/account/professionals/'+tenantId+'/records';
     const jointInput={workplaceKey:'studio',date:jointDate,from:'10:00',mode:'joint',participants:[

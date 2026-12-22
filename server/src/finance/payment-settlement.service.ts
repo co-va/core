@@ -93,12 +93,17 @@ export class PaymentSettlementService {
 
   private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>, timeout?: number) {
     let lastError: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    const maxAttempts = 5;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
         return await this.prisma.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, ...(timeout?{timeout}:{}) });
       } catch (error) {
         lastError = error;
-        if (!isRetryableTransactionError(error) || attempt === 2) throw error;
+        if (!isRetryableTransactionError(error) || attempt === maxAttempts - 1) throw error;
+        // Retry only confirmed aborted serializable transactions. A short
+        // jittered delay lets the competing writer commit, avoiding repeated
+        // synchronized conflict. Operation IDs are allocated outside this loop.
+        await new Promise(resolve => setTimeout(resolve, 25 * (2 ** attempt) + Math.floor(Math.random() * 25)));
       }
     }
     throw lastError;
