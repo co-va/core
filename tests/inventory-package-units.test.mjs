@@ -37,8 +37,8 @@ const {projectConsumptionGroups}=await importProfessional('backend/inventory/con
 const pooled=projectConsumptionGroups({
   groups:[{groupId:'pooled',name:'Общий материал',unit:'г',itemIds:['a','b']}],
   stock:[
-    {itemId:'a',unit:'шт.',receiptUnit:'шт.',balance:1,grossWeight:1000,tareWeight:150,baseUnitPrice:8000,conversionRules:[{unit:'г',stockPerUnit:1}]},
-    {itemId:'b',unit:'шт.',receiptUnit:'шт.',balance:1,grossWeight:1000,tareWeight:150,baseUnitPrice:12000,conversionRules:[]},
+    {itemId:'a',unit:'шт.',receiptUnit:'шт.',balance:1,grossWeight:1000,tareWeight:150,referencePrice:8000,baseUnitPrice:1,conversionRules:[{unit:'г',stockPerUnit:1}]},
+    {itemId:'b',unit:'шт.',receiptUnit:'шт.',balance:1,grossWeight:1000,tareWeight:150,referencePrice:12000,baseUnitPrice:1,conversionRules:[]},
   ],
 }).groups[0];
 assert.equal(pooled.physicalBalance,1700);

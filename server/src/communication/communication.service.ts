@@ -1,3 +1,5 @@
+import {communicationCanRead,resolveDirectAccount,verifiedDirectEmailOwner} from './communication-account-owner';
+import { Prisma } from '@prisma/client';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { BusinessStateService } from '../business-state/business-state.service';
@@ -178,7 +180,7 @@ export class CommunicationService {
   async recordMessage(tenantId: string, input: {
     phone?: unknown; uei?: unknown; direction?: unknown; kind?: unknown; purpose?: unknown; channel?: unknown; body?: unknown; attachments?: unknown;
     externalMessageId?: unknown; externalThreadId?: unknown; status?: unknown; error?: unknown;
-  }) {
+  }, linkage?: {conversationId?:string;authorParticipantId?:string;accountId?:string;replyToId?:string;forwardedFromId?:string;poll?:unknown}) {
     const personPhone = canonicalPhone(input?.phone);
     const uei = text(input?.uei);
     const direction = text(input?.direction).toLowerCase() || 'system';
@@ -194,20 +196,38 @@ export class CommunicationService {
     const externalThreadId = text(input?.externalThreadId);
     const error = text(input?.error).slice(0, 2000);
     const telegramExternalThread = channel === 'TELEGRAM' && /^-?\d+$/.test(externalThreadId);
-    if (!personPhone && !uei && !telegramExternalThread) throw new BadRequestException('Не указан человек');
+    if (!personPhone && !uei && !telegramExternalThread && !linkage?.accountId) throw new BadRequestException('Не указан человек');
     if (!body && !attachments.length) throw new BadRequestException('Пустое сообщение');
     const id = randomUUID();
     const now = new Date();
-    const inserted = await this.prisma.$executeRaw`
+    // A real external direct email may be visible only to its verified
+    // account destination. Uncertain history provenance must not turn a
+    // successful provider send into a failed/retried provider operation.
+    let accountId=linkage?.accountId||'';
+    if(!accountId&&purpose==='DIRECT'&&channel==='EMAIL'&&externalThreadId)
+      accountId=await verifiedDirectEmailOwner(this.prisma,this.businessState,tenantId,personPhone,uei,externalThreadId).catch(()=> '');
+    const persist = async (tx:Prisma.TransactionClient) => {
+      const inserted=await tx.$executeRaw`
       INSERT INTO "CommunicationMessage" (
         "id", "tenantId", "personPhone", "uei", "direction", "kind", "purpose", "channel", "body", "attachments",
-        "externalMessageId", "externalThreadId", "status", "createdAt", "sentAt", "deliveredAt", "failedAt", "error"
+        "externalMessageId", "externalThreadId", "status", "createdAt", "sentAt", "deliveredAt", "failedAt", "error",
+        "conversationId","authorParticipantId","replyToId","forwardedFromId","poll","accountId","recipientResolved"
       ) VALUES (
         ${id}, ${tenantId}, ${personPhone}, ${uei}, ${direction}, ${kind}, ${purpose}, ${channel}, ${body}, ${attachmentsJson}::jsonb,
         ${externalMessageId}, ${externalThreadId}, ${status}, ${now},
-        ${status === 'sent' ? now : null}, ${status === 'delivered' ? now : null}, ${status === 'failed' ? now : null}, ${error}
+        ${status === 'sent' ? now : null}, ${status === 'delivered' ? now : null}, ${status === 'failed' ? now : null}, ${error},
+        ${linkage?.conversationId||null}, ${linkage?.authorParticipantId||null},
+        ${linkage?.replyToId||null}, ${linkage?.forwardedFromId||null}, ${linkage?.poll?JSON.stringify(linkage.poll):null}::jsonb,${accountId||null},TRUE
       ) ON CONFLICT DO NOTHING
     `;
+      if(linkage?.conversationId) {
+        if(!inserted)throw new BadRequestException('Не удалось сохранить сообщение');
+        await tx.$executeRaw`UPDATE "MessengerConversation" SET "updatedAt"=CURRENT_TIMESTAMP
+          WHERE id=${linkage.conversationId} AND "tenantId"=${tenantId}`;
+      }
+      return inserted;
+    };
+    const inserted=linkage?.conversationId?await this.prisma.$transaction(persist):await persist(this.prisma);
     if (inserted && direction === 'inbound' && purpose === 'DIRECT' && status !== 'failed') {
       await this.platformNotices.pushToTenantOwner(tenantId, {
         type: 'DIRECT_MESSAGE_RECEIVED',
@@ -224,6 +244,23 @@ export class CommunicationService {
       }).catch(() => ({ sent: 0, failed: 0 }));
     }
     return { id, tenantId, personPhone, uei, direction, kind, purpose, channel, body, attachments, externalMessageId, externalThreadId, status, createdAt: now, error };
+  }
+
+  async resolveDirectAccount(tenantId:string,phoneValue:unknown,ueiValue:unknown) {
+    return resolveDirectAccount(this.prisma,this.businessState,tenantId,phoneValue,ueiValue);
+  }
+
+  async listThreadForAccount(tenantId:string,accountId:string,limit=500) {
+    const safeLimit=Math.max(1,Math.min(1000,Math.floor(Number(limit)||500)));
+    await this.prisma.$executeRaw`UPDATE "CommunicationMessage" m
+      SET "status"='read',"readAt"=CURRENT_TIMESTAMP,"deliveredAt"=COALESCE(m."deliveredAt",CURRENT_TIMESTAMP)
+      WHERE m."tenantId"=${tenantId} AND m."direction"='outbound' AND m."purpose"='DIRECT'
+        AND m."readAt" IS NULL AND m."failedAt" IS NULL AND m."status"<>'failed' AND ${communicationCanRead('m',accountId)}`;
+    return this.prisma.$queryRaw<CommunicationMessageRow[]>`
+      SELECT "id","tenantId","personPhone","uei","direction","kind","purpose","channel","body","attachments",
+        "externalMessageId","externalThreadId","status","createdAt","sentAt","deliveredAt","readAt","failedAt","error"
+      FROM "CommunicationMessage" m WHERE m."tenantId"=${tenantId} AND ${communicationCanRead('m',accountId)}
+      ORDER BY m."createdAt" ASC,m.id ASC LIMIT ${safeLimit}`;
   }
 
   async listThread(tenantId: string, input: { phone?: unknown; uei?: unknown }, limit = 300) {

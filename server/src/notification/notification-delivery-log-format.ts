@@ -35,11 +35,14 @@ export function deliveryReason(code: string | null, error: string | null, status
     case 'CONTACT_REQUIRED': return 'У клиента нет адреса или подключённого канала';
     case 'PUSH_SUBSCRIPTION_REQUIRED': return 'У клиента нет активной подписки на Push';
     case 'CHANNEL_NOT_ALLOWED': return 'Отправка по этому каналу не разрешена';
+    case 'SOURCE_DELETED': return 'Исходная запись или операция удалена до отправки';
     case 'RECIPIENT_CHANGED': return 'Не удалось подтвердить связь с аккаунтом клиента';
     case 'RECIPIENT_OPTED_OUT': return 'Клиент отключил получение уведомлений';
     case 'OWNER_REQUIRED': return 'Владелец рабочей области не найден';
     case 'ATTEMPTS_EXHAUSTED': return 'Попытки отправки исчерпаны';
     case 'DELIVERY_UNAVAILABLE': return 'Канал отправки недоступен';
+    case 'EMAIL_NOT_VERIFIED': return 'Email клиента не подтверждён';
+    case 'DELIVERY_RESULT_UNCONFIRMED': return 'Нет подтверждения результата отправки';
   }
   if (status === 'failed' || status === 'skipped') {
     if (/запрещ|opt.out|not allowed|consent/i.test(error || '')) return 'Отправка по этому каналу не разрешена';

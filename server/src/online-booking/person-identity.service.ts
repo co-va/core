@@ -1,4 +1,6 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, UnauthorizedException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { setTenantHistoryActorInTx } from '../history/history-actor';
 import { BusinessStateService } from '../business-state/business-state.service';
 import { PrismaService } from '../prisma.service';
 
@@ -105,11 +107,11 @@ export class PersonIdentityService {
     private readonly prisma: PrismaService,
   ) {}
 
-  private async contactsForAccount(account: Record<string, any>): Promise<ContactSet> {
+  private async contactsForAccount(account: Record<string, any>, db: Prisma.TransactionClient | PrismaService = this.prisma): Promise<ContactSet> {
     const accountId = text(account?.id);
     if (!accountId) throw new BadRequestException('У Account отсутствует id');
 
-    const rows = await this.prisma.accountContact.findMany({
+    const rows = await db.accountContact.findMany({
       where: { accountId },
       select: { type: true, value: true },
       orderBy: { createdAt: 'asc' },
@@ -135,7 +137,7 @@ export class PersonIdentityService {
 
     // The verified flag is a SQL migration-backed Account field, intentionally
     // not part of Prisma's generated Account model.
-    const verifiedRows=await this.prisma.$queryRaw<Array<{emailVerifiedAt:Date|null}>>`
+    const verifiedRows=await db.$queryRaw<Array<{emailVerifiedAt:Date|null}>>`
       SELECT "emailVerifiedAt" FROM "Account" WHERE "id"=${accountId} LIMIT 1
     `;
     return {
@@ -264,9 +266,17 @@ export class PersonIdentityService {
     }
 
     const match = state.matches.find((item) => text(item.person.key) === matchedKeys[0])!;
-    // An Email/Telegram-only coincidence can belong to another person.
-    // Preserve it for explicit professional review, not automatic merging.
-    if (!match.matchedBy.phones.length) {
+    // A contact can be reassigned. Never add a new account implicitly to
+    // somebody's already bound Person (including an explicitly linked UEI).
+    // Only the professional can review and join conflicting identities.
+    const registry=objectValue(state.business.uei);
+    const groupId=text(objectValue(registry.relations)['person:'+matchedKeys[0]]);
+    const group=objectValue(objectValue(registry.entities)[groupId]);
+    const members=new Set(arrayValue(group.members).map(text));
+    const linkedAccounts=uniqueStrings([...accountIds(match.person),
+      ...state.people.filter(person=>members.has('person:'+text(person.key)))
+        .flatMap(person=>accountIds(person))]);
+    if (!match.matchedBy.phones.length || linkedAccounts.some(id=>id!==accountId)) {
       const person = await this.createBoundPerson(tenantId,account,contacts,matchedKeys);
       return {person,personExisted:false,ambiguous:true};
     }
@@ -278,6 +288,19 @@ export class PersonIdentityService {
     return { person: enriched, personExisted: true };
   }
 
+  async pricePersonForBooking(tenantId: string, accountId: string) {
+    const identity = await this.businessState.bookingIdentityForAccount(tenantId, accountId);
+    const bound = identity.matchedPerson || identity.person;
+    if (bound) return bound;
+    const account = await this.prisma.account.findUnique({ where: { id: accountId } });
+    if (!account) return null;
+    // New clients have no assigned price conditions. An unlinked contact
+    // match is not permission to disclose that other Person's discount.
+    const contacts = await this.contactsForAccount(account);
+    const { matches } = await this.stateForContacts(tenantId, contacts);
+    return matches.length ? null : {};
+  }
+
   async bindFirstAccess(tenantId: string, account: Record<string, any>): Promise<PersonBinding> {
     const existing = await this.findOrAttachExistingPerson(tenantId, account);
     if (existing) return existing;
@@ -286,24 +309,45 @@ export class PersonIdentityService {
     return { person, personExisted: false };
   }
 
-  async syncLinkedPeople(account: Record<string, any>) {
+  async syncLinkedPeople(account: Record<string, any>, tx?: Prisma.TransactionClient): Promise<{synced:number}> {
     const accountId = text(account?.id);
     if (!accountId) throw new BadRequestException('У Account отсутствует id');
-    const contacts = await this.contactsForAccount(account);
-    const rows = await this.prisma.person.findMany({
-      orderBy: [{ tenantId: 'asc' }, { position: 'asc' }, { createdAt: 'asc' }],
-    });
-    const linked = rows.filter((row) => accountIds(objectValue(row.data)).includes(accountId));
-
-    for (const row of linked) {
-      const enriched = this.enrichPerson(row.data, accountId, contacts);
-      await this.businessState.upsertPerson(row.tenantId, row.key, {
-        person: enriched,
-        position: row.position,
-      });
+    if (!tx) {
+      // Outside a profile edit (e.g. verified email contact sync), read the
+      // current account under the same lock rather than applying a stale photo.
+      return this.prisma.$transaction(async db=>{
+        await db.$queryRaw`SELECT id FROM "Account" WHERE id=${accountId} FOR UPDATE`;
+        const current=await db.account.findUnique({where:{id:accountId}});
+        if(!current)throw new UnauthorizedException('Аккаунт не найден');
+        return this.syncLinkedPeople(current as any,db);
+      },{timeout:30000});
     }
-
-    return { synced: linked.length };
+    const contacts = await this.contactsForAccount(account,tx);
+    // Select only explicit linked IDs, retaining the existing normalization of
+    // stored account strings. No contact/name based matching in this sync.
+    const linked=await tx.$queryRaw<Array<{id:string}>>`
+      SELECT p.id FROM "Person" p
+      WHERE EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(p."data"->'accounts')='array' THEN p."data"->'accounts' ELSE '[]'::jsonb END
+      ) AS link(value) WHERE btrim(link.value)=${accountId})
+      ORDER BY p."tenantId",p."position",p."createdAt",p.id
+    `;
+    // Keep source history and profile changes in one actual transaction.
+    await setTenantHistoryActorInTx(tx);
+    let synced=0;
+    for (const candidate of linked) {
+      await tx.$queryRaw`SELECT id FROM "Person" WHERE id=${candidate.id} FOR UPDATE`;
+      const row=await tx.person.findUnique({where:{id:candidate.id}});
+      // The professional could have deleted or unlinked this card after the
+      // first read. Do not recreate it or overwrite a newly edited card.
+      if(!row||!accountIds(objectValue(row.data)).includes(accountId))continue;
+      const enriched = this.enrichPerson(row.data, accountId, contacts);
+      await this.businessState.upsertPersonInTx(tx,row.tenantId,row.key,{
+        person:enriched,position:row.position,
+      });
+      synced++;
+    }
+    return { synced };
   }
 
   async personStats(tenantId: string, account: Record<string, any>) {

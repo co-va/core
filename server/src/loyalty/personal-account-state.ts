@@ -84,6 +84,8 @@ function percent(value: unknown, fallback = 100) {
   return Math.max(0, Math.min(100, Math.round(raw * 100) / 100));
 }
 
+class MissingPersonalAccountPerson extends BadRequestException {}
+
 export async function resolvePersonalAccountIdentity(db: Db, tenantId: string, personKeyValue: unknown): Promise<PersonalAccountIdentity> {
   const requestedKey = text(personKeyValue);
   if (!requestedKey) throw new BadRequestException('Человек не выбран');
@@ -93,7 +95,7 @@ export async function resolvePersonalAccountIdentity(db: Db, tenantId: string, p
   ]);
   const people = rows.map((row) => ({ row, person: objectValue(row.data) }));
   const matched = people.find(({ row, person }) => text(person.key || row.key) === requestedKey);
-  if (!matched) throw new BadRequestException('Человек не найден');
+  if (!matched) throw new MissingPersonalAccountPerson('Человек не найден');
 
   const identity = objectValue(identityRow?.data);
   const relations = objectValue(identity.relations);
@@ -269,8 +271,10 @@ export async function listPersonalAccountsWithActivity(db: Db, tenantId: string)
       if (!snapshot.hasActivity || seen.has(snapshot.personKey)) continue;
       seen.add(snapshot.personKey);
       result.push(snapshot);
-    } catch {
-      // Historical money facts stay in Finance even if the profile card was removed.
+    } catch (error) {
+      // Missing/deleted profile cards intentionally stop appearing here, but
+      // an infrastructure/projection error must not look like zero debt.
+      if (!(error instanceof MissingPersonalAccountPerson)) throw error;
     }
   }
   return result;
@@ -342,6 +346,75 @@ export async function applyPersonalAccountMovement(db: Db, input: {
     balanceAfter: next,
     data: input.data || {},
   }), personKey: identity.primaryKey };
+}
+
+/** Remove only the stored payment/refund facts of an explicitly deleted
+ * visit. Their signed amounts, not a recalculated service price, determine
+ * the account balance. Historical running balances after a removed fact
+ * must change with that fact; the remaining movement identities stay intact. */
+export async function deleteRecordPersonalAccountMovementsInTx(db:Db,tenantId:string,recordId:string) {
+  const keys=await db.$queryRaw<Array<{personKey:string}>>`
+    SELECT DISTINCT "personKey" FROM "LoyaltyPersonalAccountMovement"
+    WHERE "tenantId"=${tenantId} AND "sourceType"='record' AND "sourceId"=${recordId}
+      AND "kind" IN ('payment','refund','payment-refund','payment-cancelled','refund-cancelled')
+    UNION
+    SELECT "personKey" FROM "LoyaltyPersonalAccountDebt"
+    WHERE "tenantId"=${tenantId} AND "sourceType"='record' AND "sourceId"=${recordId}
+    ORDER BY "personKey"`;
+  for(const {personKey} of keys) {
+    const removed=await db.$queryRaw<Array<{delta:Prisma.Decimal;count:number}>>`
+      SELECT COALESCE(SUM(CASE WHEN "direction"='IN' THEN "amount" ELSE -"amount" END),0) AS delta,COUNT(*)::int AS count
+      FROM "LoyaltyPersonalAccountMovement"
+      WHERE "tenantId"=${tenantId} AND "personKey"=${personKey} AND "sourceType"='record' AND "sourceId"=${recordId}
+        AND "kind" IN ('payment','refund','payment-refund','payment-cancelled','refund-cancelled')`;
+    if(!removed[0]?.count)continue;
+    await db.$queryRaw`SELECT id FROM "LoyaltyPersonalAccount" WHERE "tenantId"=${tenantId} AND "personKey"=${personKey} FOR UPDATE`;
+    const balance=await db.$executeRaw`UPDATE "LoyaltyPersonalAccount"
+      SET "balance"="balance"-${removed[0].delta},"updatedAt"=CURRENT_TIMESTAMP
+      WHERE "tenantId"=${tenantId} AND "personKey"=${personKey} AND "balance"-${removed[0].delta}>=0`;
+    if(balance!==1)throw new BadRequestException('Невозможно восстановить остаток Личного счёта. Требуется сверка движений.');
+    await db.$executeRaw`UPDATE "LoyaltyPersonalAccountMovement" m
+      SET "balanceAfter"=m."balanceAfter"-COALESCE((
+        SELECT SUM(CASE WHEN removed."direction"='IN' THEN removed."amount" ELSE -removed."amount" END)
+        FROM "LoyaltyPersonalAccountMovement" removed
+        WHERE removed."tenantId"=${tenantId} AND removed."personKey"=${personKey}
+          AND removed."sourceType"='record' AND removed."sourceId"=${recordId}
+          AND removed."kind" IN ('payment','refund','payment-refund','payment-cancelled','refund-cancelled')
+          AND (removed."recordedAt",removed.id)<(m."recordedAt",m.id)
+      ),0)
+      WHERE m."tenantId"=${tenantId} AND m."personKey"=${personKey}
+        AND NOT(m."sourceType"='record' AND m."sourceId"=${recordId}
+          AND m."kind" IN ('payment','refund','payment-refund','payment-cancelled','refund-cancelled'))
+        AND EXISTS(SELECT 1 FROM "LoyaltyPersonalAccountMovement" removed WHERE removed."tenantId"=${tenantId}
+          AND removed."personKey"=${personKey} AND removed."sourceType"='record' AND removed."sourceId"=${recordId}
+          AND removed."kind" IN ('payment','refund','payment-refund','payment-cancelled','refund-cancelled')
+          AND (removed."recordedAt",removed.id)<(m."recordedAt",m.id))`;
+    const invalid=await db.$queryRaw<Array<{id:string}>>`SELECT id FROM "LoyaltyPersonalAccountMovement"
+      WHERE "tenantId"=${tenantId} AND "personKey"=${personKey} AND "balanceAfter"<0
+        AND NOT("sourceType"='record' AND "sourceId"=${recordId}
+          AND "kind" IN ('payment','refund','payment-refund','payment-cancelled','refund-cancelled')) LIMIT 1`;
+    if(invalid.length)throw new BadRequestException('Невозможно восстановить историю Личного счёта. Требуется сверка движений.');
+  }
+  const independent=await db.$queryRaw<Array<{id:string;personKey:string;kind:string;data:unknown}>>`
+    SELECT id,"personKey","kind","data" FROM "LoyaltyPersonalAccountMovement"
+    WHERE "tenantId"=${tenantId} AND "sourceType"='record' AND "sourceId"=${recordId}
+      AND "kind" NOT IN ('payment','refund','payment-refund','payment-cancelled','refund-cancelled') FOR UPDATE`;
+  for(const row of independent) {
+    const operationId=text(objectValue(row.data).operationId);
+    const operation=operationId?await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId}}}):null;
+    if(!operation||operation.sourceType!=='personal-account'||!['personal-account-funding','personal-account-withdrawal'].includes(operation.kind)
+      ||(operation.sourceId!==row.personKey&&text(objectValue(operation.data).personKey)!==row.personKey))
+      throw new BadRequestException('У записи есть несогласованное движение Личного счёта. Удаление не выполнено.');
+    await db.$executeRaw`UPDATE "LoyaltyPersonalAccountMovement" SET "sourceType"='finance-operation',"sourceId"=${operationId}
+      WHERE id=${row.id} AND "tenantId"=${tenantId}`;
+    if(!keys.some(key=>key.personKey===row.personKey))keys.push({personKey:row.personKey});
+  }
+  await db.$executeRaw`DELETE FROM "LoyaltyPersonalAccountMovement" WHERE "tenantId"=${tenantId}
+    AND "sourceType"='record' AND "sourceId"=${recordId}
+    AND "kind" IN ('payment','refund','payment-refund','payment-cancelled','refund-cancelled')`;
+  await db.$executeRaw`DELETE FROM "LoyaltyPersonalAccountDebt" WHERE "tenantId"=${tenantId}
+    AND "sourceType"='record' AND "sourceId"=${recordId}`;
+  return keys.map(row=>row.personKey);
 }
 
 export async function personalAccountPaymentFacts(db: Db, tenantId: string, personKey: unknown) {

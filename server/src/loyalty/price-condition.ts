@@ -39,6 +39,24 @@ export async function resolveActiveDepositPriceCondition(
   return planProfessionalPriceCondition('automatic', at, deposits, extraSources);
 }
 
+// The account's assigned personal discount is the existing Professional
+// Account price condition. Resolve it from the tenant-owned Person, never
+// from a request's percentage, and leave the arithmetic to Professional.
+export async function resolveAccountRecordPriceCondition(db: Db, tenantId: string, personValue: unknown, at: Date) {
+  const key = depositPersonKey(personValue);
+  const [person, deposits] = key ? await Promise.all([
+    db.person.findUnique({ where: { tenantId_key: { tenantId, key } }, select: { data: true } }),
+    db.loyaltyDepositInstance.findMany({ where: { tenantId, personKey: key },
+      orderBy: [{ fundedAt: 'asc' }, { createdAt: 'asc' }],
+      select: { depositId: true, programId: true, programName: true, fundedAt: true, status: true, terms: true } }),
+  ]) : [null, []] as const;
+  const condition = await planProfessionalPriceCondition('account', at, [...deposits], [], objectValue(person?.data));
+  if (condition.conflict) {
+    throw new BadRequestException(`Программная процентная скидка задваивается: ${describePriceConditionConflict(condition)}. Оставьте один программный источник процентного условия.`);
+  }
+  return condition;
+}
+
 export async function resolvePersonPricePercent(
   db: Db,
   tenantId: string,

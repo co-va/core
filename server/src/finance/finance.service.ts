@@ -1,9 +1,10 @@
+import {serializableTransaction} from './serializable-transaction';
 import { planProfessionalCashComponents,
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
   planProfessionalReceiptDestinations, planProfessionalDepositOpening,
   planProfessionalPaymentFunding, planProfessionalPaymentRefund, planProfessionalReverseEntries, planProfessionalManualFinance,
   planProfessionalSpecialFinance, planProfessionalRepricedSettlement, planProfessionalStoredSettlement,
-  planProfessionalDepositDiscountPayment, planProfessionalDepositDiscountRefund, planProfessionalImportedFinance,
+  planProfessionalDepositDiscountPayment, planProfessionalDepositDiscountRefund, planProfessionalImportedFinance,planProfessionalSettlementExecution,
 } from './professional-payment-plan';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
@@ -22,7 +23,7 @@ import {
   restoreDepositAllocations,
   reconsumeDepositAllocations,
 } from '../loyalty/deposit-state';
-import { applyPersonalAccountMovement } from '../loyalty/personal-account-state';
+import { applyPersonalAccountMovement, syncPersonalAccountDebt } from '../loyalty/personal-account-state';
 import { zonedDateTimeParts } from '../../../core/time/zone.js';
 import { resolvePersonPricePercent } from '../loyalty/price-condition';
 import { articleIdentityForRoute, planArticleSnapshot, planManualArticle, RETIRED_SYSTEM_ARTICLE_KEYS } from './article-catalog';
@@ -334,6 +335,19 @@ export class FinanceService {
       update: { data: json(settlement) },
     });
     return settlement;
+  }
+
+  // Record-write owner prepares the authoritative snapshot before opening
+  // its transaction, then persists it with the Record/stock/history facts.
+  // Never perform an independent settlement write after a Record commits.
+  async prepareRecordSettlement(value: unknown) {
+    const settlement = await validSettlement(value);
+    if (!settlement) throw new BadRequestException('Расчёт не содержит суммы');
+    return settlement;
+  }
+
+  async persistPreparedRecordSettlement(tx: Prisma.TransactionClient, tenantId: string, recordId: string, settlement: JsonObject) {
+    return this.persistVerifiedSettlement(tx, tenantId, 'record', recordId, settlement);
   }
 
   async upsertSettlement(tenantId: string, sourceType: string, sourceId: string, value: unknown) {
@@ -998,15 +1012,27 @@ export class FinanceService {
     });
   }
 
-  async matchesInventoryPurchasePaymentInTx(tx: Prisma.TransactionClient,tenantId:string,orderId:string,operationId:string,requested:unknown){
+  async matchesInventoryPurchasePaymentInTx(tx: Prisma.TransactionClient,tenantId:string,orderId:string,operationId:string,
+    requested:unknown,walletId?:unknown,paidAt?:unknown){
+    if(!operationId)return false;
     const current=await tx.financeOperation.findUnique({
-      where:{tenantId_operationId:{tenantId,operationId}},
+      where:{tenantId_operationId:{tenantId,operationId}},include:{ledgerEntries:true},
     });
-    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||current.status!=='completed')return false;
+    if(!current||current.sourceType!=='inventory-purchase-order'||current.sourceId!==orderId||current.status!=='completed'||
+      (paidAt!=null&&paidAt!==''&&Date.parse(text(paidAt))!==current.occurredAt.getTime()))return false;
     const signature=(rows:ReturnType<FinanceService['inventoryPurchaseWallets']>)=>
       JSON.stringify(rows.map(row=>[row.walletId,row.amount]).sort((a,b)=>String(a[0]).localeCompare(String(b[0]))));
-    const stored=arrayValue(objectValue(current.data).purchasePaymentAllocations);
-    return stored.length>0&&signature(this.inventoryPurchaseWallets(stored))===signature(this.inventoryPurchaseWallets(requested));
+    const data=objectValue(current.data),stored=arrayValue(data.purchasePaymentAllocations);
+    if(requested!==undefined){
+      const allocations=this.inventoryPurchaseWallets(requested);
+      return stored.length>0&&allocations[0].walletId===text(walletId)&&signature(this.inventoryPurchaseWallets(stored))===signature(allocations);
+    }
+    // Legacy single-wallet callers may omit allocations, but they must still
+    // identify the same actual wallet, not silently accept a different payment.
+    const physicalWallet=text(walletId);
+    if(!physicalWallet||!current.ledgerEntries.length||
+      current.ledgerEntries.some(row=>row.walletId!==physicalWallet||row.direction!=='OUT'))return false;
+    return !stored.length||stored.length===1&&text(objectValue(stored[0]).walletId)===physicalWallet;
   }
 
   // This runs in the very same transaction that moves the order to "paid".
@@ -1402,6 +1428,12 @@ export class FinanceService {
     const currentData = objectValue(current.data);
     if (objectValue(currentData.receiptCredit).recordId) throw new BadRequestException('У операции изменено назначение. Исходный платёж сохранён в истории.');
     if(current.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
+    // The existing correction editor works on cash allocations only. A
+    // personal-account allocation is a persisted movement, not an editable
+    // wallet row; rewriting it as cash would orphan the balance.
+    if ((current.kind==='payment'&&money(currentData.personalAccountAmount)>0)
+        ||(current.kind==='refund'&&money(currentData.personalAccountRestored)>0))
+      throw new BadRequestException('Операция связана с Личным счётом. Используйте отмену или возврат.');
     const depositLinked = current.kind === 'payment'
       ? Boolean(await paymentDepositDiscountId(currentData) || depositAllocationsValue(currentData.depositAllocations).length || depositAllocationsValue(input.depositAllocations).length)
       : current.kind === 'refund' && Boolean(objectValue(currentData.depositDiscount).depositId || depositAllocationsValue(currentData.depositAllocations).length);
@@ -1528,7 +1560,12 @@ export class FinanceService {
     } else {
       throw new BadRequestException('Для этой операции корректировка недоступна');
     }
-    await this.serializable(async (tx) => {
+    await serializableTransaction(this.prisma,async (tx) => {
+      if(current.sourceType==='record'){
+        await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${current.sourceId} FOR UPDATE`;
+        if(!await tx.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:current.sourceId}},select:{id:true}}))
+          throw new BadRequestException('Запись не найдена');
+      }
       if (originalPaymentId) await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${originalPaymentId} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
       const latest = await tx.financeOperation.findUnique({ where:{ tenantId_operationId:{ tenantId, operationId:id } } });
@@ -1538,15 +1575,33 @@ export class FinanceService {
         throw new BadRequestException('Финансовая операция изменилась. Обновите список и повторите.');
       }
       await this.replaceOperationWithEntries(tx, tenantId, current, occurredAt, nextData, nextEntries);
+      if(current.kind==='payment'||current.kind==='refund')
+        await this.reconcileExistingOperationDebt(tx,tenantId,current.sourceType,current.sourceId,occurredAt);
     });
     return this.snapshot(tenantId);
+  }
+
+  private async reconcileExistingOperationDebt(tx:Prisma.TransactionClient,tenantId:string,sourceType:string,sourceId:string,occurredAt:Date) {
+    const existing=await tx.$queryRaw<Array<{personKey:string;data:unknown}>>`
+      SELECT "personKey","data" FROM "LoyaltyPersonalAccountDebt" WHERE "tenantId"=${tenantId}
+        AND "sourceType"=${sourceType} AND "sourceId"=${sourceId} FOR UPDATE`;
+    if(!existing[0])return;
+    const settlement=await tx.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType,sourceId}}});
+    const data=objectValue(existing[0].data),saved=objectValue(settlement?.data||data.settlement);
+    if(saved.planTotal==null)throw new ConflictException('Не удалось сверить сумму задолженности. Операция не выполнена.');
+    const paid=await this.serviceNet(tx,tenantId,sourceType,sourceId);
+    const projection=await planProfessionalSettlementExecution({planTotal:saved.planTotal,paid,occurredAt});
+    await syncPersonalAccountDebt(tx,{tenantId,personKey:existing[0].personKey,sourceType,sourceId,
+      outstandingAmount:projection.remainingDue,occurredAt,data:{...data,settlement:saved}});
   }
 
   async cancelOperation(tenantId: string, operationId: string, body: unknown) {
     const id = text(operationId);
     const input = objectValue(body);
     const occurredAt = requiredOccurredAt(input.occurredAt);
-    await this.serializable(async (tx) => {
+    await serializableTransaction(this.prisma,async (tx) => {
+      const before=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:id}},select:{sourceType:true,sourceId:true}});
+      if(before?.sourceType==='record')await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${before.sourceId} FOR UPDATE`;
       await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
       const original = await tx.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } } });
       if (!original) throw new NotFoundException('Операция не найдена');
@@ -1566,6 +1621,7 @@ export class FinanceService {
         const refunds = await tx.financeOperation.findMany({ where: { tenantId, kind: 'refund', originalOperationId: original.operationId, status: 'completed' } });
         targets.push(...refunds);
       }
+      const debtSources=new Map<string,{type:string;id:string}>();
       for (const target of targets) {
         const targetData = objectValue(target.data);
         const depositAllocations = depositAllocationsValue(targetData.depositAllocations);
@@ -1575,9 +1631,27 @@ export class FinanceService {
         if (target.kind === 'refund' && depositAllocations.length) {
           await reconsumeDepositAllocations(tx, tenantId, depositAllocations, personKey(targetData.person), occurredAt);
         }
+        const personalAmount=target.kind==='payment'?money(targetData.personalAccountAmount)
+          :target.kind==='refund'?money(targetData.personalAccountRestored):0;
+        if(personalAmount>0){
+          const rows=await tx.$queryRaw<Array<{personKey:string;direction:string;amount:unknown}>>`
+            SELECT "personKey","direction","amount" FROM "LoyaltyPersonalAccountMovement"
+            WHERE "tenantId"=${tenantId} AND id=${'personal-account:'+target.operationId}
+              AND "sourceType"=${target.sourceType} AND "sourceId"=${target.sourceId} FOR UPDATE`;
+          const actual=rows[0],expectedDirection=target.kind==='payment'?'OUT':'IN';
+          if(!actual||actual.direction!==expectedDirection||money(actual.amount)!==personalAmount)
+            throw new ConflictException('Движение Личного счёта не совпадает с оплатой. Отмена не выполнена.');
+          await applyPersonalAccountMovement(tx,{eventId:'personal-account:cancel:'+target.operationId,
+            tenantId,personKey:actual.personKey,kind:target.kind==='payment'?'payment-cancelled':'refund-cancelled',
+            direction:target.kind==='payment'?'IN':'OUT',amount:personalAmount,sourceType:target.sourceType,
+            sourceId:target.sourceId,occurredAt,data:{operationId:target.operationId,cancelledOperationId:target.operationId}});
+        }
+        if(target.kind==='payment'||target.kind==='refund')debtSources.set(JSON.stringify([target.sourceType,target.sourceId]),{type:target.sourceType,id:target.sourceId});
         await this.createReversalFor(tx, tenantId, target.operationId, text(input.reason) || 'incorrect-entry', occurredAt);
         await tx.financeOperation.update({ where: { id: target.id }, data: { status: 'cancelled' } });
       }
+      for(const source of debtSources.values())
+        await this.reconcileExistingOperationDebt(tx,tenantId,source.type,source.id,occurredAt);
     });
     return this.snapshot(tenantId);
   }
@@ -1585,11 +1659,16 @@ export class FinanceService {
   async hardDeleteOperation(tenantId: string, operationId: string) {
     const id = text(operationId);
     if (!id) throw new BadRequestException('Операция не найдена');
-    const current = await this.prisma.financeOperation.findUnique({ where: { tenantId_operationId: { tenantId, operationId: id } }, select: { operationId: true, sourceType: true } });
-    if (!current) return this.snapshot(tenantId);
-    if(current.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
-    if (current.sourceType === 'inventory-purchase-order') throw new BadRequestException('Оплату заказа нельзя удалить отдельно от заказа');
-    await this.serializable(async (tx) => {
+    await serializableTransaction(this.prisma,async(tx)=>{
+      const before=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:id}},select:{sourceType:true,sourceId:true}});
+      if(!before)return;
+      if(before.sourceType==='record')await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${before.sourceId} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM "FinanceOperation" WHERE "tenantId"=${tenantId} AND "operationId"=${id} FOR UPDATE`;
+      const current=await tx.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:id}}});
+      if(!current)return;
+      if(current.kind==='cancel')throw new BadRequestException('Удаляйте исходную отменённую операцию, а не её обратное движение.');
+      if(current.sourceType==='standalone-sale')throw new BadRequestException('Сделайте возврат продажи вместе с товарами.');
+      if(current.sourceType==='inventory-purchase-order')throw new BadRequestException('Оплату заказа нельзя удалить отдельно от заказа');
       const operationIds = new Set([current.operationId]);
       let frontier = [current.operationId];
       while (frontier.length) {
@@ -1598,15 +1677,23 @@ export class FinanceService {
         next.forEach((relatedId) => operationIds.add(relatedId));
         frontier = next;
       }
-      const operations = await tx.financeOperation.findMany({ where: { tenantId, operationId: { in: [...operationIds] } }, select: { kind: true, data: true, sourceType: true } });
-      if (operations.some(row => objectValue(objectValue(row.data).receiptCredit).recordId))
-        throw new BadRequestException('Перенесённый платёж нельзя удалить из финансовой истории.');
-      if (operations.some(row => row.sourceType === 'inventory-purchase-order'))
-        throw new BadRequestException('Оплату заказа нельзя удалить отдельно от заказа');
-      if (operations.some((row) => row.kind === 'deposit-funding' || row.kind === 'deposit-withdrawal' || depositAllocationsValue(objectValue(row.data).depositAllocations).length)) {
-        throw new BadRequestException('Операция связана с Депозитом. Используйте отмену или удаление из контура Депозита.');
+      const operations = await tx.financeOperation.findMany({where:{tenantId,operationId:{in:[...operationIds]}}});
+      if(operations.some(row=>row.sourceType!==current.sourceType||row.sourceId!==current.sourceId))
+        throw new ConflictException('Связанная финансовая операция относится к другому источнику. Удаление не выполнено.');
+      for(const row of operations){
+        const data=objectValue(row.data);
+        if(objectValue(data.receiptCredit).recordId)throw new BadRequestException('Перенесённый платёж нельзя удалить из финансовой истории.');
+        if(row.kind==='deposit-funding'||row.kind==='deposit-withdrawal'||depositAllocationsValue(data.depositAllocations).length
+          ||(row.kind==='payment'&&await paymentDepositDiscountId(data))
+          ||(row.kind==='refund'&&objectValue(data.depositDiscount).depositId))
+          throw new BadRequestException('Операция связана с Депозитом. Используйте отмену или удаление из контура Депозита.');
+        if(row.kind==='personal-account-funding'||row.kind==='personal-account-withdrawal'
+          ||money(data.personalAccountAmount)>0||money(data.personalAccountRestored)>0)
+          throw new BadRequestException('Операция связана с Личным счётом. Используйте отмену или возврат.');
       }
       await tx.financeOperation.deleteMany({ where: { tenantId, operationId: { in: [...operationIds] } } });
+      if(operations.some(row=>row.kind==='payment'||row.kind==='refund'))
+        await this.reconcileExistingOperationDebt(tx,tenantId,current.sourceType,current.sourceId,new Date());
     });
     return this.snapshot(tenantId);
   }

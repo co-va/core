@@ -29,6 +29,7 @@ type TelegramBotRow = {
 };
 
 const TELEGRAM_API_TIMEOUT_MS = 10_000;
+class TelegramRejectedError extends BadRequestException {}
 const TELEGRAM_INBOUND_POLL_MS = 2_000;
 const DEFAULT_PUBLIC_BOOKING_ORIGIN = 'https://user.va-tools.ru';
 
@@ -124,7 +125,14 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
         signal: AbortSignal.timeout(TELEGRAM_API_TIMEOUT_MS),
       });
       const data = await response.json().catch(() => ({})) as Record<string, any>;
-      if (!response.ok || !data.ok) throw new BadRequestException(text(data?.description) || 'Telegram отклонил запрос');
+      if (!response.ok || !data.ok) {
+        const message = text(data?.description) || 'Telegram отклонил запрос';
+        // A coherent Telegram 4xx rejection guarantees this send was not accepted.
+        // Transport errors, incomplete responses and 5xx are not delivery facts.
+        if (data.ok === false && Number.isInteger(data.error_code) && data.error_code >= 400 && data.error_code < 500)
+          throw new TelegramRejectedError(message);
+        throw new BadRequestException(message);
+      }
       this.logger.log(`[telegram-api] ${method} ok ${Date.now() - startedAt}ms`);
       return data.result;
     } catch (error) {
@@ -330,18 +338,38 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
       const deliveries = await this.notifications.pendingTelegramDeliveries(tenantId, limit);
       for (const delivery of deliveries) {
         try {
-          const allowed = await this.notifications.canSendTelegramDelivery(tenantId, delivery.notificationId);
-          if (!allowed) {
-            await this.notifications.markTelegramFailed(tenantId, delivery.deliveryId, 'Отправка запрещена для purpose/канала');
-            failed += 1;
+          // The database, not an in-memory Set, owns the single external attempt.
+          if (!await this.notifications.claimTelegramDelivery(tenantId, delivery.deliveryId)) continue;
+          let eligibility;
+          try { eligibility=await this.notifications.telegramDeliveryEligibility(tenantId,delivery.notificationId,delivery.deliveryId); }
+          catch(error) {
+            await this.notifications.releaseUnsentDelivery(tenantId,delivery.deliveryId,'TELEGRAM');
+            throw error;
+          }
+          if(!eligibility.allowed){
+            if(eligibility.reason==='RECIPIENT_CHANGED'||eligibility.reason==='SOURCE_DELETED')
+              await this.notifications.skipChangedDelivery(tenantId,delivery.deliveryId,'TELEGRAM',eligibility.reason);
+            else if(await this.notifications.markTelegramFailed(tenantId,delivery.deliveryId,'Отправка запрещена для purpose/канала'))
+              failed+=1;
             continue;
           }
-          await this.telegramApi(token, 'sendMessage', { chat_id: delivery.recipientKey, text: delivery.body || delivery.title });
-          await this.notifications.markTelegramSent(tenantId, delivery.deliveryId);
-          sent += 1;
+          try {
+            await this.telegramApi(token, 'sendMessage', { chat_id: delivery.recipientKey, text: delivery.body || delivery.title });
+          } catch (error) {
+            if (error instanceof TelegramRejectedError) {
+              if (await this.notifications.markTelegramFailed(tenantId, delivery.deliveryId, errorMessage(error)))
+                failed += 1;
+            } else {
+              // No negative acknowledgement: sending again may duplicate a message.
+              await this.notifications.markTelegramUnknown(tenantId, delivery.deliveryId);
+            }
+            continue;
+          }
+          // Keep the accepted fact separate from storage failures. Never label an
+          // accepted external send as failed or queue its fallback on a DB error.
+          if (await this.notifications.markTelegramSent(tenantId, delivery.deliveryId)) sent += 1;
         } catch (error) {
-          await this.notifications.markTelegramFailed(tenantId, delivery.deliveryId, errorMessage(error));
-          failed += 1;
+          this.logger.error(`[telegram-delivery] tenant=${tenantId} failed to persist delivery state: ${errorMessage(error)}`);
         }
       }
       return { busy: false, sent, failed };

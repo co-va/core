@@ -347,7 +347,21 @@ export class CommercialTenantService {
     );
     const id = randomUUID();
     const accessDays = period.paidDays + period.bonusDays;
-    await this.prisma.$transaction(async (tx) => {
+    const created = await this.prisma.$transaction(async (tx) => {
+      // The pending invoice decision and creation share the tenant row lock
+      // with the Admin snapshot path. A repeated confirmation returns the
+      // existing exact invoice; a different request must not create another.
+      await tx.$queryRawUnsafe(`SELECT "id" FROM "Tenant" WHERE "id"=$1 FOR UPDATE`, tenantId);
+      const [currentPending] = await tx.$queryRawUnsafe<Array<{
+        id: string; tariffKey: string | null; periodMonths: number | null;
+      }>>(
+        `SELECT "id","tariffKey","periodMonths" FROM "CommercialOrder"
+         WHERE "tenantId"=$1 AND "status"='PENDING' ORDER BY "createdAt" DESC LIMIT 1`, tenantId,
+      );
+      if (currentPending) {
+        if (currentPending.tariffKey === tariffKey && currentPending.periodMonths === periodMonths) return false;
+        throw new ConflictException('Есть неоплаченный счёт. Сначала завершите его.');
+      }
       // The settlement trigger extends this row under a row lock.
       await tx.$executeRawUnsafe(
         `INSERT INTO "CommercialTenantTerms"
@@ -378,7 +392,9 @@ export class CommercialTenantService {
           paidDays: period.paidDays, bonusDays: period.bonusDays,
           accessDays, catalogVersion: publication?.version || null }),
       );
+      return true;
     });
+    if (!created) return this.orderHistory(tenantId);
     await this.audit(null, tenantId, 'COMMERCIAL_TARIFF_ORDER_CREATED', 'ORDER', id, {
       tariffKey, periodMonths, paidDays: period.paidDays,
       bonusDays: period.bonusDays, accessDays, subtotalMinor, discountMinor, totalMinor,
@@ -447,7 +463,12 @@ export class CommercialTenantService {
     );
     const id = randomUUID();
     const status = commercial.quote.totalMinor === 0 ? 'ZERO' : 'PENDING';
-    await this.prisma.$transaction(async (tx) => {
+    const created = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRawUnsafe(`SELECT "id" FROM "Tenant" WHERE "id"=$1 FOR UPDATE`, tenantId);
+      const [currentPending] = await tx.$queryRawUnsafe<Array<{ id: string }>>(
+        `SELECT "id" FROM "CommercialOrder" WHERE "tenantId"=$1 AND "status"='PENDING' ORDER BY "createdAt" DESC LIMIT 1`, tenantId,
+      );
+      if (currentPending) return false;
       await tx.$executeRawUnsafe(
         `INSERT INTO "CommercialOrder" ("id","tenantId","status","subtotalMinor","discountPercent","discountMinor","totalMinor","currency","catalogVersion","liveStartsAt","createdByAdminId","createdAt","updatedAt")
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
@@ -462,7 +483,9 @@ export class CommercialTenantService {
           randomUUID(), id, product.key, product.name, effectivePriceMinor, JSON.stringify(product),
         );
       }
+      return true;
     });
+    if (!created) return this.orderHistory(tenantId);
     await this.audit(actorAdminId, tenantId, 'COMMERCIAL_ORDER_CREATED', 'ORDER', id, {
       status,
       subtotalMinor: commercial.quote.subtotalMinor,

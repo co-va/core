@@ -1,3 +1,4 @@
+import { notificationAccountOwner } from './notification-account-owner';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
@@ -111,12 +112,15 @@ export class NotificationDeliveryLogService {
       WITH facts AS (
         SELECT 'n:' || n."id" AS "id", 'd:' || d."id" AS "attemptId", d."createdAt" AS "attemptCreatedAt", n."type" AS "eventType", n."title",
           person."recipientName", person."recipientCode", n."personPhone" AS phone, d."channel", d."recipientKey" AS address,
-          lower(d."status") AS status, n."createdAt", (SELECT min(j."scheduledFor") FROM "NotificationDelayedEventOutbox" j WHERE j."tenantId"=n."tenantId" AND j."notificationId"=n."id") AS "scheduledAt", d."sentAt",
-          d."deliveredAt", d."readAt", d."failedAt", NULL::text AS "reasonCode", d."error" AS "rawError"
+          CASE WHEN d."status"='processing' AND d."processingAt" < CURRENT_TIMESTAMP - INTERVAL '2 minutes'
+            THEN 'unknown' ELSE lower(d."status") END AS status, n."createdAt", (SELECT min(j."scheduledFor") FROM "NotificationDelayedEventOutbox" j WHERE j."tenantId"=n."tenantId" AND j."notificationId"=n."id") AS "scheduledAt", d."sentAt",
+          d."deliveredAt", d."readAt", d."failedAt", NULL::text AS "reasonCode",
+          CASE WHEN d."status"='processing' AND d."processingAt" < CURRENT_TIMESTAMP - INTERVAL '2 minutes'
+            THEN 'DELIVERY_RESULT_UNCONFIRMED' ELSE d."error" END AS "rawError"
         FROM "NotificationDelivery" d
         JOIN "Notification" n ON n."id" = d."notificationId" AND n."tenantId" = d."tenantId"
         LEFT JOIN LATERAL (
-          WITH verified AS (
+          WITH recipient_account AS (SELECT ${notificationAccountOwner('n')} AS id), verified AS (
             SELECT nullif(trim(concat_ws(' ', p."data"->>'name', p."data"->>'surname')), '') AS name,
               n."uei" AS code
             FROM "UeiState" u
@@ -126,12 +130,30 @@ export class NotificationDeliveryLogService {
               AND u."data"->'entities'->n."uei"->'owner'->>'type' = 'person'
               AND u."data"->'relations'->>('person:' || p."key") = n."uei"
               AND (u."data"->'entities'->n."uei"->'members') ? ('person:' || p."key")
+              AND ((SELECT id FROM recipient_account) IS NULL OR EXISTS(
+                SELECT 1 FROM "Person" member
+                WHERE member."tenantId"=p."tenantId" AND
+                  (u."data"->'entities'->n."uei"->'members') ? ('person:'||member."key")
+                  AND u."data"->'relations'->>('person:'||member."key")=n."uei"
+                  AND (member."data"->>'accountId'=(SELECT id FROM recipient_account)
+                    OR (member."data"->'accounts') ? (SELECT id FROM recipient_account))
+              ))
+          ), account_matches AS (
+            SELECT nullif(trim(concat_ws(' ', p."data"->>'name', p."data"->>'surname')), '') AS name,
+              u."data"->'relations'->>('person:'||p."key") AS code
+            FROM "Person" p LEFT JOIN "UeiState" u ON u."tenantId"=p."tenantId"
+            WHERE p."tenantId"=d."tenantId" AND (SELECT id FROM recipient_account) IS NOT NULL
+              AND (p."data"->>'accountId'=(SELECT id FROM recipient_account)
+                OR (p."data"->'accounts') ? (SELECT id FROM recipient_account))
           ), phone_matches AS (
             SELECT nullif(trim(concat_ws(' ', p."data"->>'name', p."data"->>'surname')), '') AS name,
               u."data"->'relations'->>('person:' || p."key") AS code
             FROM "Person" p
             LEFT JOIN "UeiState" u ON u."tenantId" = p."tenantId"
             WHERE p."tenantId" = d."tenantId" AND length(n."personPhone") >= 10
+              AND (SELECT id FROM recipient_account) IS NULL
+              AND NOT EXISTS (SELECT 1 FROM "AccountContact" c WHERE c."type"='PHONE' AND c."isPrimary"
+                AND c."value"=n."personPhone" AND (c."createdAt">n."createdAt" OR c."updatedAt">n."createdAt"))
               AND (n."uei" IN ('', '0000') OR coalesce(u."data"->'relations'->>('person:' || p."key"), '') IN ('', '0000', n."uei"))
               AND EXISTS (
                 SELECT 1
@@ -149,8 +171,12 @@ export class NotificationDeliveryLogService {
           )
           SELECT name AS "recipientName", code AS "recipientCode" FROM verified
           UNION ALL
+          SELECT name, code FROM account_matches
+          WHERE NOT EXISTS (SELECT 1 FROM verified) AND (SELECT COUNT(*) FROM account_matches)=1
+          UNION ALL
           SELECT name, code FROM phone_matches
-          WHERE NOT EXISTS (SELECT 1 FROM verified) AND (SELECT COUNT(*) FROM phone_matches) = 1
+          WHERE NOT EXISTS (SELECT 1 FROM verified) AND NOT EXISTS(SELECT 1 FROM account_matches)
+            AND (SELECT COUNT(*) FROM phone_matches) = 1
         ) person ON true
         WHERE d."tenantId" = ${tenantId} AND n."purpose" = 'SERVICE' AND n."type" = ANY(${EVENT_TYPES}::text[])
           AND (${cursorAt}::timestamp IS NULL OR (n."createdAt", 'n:' || n."id") ${compare} (${cursorAt}::timestamp, ${cursorId}))
@@ -201,22 +227,12 @@ export class NotificationDeliveryLogService {
           ELSE 'unknown' END AS "displayStatus"
         FROM facts
       )
-      , timed AS (
-        SELECT normalized.*, CASE "displayStatus"
-          WHEN 'read' THEN coalesce("readAt","createdAt")
-          WHEN 'delivered' THEN coalesce("deliveredAt","createdAt")
-          WHEN 'sent' THEN coalesce("sentAt","createdAt")
-          WHEN 'failed' THEN coalesce("failedAt","createdAt")
-          WHEN 'pending' THEN coalesce("scheduledAt","createdAt")
-          WHEN 'processing' THEN coalesce("scheduledAt","createdAt")
-          ELSE "createdAt" END AS "filterTime"
-        FROM normalized
-      ), page_ids AS (
+      , page_ids AS (
         SELECT "id", "createdAt"
-        FROM timed
+        FROM normalized
         WHERE (${eventType} = '' OR "eventType" = ${eventType})
-        AND (${dateFrom}::timestamp IS NULL OR "filterTime" >= ${dateFrom}::timestamp)
-        AND (${dateTo}::timestamp IS NULL OR "filterTime" < ${dateTo}::timestamp)
+        AND (${dateFrom}::timestamp IS NULL OR "createdAt" >= ${dateFrom}::timestamp)
+        AND (${dateTo}::timestamp IS NULL OR "createdAt" < ${dateTo}::timestamp)
         AND (${client} = '' OR "id" IN (
           SELECT "id" FROM normalized
           WHERE strpos(lower(trim(concat_ws(' ', "recipientCode", "recipientName"))), ${client}) > 0
@@ -224,11 +240,13 @@ export class NotificationDeliveryLogService {
             OR (length(${clientPhone}) >= 4 AND strpos(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), ${clientPhone}) > 0)
         ))
         AND (${channel} = '' OR "channel" = ${channel}) AND (${status} = '' OR "displayStatus" = ${status})
-        AND (${q} = '' OR strpos(lower(coalesce("recipientName", '')), ${q}) > 0
+        AND (${q} = '' OR "id" IN (
+          SELECT "id" FROM normalized
+          WHERE strpos(lower(coalesce("recipientName", '')), ${q}) > 0
           OR strpos(lower(coalesce("recipientCode", '')), ${q}) > 0
           OR ("channel" = 'EMAIL' AND strpos(lower(coalesce(address,'')), ${q}) > 0)
           OR strpos(lower("title"), ${q}) > 0 OR "eventType" = ANY(${matchingTypes}::text[])
-          OR (length(${searchPhone}) >= 4 AND strpos(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), ${searchPhone}) > 0))
+          OR (length(${searchPhone}) >= 4 AND strpos(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), ${searchPhone}) > 0)))
         GROUP BY "id", "createdAt"
         ORDER BY "createdAt" ${direction}, "id" ${direction}
         LIMIT ${limit + 1}

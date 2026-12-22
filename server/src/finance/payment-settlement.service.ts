@@ -1,3 +1,4 @@
+import { serializableTransaction } from './serializable-transaction';
 import { InventoryService } from '../inventory/inventory.service';
 import { planProfessionalStock } from '../inventory/professional-record-stock-plan';
 import { readProfessionalRecordStockFacts } from '../inventory/professional-record-stock-facts';
@@ -66,10 +67,6 @@ function requiredOccurredAt(value: unknown) {
   return date;
 }
 
-function isRetryableTransactionError(error: unknown) {
-  const code = text(objectValue(error).code);
-  return code === 'P2034' || code === '40001';
-}
 
 function sourceValue(value: unknown): Source {
   const source = objectValue(value);
@@ -92,16 +89,7 @@ export class PaymentSettlementService {
   ) {}
 
   private async serializable<T>(work: (tx: Prisma.TransactionClient) => Promise<T>, timeout?: number) {
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        return await this.prisma.$transaction(work, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, ...(timeout?{timeout}:{}) });
-      } catch (error) {
-        lastError = error;
-        if (!isRetryableTransactionError(error) || attempt === 2) throw error;
-      }
-    }
-    throw lastError;
+    return serializableTransaction(this.prisma,work,timeout);
   }
 
   private async serviceNet(tx: Prisma.TransactionClient, tenantId: string, source: Source) {
@@ -364,15 +352,14 @@ export class PaymentSettlementService {
         })),
       });
 
-      if (!prepayment && input.finalizeDebt === true && ownerKey) {
+      const existingDebt=await tx.$queryRaw<Array<{personKey:string}>>`SELECT "personKey" FROM "LoyaltyPersonalAccountDebt"
+        WHERE "tenantId"=${tenantId} AND "sourceType"=${source.type} AND "sourceId"=${source.id} FOR UPDATE`;
+      const debtOwner=text(existingDebt[0]?.personKey)||canonicalPersonKey||ownerKey;
+      if ((!prepayment&&input.finalizeDebt===true||existingDebt.length>0)&&debtOwner) {
         await syncPersonalAccountDebt(tx, {
-          tenantId,
-          personKey: canonicalPersonKey || ownerKey,
-          sourceType: source.type,
-          sourceId: source.id,
-          outstandingAmount: remainingDue,
-          occurredAt,
-          data: { settlement, workplace: text(input.workplace), paymentOperationId: operationId },
+          tenantId,personKey:debtOwner,sourceType:source.type,sourceId:source.id,
+          outstandingAmount:remainingDue,occurredAt,
+          data:{settlement,workplace:text(input.workplace),paymentOperationId:operationId},
         });
       }
     },(source.type==='record'||standalone)?12000:undefined);
@@ -488,19 +475,17 @@ export class PaymentSettlementService {
         ],
       });
 
-      if (input.finalizeDebt === true && ownerKey) {
-        const settlement = objectValue(paymentData.settlement);
-        const net = await this.serviceNet(tx, tenantId, { type: payment.sourceType, id: payment.sourceId });
-        const { remainingDue:due } = await planProfessionalSettlementExecution({ planTotal:settlement.planTotal, paid:net, occurredAt });
-        await syncPersonalAccountDebt(tx, {
-          tenantId,
-          personKey: ownerKey,
-          sourceType: payment.sourceType,
-          sourceId: payment.sourceId,
-          outstandingAmount: due,
-          occurredAt,
-          data: { settlement, workplace: text(paymentData.workplace), refundOperationId: refundId },
-        });
+      const existingDebt=await tx.$queryRaw<Array<{personKey:string;data:unknown}>>`SELECT "personKey","data" FROM "LoyaltyPersonalAccountDebt"
+        WHERE "tenantId"=${tenantId} AND "sourceType"=${payment.sourceType} AND "sourceId"=${payment.sourceId} FOR UPDATE`;
+      const debtOwner=text(existingDebt[0]?.personKey)||ownerKey;
+      if((input.finalizeDebt===true||existingDebt.length>0)&&debtOwner){
+        const stored=await tx.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:payment.sourceType,sourceId:payment.sourceId}}});
+        const settlement=objectValue(stored?.data||paymentData.settlement||objectValue(existingDebt[0]?.data).settlement);
+        if(settlement.planTotal==null)throw new ConflictException('Не удалось сверить сумму задолженности. Возврат не выполнен.');
+        const net=await this.serviceNet(tx,tenantId,{type:payment.sourceType,id:payment.sourceId});
+        const {remainingDue:due}=await planProfessionalSettlementExecution({planTotal:settlement.planTotal,paid:net,occurredAt});
+        await syncPersonalAccountDebt(tx,{tenantId,personKey:debtOwner,sourceType:payment.sourceType,sourceId:payment.sourceId,
+          outstandingAmount:due,occurredAt,data:{settlement,workplace:text(paymentData.workplace),refundOperationId:refundId}});
       }
       return { operationId: refundId, occurredAt: occurredAt.toISOString(), total: money(serviceAmount + tips), personalAccountRestored };
     });

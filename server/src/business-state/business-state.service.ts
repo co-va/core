@@ -1,5 +1,7 @@
+import {serializableTransaction} from '../finance/serializable-transaction';
+import { lockTenantUEIInTx } from './uei-lock';
 // Core checks imported contact identity; deposit discount conflicts use Professional policy.
-import { deleteRecordRowsInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
+import { deleteRecordRowsInTx, restoreRecordMoneyInTx, setRecordHistoryActorInTx } from './record-deletion-storage';
 import { deletePersonChainInTx } from './person-deletion';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
 import { normalizeUEI as normalizeUEIValue } from '../../../core/uei-format.js';
@@ -138,8 +140,14 @@ function personHasPhone(person: JsonObject, phone: unknown) {
 
 @Injectable()
 export class BusinessStateService {
-  transferState(tx: Prisma.TransactionClient, tenantId: string) { return captureOwnedState(tx, tenantId, ['Person', 'UeiState', 'BusinessOperationalState']); }
-  restoreTransfer(tx: Prisma.TransactionClient, tenantId: string, before: TransferState, after: TransferState, checkOnly = false) { return restoreOwnedState(tx,tenantId,['Person', 'UeiState', 'BusinessOperationalState'],before,after,checkOnly); }
+  async transferState(tx: Prisma.TransactionClient, tenantId: string) {
+    await lockTenantUEIInTx(tx, tenantId);
+    return captureOwnedState(tx, tenantId, ['Person', 'UeiState', 'BusinessOperationalState']);
+  }
+  async restoreTransfer(tx: Prisma.TransactionClient, tenantId: string, before: TransferState, after: TransferState, checkOnly = false) {
+    await lockTenantUEIInTx(tx, tenantId);
+    return restoreOwnedState(tx,tenantId,['Person', 'UeiState', 'BusinessOperationalState'],before,after,checkOnly);
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -167,38 +175,41 @@ export class BusinessStateService {
   }
 
   async upsertPerson(tenantId: string, key: string, body: unknown, actor?: HistoryActor) {
+    return withTenantHistoryActor(this.prisma, actor, tx=>this.upsertPersonInTx(tx,tenantId,key,body));
+  }
+
+  async upsertPersonInTx(tx: Prisma.TransactionClient, tenantId: string, key: string, body: unknown) {
     const source = objectValue(body);
     const person = clone(objectValue(source.person ?? source));
     const normalizedKey = text(key);
     if (!normalizedKey) throw new BadRequestException('У Person отсутствует key');
     person.key = normalizedKey;
-    await withTenantHistoryActor(this.prisma, actor, async tx => {
-      const stored = await tx.person.findUnique({ where: { tenantId_key: { tenantId, key: normalizedKey } } });
-      const previous = objectValue(stored?.data);
-      const legacy = { import: 'import', manual: 'added', registration: 'registered' };
-      const previousStatus = text(previous.contactStatus)
-        || legacy[text(previous.creationSource) as keyof typeof legacy] || '';
-      const requested = text(person.contactStatus)
-        || legacy[text(person.creationSource) as keyof typeof legacy] || '';
-      const linked = (Array.isArray(person.accounts) && person.accounts.some(Boolean))
-        || (Array.isArray(previous.accounts) && previous.accounts.some(Boolean));
-      // Registration upgrades both imported and added contacts. Subsequent
-      // edits or imports cannot downgrade a registered person.
-      person.contactStatus = linked || previousStatus === 'registered'
-        ? 'registered'
-        : stored ? (previousStatus || 'added')
-          : requested === 'import' ? 'import' : 'added';
-      delete person.creationSource;
-      return tx.person.upsert({
-        where: { tenantId_key: { tenantId, key: normalizedKey } },
-        create: { tenantId, key: normalizedKey, position: positionValue(source.position), data: json(person) },
-        update: { position: positionValue(source.position), data: json(person) },
-      });
+    const stored = await tx.person.findUnique({ where: { tenantId_key: { tenantId, key: normalizedKey } } });
+    const previous = objectValue(stored?.data);
+    const legacy = { import: 'import', manual: 'added', registration: 'registered' };
+    const previousStatus = text(previous.contactStatus)
+      || legacy[text(previous.creationSource) as keyof typeof legacy] || '';
+    const requested = text(person.contactStatus)
+      || legacy[text(person.creationSource) as keyof typeof legacy] || '';
+    const linked = (Array.isArray(person.accounts) && person.accounts.some(Boolean))
+      || (Array.isArray(previous.accounts) && previous.accounts.some(Boolean));
+    // Registration upgrades both imported and added contacts. Subsequent
+    // edits or imports cannot downgrade a registered person.
+    person.contactStatus = linked || previousStatus === 'registered'
+      ? 'registered'
+      : stored ? (previousStatus || 'added')
+        : requested === 'import' ? 'import' : 'added';
+    delete person.creationSource;
+    await tx.person.upsert({
+      where: { tenantId_key: { tenantId, key: normalizedKey } },
+      create: { tenantId, key: normalizedKey, position: positionValue(source.position), data: json(person) },
+      update: { position: positionValue(source.position), data: json(person) },
     });
     return person;
   }
 
   async importPerson(tenantId: string, input: JsonObject, targetId: string, tx: Prisma.TransactionClient, ownership: JsonObject = {}) {
+    await lockTenantUEIInTx(tx, tenantId);
     input={...input,...(input.birthday!==undefined?{birthDate:input.birthday}:{})};
     if(input.gender){
       const genders:JsonObject={'М':'male','м':'male','Мужской':'male','мужской':'male',
@@ -373,11 +384,23 @@ export class BusinessStateService {
   async updateUEI(tenantId: string, body: unknown, actor?: HistoryActor) {
     const source = objectValue(body);
     const uei = normalizeUEI(source.uei ?? source);
-    await withTenantHistoryActor(this.prisma, actor, tx => tx.ueiState.upsert({
-      where: { tenantId },
-      create: { tenantId, data: json(uei) },
-      update: { data: json(uei) },
-    }));
+    const hasExpected = Object.hasOwn(source, 'expectedUEI');
+    const expected = source.expectedUEI;
+    if (hasExpected && (!expected || typeof expected !== 'object' || Array.isArray(expected)
+      || !expected.entities || typeof expected.entities !== 'object' || Array.isArray(expected.entities)
+      || !expected.relations || typeof expected.relations !== 'object' || Array.isArray(expected.relations)
+      || !Array.isArray(expected.revoked))) throw new BadRequestException('Некорректная исходная версия связей.');
+    await withTenantHistoryActor(this.prisma, actor, async tx => {
+      await lockTenantUEIInTx(tx, tenantId);
+      const current = await tx.ueiState.findUnique({ where: { tenantId } });
+      if (hasExpected && canonicalJson(normalizeUEI(current?.data)) !== canonicalJson(normalizeUEI(expected)))
+        throw new ConflictException('Связи изменились. Обновите данные и повторите действие.');
+      return tx.ueiState.upsert({
+        where: { tenantId },
+        create: { tenantId, data: json(uei) },
+        update: { data: json(uei) },
+      });
+    });
     return uei;
   }
 
@@ -392,20 +415,30 @@ export class BusinessStateService {
   }
 
   async deleteRecord(
-    tenantId: string,
-    recordId: string,
-    actor: { platformAccountId: string; role: string } = { platformAccountId: '', role: '' },
+    tenantId:string,recordId:string,
+    actor:{platformAccountId:string;role:string}={platformAccountId:'',role:''},
   ) {
-    const id = text(recordId);
-    return this.prisma.$transaction(async (tx) => {
-      // The existing BusinessRecord DELETE trigger captures the full OLD.data
-      // in BusinessHistoryEvent. Supply the authenticated actor to that trigger
-      // within this transaction instead of writing a second history system.
+    const id=text(recordId);
+    return serializableTransaction(this.prisma,async tx=>{
+      // Record -> Finance -> loyalty/stock is the same lock order as payment.
+      await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${id} FOR UPDATE`;
+      const existing=await tx.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:id}}});
+      if(!existing)return {recordId:id,deleted:0,deletedEvents:0,deletedFinanceOperations:0,deletedSettlements:0,
+        affectedPersonKeys:[],affectedDepositIds:[],preservedNotes:0};
       await setRecordHistoryActorInTx(tx, actor);
-      // Restore only inventory movements from this record, atomically with deletion.
-      await this.records.releaseRecordSalesInTx(tx, tenantId, id);
-      return deleteRecordRowsInTx(tx, tenantId, id);
-    },{isolationLevel:'Serializable',timeout:12000});
+      const affected=await restoreRecordMoneyInTx(tx,tenantId,id,existing.data);
+      const record=objectValue(existing.data),person=objectValue(record.person);
+      const events=await tx.recordEvent.findMany({where:{tenantId,recordId:id},select:{data:true}});
+      const lifecycle=this.records.projectLifecycle(record,events.map(row=>objectValue(row.data)));
+      const targetSnapshot={type:'record',id,date:text(record.date).slice(0,10),from:text(record.from).slice(0,5),to:text(record.to).slice(0,5),
+        workplaceId:text(record.workplaceId),status:text(lifecycle.status||record.status),person:{id:text(person.id),key:text(person.key),uei:text(person.uei),name:text(person.name),surname:text(person.surname)}};
+      const preservedNotes=await tx.$executeRaw`UPDATE "Note" SET "context"=CASE WHEN jsonb_typeof("context")='object' THEN "context" ELSE '{}'::jsonb END
+        || jsonb_build_object('targetSnapshot',${JSON.stringify(targetSnapshot)}::jsonb),"updatedAt"=CURRENT_TIMESTAMP
+        WHERE "tenantId"=${tenantId} AND "ownerType"='profile' AND "targetType"='record' AND "targetId"=${id}`;
+      await this.records.releaseRecordSalesInTx(tx,tenantId,id);
+      const facts=await deleteRecordRowsInTx(tx, tenantId, id);
+      return {recordId:id,...facts,...affected,preservedNotes};
+    },12000);
   }
 
   async deleteRecordEvents(tenantId: string, recordId: string) {

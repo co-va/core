@@ -21,8 +21,13 @@ export class InventoryConsumptionGroupsService {
   }
 
   private stockFacts(item: Record<string, any>) {
-    const { itemId,name,unit,receiptUnit,packageQuantity,grossWeight,tareWeight,nominalQuantity,nominalUnit,conversionRules,balance,baseUnitPrice } = item;
-    return { itemId,name,unit,receiptUnit,packageQuantity,grossWeight,tareWeight,nominalQuantity,nominalUnit,conversionRules,balance,baseUnitPrice };
+    // The Professional's canonical quantity/price owner receives raw current
+    // purchase and physical facts, not a derived unit rate stripped of its
+    // source. The UI and server group projection therefore use one formula.
+    const { itemId,name,unit,receiptUnit,consumeUnit,packageQuantity,grossWeight,tareWeight,nominalQuantity,nominalUnit,
+      conversionRules,balance,referencePrice,primaryOfferId,supplierOffers } = item;
+    return { itemId,name,unit,receiptUnit,consumeUnit,packageQuantity,grossWeight,tareWeight,nominalQuantity,nominalUnit,
+      conversionRules,balance,referencePrice,primaryOfferId,supplierOffers };
   }
 
   private async plan(tenantId: string, input: GroupInput) {

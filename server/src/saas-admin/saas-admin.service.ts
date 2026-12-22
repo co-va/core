@@ -308,14 +308,49 @@ export class SaasAdminService {
       return baseValue(capability);
     };
 
+    // Validate the entire requested change before writing any status,
+    // capability, notice or audit fact. A later invalid item must not leave
+    // earlier tenant rights changed behind an HTTP 400 response.
     const statusText = String(input?.status || '').trim().toUpperCase();
+    if (statusText && !Object.values(TenantAccessStatus).includes(statusText as TenantAccessStatus)) {
+      throw new BadRequestException('Неизвестный статус рабочего пространства');
+    }
+    if (tenantAccess.isOwnerBook && statusText === TenantAccessStatus.SUSPENDED) {
+      throw new BadRequestException('Пространство администратора нельзя отключить');
+    }
+    if (input?.isTester !== undefined) {
+      if (typeof input.isTester !== 'boolean') {
+        throw new BadRequestException('Статус тестировщика должен быть включён или выключен');
+      }
+      if (tenantAccess.isOwnerBook) {
+        throw new BadRequestException('Статус тестировщика нельзя менять для пространства администратора');
+      }
+    }
+    const values = Array.isArray(input?.capabilities) ? input.capabilities : [];
+    const seenKeys = new Set<string>();
+    const prepared = [];
+    for (const raw of values) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const value = raw as Record<string, unknown>;
+      const key = String(value.key || '').trim();
+      if (!key) continue;
+      if (seenKeys.has(key)) throw new BadRequestException(`Инструмент ${key} передан несколько раз`);
+      seenKeys.add(key);
+      const capability = await this.prisma.capability.findUnique({ where: { key } });
+      if (!capability || !capability.isActive) throw new BadRequestException(`Неизвестная возможность: ${key}`);
+      if (value.inherit !== true) {
+        if (capability.valueType === CapabilityValueType.BOOLEAN) {
+          if (typeof value.enabled !== 'boolean') throw new BadRequestException(`Для ${key} требуется ON/OFF`);
+        } else {
+          const limit = value.limit === null ? null : Number(value.limit);
+          if (limit !== null && (!Number.isInteger(limit) || limit < 0))
+            throw new BadRequestException(`Для ${key} требуется целый лимит или без ограничения`);
+        }
+      }
+      prepared.push({ key, value, capability });
+    }
+
     if (statusText) {
-      if (!Object.values(TenantAccessStatus).includes(statusText as TenantAccessStatus)) {
-        throw new BadRequestException('Неизвестный статус рабочего пространства');
-      }
-      if (tenantAccess.isOwnerBook && statusText === TenantAccessStatus.SUSPENDED) {
-        throw new BadRequestException('Пространство администратора нельзя отключить');
-      }
       if (statusText !== tenantAccess.status) {
         await this.prisma.$transaction([
           this.prisma.tenantAccess.update({
@@ -376,18 +411,7 @@ export class SaasAdminService {
       }
     }
 
-    const values = Array.isArray(input?.capabilities) ? input.capabilities : [];
-    const seenKeys = new Set<string>();
-    for (const raw of values) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-      const value = raw as Record<string, unknown>;
-      const key = String(value.key || '').trim();
-      if (!key) continue;
-      if (seenKeys.has(key)) throw new BadRequestException(`Инструмент ${key} передан несколько раз`);
-      seenKeys.add(key);
-
-      const capability = await this.prisma.capability.findUnique({ where: { key } });
-      if (!capability || !capability.isActive) throw new BadRequestException(`Неизвестная возможность: ${key}`);
+    for (const { key, value, capability } of prepared) {
       const before = currentValue(capability);
 
       // Each capability change and audit fact commit or roll back together.
