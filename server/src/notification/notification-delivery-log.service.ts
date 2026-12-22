@@ -201,22 +201,12 @@ export class NotificationDeliveryLogService {
           ELSE 'unknown' END AS "displayStatus"
         FROM facts
       )
-      , timed AS (
-        SELECT normalized.*, CASE "displayStatus"
-          WHEN 'read' THEN coalesce("readAt","createdAt")
-          WHEN 'delivered' THEN coalesce("deliveredAt","createdAt")
-          WHEN 'sent' THEN coalesce("sentAt","createdAt")
-          WHEN 'failed' THEN coalesce("failedAt","createdAt")
-          WHEN 'pending' THEN coalesce("scheduledAt","createdAt")
-          WHEN 'processing' THEN coalesce("scheduledAt","createdAt")
-          ELSE "createdAt" END AS "filterTime"
-        FROM normalized
-      ), page_ids AS (
+      , page_ids AS (
         SELECT "id", "createdAt"
-        FROM timed
+        FROM normalized
         WHERE (${eventType} = '' OR "eventType" = ${eventType})
-        AND (${dateFrom}::timestamp IS NULL OR "filterTime" >= ${dateFrom}::timestamp)
-        AND (${dateTo}::timestamp IS NULL OR "filterTime" < ${dateTo}::timestamp)
+        AND (${dateFrom}::timestamp IS NULL OR "createdAt" >= ${dateFrom}::timestamp)
+        AND (${dateTo}::timestamp IS NULL OR "createdAt" < ${dateTo}::timestamp)
         AND (${client} = '' OR "id" IN (
           SELECT "id" FROM normalized
           WHERE strpos(lower(trim(concat_ws(' ', "recipientCode", "recipientName"))), ${client}) > 0

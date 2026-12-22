@@ -121,6 +121,9 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
       (${randomUUID()},${own.id},${own.notificationId},'PUSH','https://push.invalid/secret-2','failed',${time},${time},'raw secret')`;
     await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","deliveredAt","error") VALUES
       (${randomUUID()},${own.id},${own.notificationId},'IN_APP','79995550102','delivered',${time},${time},'')`;
+    // A report date is notification formation, even if delivery occurs the following day.
+    const deliveredNextDay=new Date('2026-12-22T11:24:00.193Z');
+    await db.$executeRaw`UPDATE "NotificationDelivery" SET "deliveredAt"=${deliveredNextDay} WHERE "notificationId"=${own.notificationId} AND "channel"='IN_APP'`;
     const group = await (await fetch(url+'?channel=PUSH&status=failed',{headers})).json();
     assert.equal(group.items.length,1);
     assert.equal(group.items[0].id,'n:'+own.notificationId);
@@ -128,6 +131,12 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
     assert.equal(group.items[0].deliveries.length,4);
     assert.equal(group.items[0].deliveries.find(d=>d.status==='failed').failedAt,time.toISOString());
     assert.equal(group.items[0].deliveries.find(d=>d.channel==='IN_APP').status,'delivered');
+    const onCreated = await (await fetch(url+'?channel=IN_APP&status=delivered&dateFrom=2026-12-21T00:00:00.000Z&dateTo=2026-12-22T00:00:00.000Z',{headers})).json();
+    assert.deepEqual(onCreated.items.map(row=>row.id),['n:'+own.notificationId]);
+    assert.equal(onCreated.items[0].createdAt,time.toISOString());
+    assert.equal(onCreated.items[0].deliveries.find(d=>d.channel==='IN_APP').deliveredAt,deliveredNextDay.toISOString());
+    const onDelivered = await (await fetch(url+'?channel=IN_APP&status=delivered&dateFrom=2026-12-22T00:00:00.000Z&dateTo=2026-12-23T00:00:00.000Z',{headers})).json();
+    assert.deepEqual(onDelivered.items,[]);
     assert.doesNotMatch(JSON.stringify(group),/secret|push\\.invalid/);
     // Free search addresses the notification as a whole; channel/status still
     // must describe the same delivery fact, not different channels.

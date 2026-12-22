@@ -2570,9 +2570,35 @@ export class InventoryService {
       });
       if (!original) throw new NotFoundException('Движение не найдено');
       if(original.sourceType==='inventory-purchase-order-cancelled')throw new BadRequestException('Этот приход уже отменён.');
+      if (original.kind === 'CORRECTION' || original.sourceType === 'inventory-correction')
+        throw new BadRequestException('Исправляйте исходное движение.');
+      if (original.sourceType === 'inventory-count' || original.lines.some(row => row.expectedQuantity != null && row.actualQuantity != null))
+        throw new BadRequestException('Физическую инвентаризацию корректируйте новой инвентаризацией.');
+      // The requested quantities describe the full corrected original, not another delta.
+      // Keep every historical correction as a fact, including old explicitly nested corrections.
+      // The original row is locked above; all corrections to the root serialize on that lock.
+      const lineage = new Set([movementId]);
+      const correctionLines: AnyRecord[] = [];
+      let frontier = [movementId];
+      while (frontier.length) {
+        const corrections = await tx.inventoryMovement.findMany({
+          where: { tenantId, kind: 'CORRECTION', sourceType: 'inventory-correction',
+            status: 'completed', originalMovementId: { in: frontier } },
+          include: { lines: { include: { item: { select: { itemId: true } } } } },
+        });
+        frontier = [];
+        for (const correction of corrections) {
+          if (correction.sourceId !== correction.originalMovementId || lineage.has(correction.movementId))
+            throw new BadRequestException('Не удалось однозначно определить историю корректировок.');
+          lineage.add(correction.movementId);
+          frontier.push(correction.movementId);
+          correctionLines.push(...correction.lines);
+        }
+      }
+      const effectiveLines = [...original.lines, ...correctionLines];
       const requestedIds = [...new Set<string>((Array.isArray(source.lines) ? source.lines : [])
         .map((row: AnyRecord) => text(row?.itemId)).filter(Boolean))];
-      const touched = [...new Set<string>([...requestedIds, ...original.lines.map((row: AnyRecord) => row.item.itemId)])];
+      const touched = [...new Set<string>([...requestedIds, ...effectiveLines.map((row: AnyRecord) => row.item.itemId)])];
       if (touched.length) await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId}
         AND "itemId" IN (${Prisma.join(touched)}) ORDER BY id FOR UPDATE`;
       const desiredItems = await tx.inventoryItem.findMany({
@@ -2580,7 +2606,7 @@ export class InventoryService {
         select: { itemId: true, unit: true, receiptUnit: true, grossWeight: true, tareWeight: true,
           packageQuantity: true, nominalQuantity: true, nominalUnit: true, conversionRules: true },
       });
-      const facts = original.lines.map((row: AnyRecord) => ({
+      const facts = effectiveLines.map((row: AnyRecord) => ({
         itemId: row.item.itemId, direction: row.direction, quantity: row.quantity, unitCost: row.unitCost,
         storageLocationId: row.storageLocationId, containerDelta: row.containerDelta, actualContainerCount: row.actualContainerCount,
       }));
