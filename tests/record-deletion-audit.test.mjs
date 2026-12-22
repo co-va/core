@@ -36,7 +36,9 @@ assert.match(history, /FROM "BusinessHistoryEvent" h/);
 assert.match(history, /h\."data"->'deleted' AS "data"/);
 assert.match(history, /h\."entityType" = 'record'/);
 assert.match(history, /h\."eventType" = 'delete'/);
-assert.match(history, /d\."recipientKey"/);
+assert.match(history, /notificationAccountOwner\(\x27n\x27\).*?= \$\{accountId\}/);
+assert.match(read("server/src/notification/notification-account-owner.ts"), /notification_legacy_account_id/);
+assert.doesNotMatch(history.slice(history.indexOf("async deletedRecordHistory")), /d\."recipientKey" = c\."value"/);
 assert.match(history, /procedures,/);
 assert.doesNotMatch(history, /FROM "DeletedRecordSnapshot"/);
 

@@ -178,7 +178,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
       assert.equal(row.data.name,priorLinked[index].data.name);
       assert.equal(row.data.note,priorLinked[index].data.note);
       assert.equal(row.data.discountPercent,17);
-      assert.ok(row.data.phones.some(value=>String(value).replace(/\\D/g,'')===changedPhone.replace(/\\D/g,'')));
+      assert.ok(row.data.phones.some(value=>String(value).replace(/\D/g,'')===changedPhone.replace(/\D/g,'')));
       assert.ok(row.data.emails.includes('independent@example.invalid'));
     });
     assert.deepEqual(await db.person.findUnique({where:{id:unrelatedRow.id}}),unrelatedRow);
@@ -194,7 +194,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     // Exact account notification ownership survives a genuine phone change,
     // even if another account later acquires that same old number.
     await db.accountTenantLink.create({data:{tenantId:tid,accountId}});
-    const oldPhone=(await me()).phone,oldDigits=oldPhone.replace(/\\D/g,'');
+    const oldPhone=(await me()).phone,oldDigits=oldPhone.replace(/\D/g,'');
     const duplicateKey='older-unrelated-same-phone';
     await db.person.create({data:{tenantId:tid,key:duplicateKey,position:0,data:{key:duplicateKey,name:'Wrong older same-phone',
       phones:[oldPhone],accounts:[]}}});
