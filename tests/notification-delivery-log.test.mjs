@@ -37,10 +37,10 @@ test('delivery log resolves actual tenant membership before reading and projects
     .replace('constructor(private readonly prisma: PrismaService) {}', 'constructor(prisma: unknown) { this.prisma = prisma; }')
     .replace('export class NotificationDeliveryLogService {', 'class NotificationDeliveryLogService { prisma: any;');
   const Ctor = new Function(
-    'BadRequestException', 'ForbiddenException', 'NOTIFICATION_EVENT_CATALOG',
+    'BadRequestException', 'ForbiddenException', 'NOTIFICATION_EVENT_CATALOG', 'Prisma',
     'decodeDeliveryCursor', 'deliveryReason', 'deliveryStatus', 'encodeDeliveryCursor', 'maskedDestination',
     stripTypeScriptTypes(sourceText) + '\nreturn NotificationDeliveryLogService;',
-  )(Error, Error, [{type:'booking.reminder',title:'Напоминание о записи'}],
+  )(Error, Error, [{type:'booking.reminder',title:'Напоминание о записи'}], {sql:x=>x.join('')},
     format.decodeDeliveryCursor, format.deliveryReason, format.deliveryStatus, format.encodeDeliveryCursor, format.maskedDestination);
   let queries = 0, allow = false;
   const date = new Date('2026-12-21T11:24:00.123Z');
@@ -55,8 +55,8 @@ test('delivery log resolves actual tenant membership before reading and projects
       assert.match(segments.join('?'), /a\."tenantId" = \?/);
       assert.ok(values.includes('tenant-a'));
       assert.ok(values.includes('вера'));
-      const row = {id:'d:one',eventType:'booking.reminder',title:'Напоминание',recipientName:'Вера',phone:'',channel:'PUSH',address:'https://push.invalid/token',status:'sent',createdAt:date,sentAt:date,deliveredAt:null,readAt:null,failedAt:null,reasonCode:null,rawError:'do not expose'};
-      return [row,{...row,id:'d:two'}];
+      const row = {id:'n:one',attemptId:'d:one',attemptCreatedAt:date,eventType:'booking.reminder',title:'Напоминание',recipientName:'Вера',phone:'',channel:'PUSH',address:'https://push.invalid/token',status:'sent',createdAt:date,sentAt:date,deliveredAt:null,readAt:null,failedAt:null,reasonCode:null,rawError:'do not expose'};
+      return [{id:'n:one',createdAt:date,attempts:[row,{...row,attemptId:'d:one-email',channel:'EMAIL',address:'vera@example.org'}]}, {id:'n:two',createdAt:date,attempts:[{...row,id:'n:two',attemptId:'d:two'}]}];
     },
   });
   await assert.rejects(() => service.list('tenant-a','owner-a',{}), /доступен владельцу/);
@@ -66,7 +66,9 @@ test('delivery log resolves actual tenant membership before reading and projects
   assert.equal(report.items.length,1);
   assert.equal(report.items[0].status,'sent');
   assert.equal(report.items[0].deliveredAt,null);
-  assert.equal(report.items[0].destination,'Устройство клиента');
-  assert.equal(format.decodeDeliveryCursor(report.nextCursor).id,'d:one');
+  assert.equal(report.items[0].deliveries.find(d=>d.channel==='PUSH').destination,'Устройство клиента');
+  assert.equal(report.items[0].deliveries.length,2);
+  assert.equal(report.items[0].recipientContact,'vera@example.org');
+  assert.equal(format.decodeDeliveryCursor(report.nextCursor).id,'n:one');
   assert.doesNotMatch(JSON.stringify(report), /push\.invalid|do not expose/);
 });

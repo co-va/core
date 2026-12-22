@@ -12,6 +12,8 @@ type Reason = 'EVENT_DISABLED' | 'ACCOUNT_REQUIRED' | 'CONTACT_REQUIRED' | 'PUSH
 
 type Row = {
   id: string;
+  attemptId: string;
+  attemptCreatedAt: Date | string;
   eventType: string;
   title: string;
   recipientName: string | null;
@@ -20,20 +22,34 @@ type Row = {
   channel: string;
   address: string;
   status: string;
-  createdAt: Date;
-  scheduledAt: Date | null;
-  sentAt: Date | null;
-  deliveredAt: Date | null;
-  readAt: Date | null;
-  failedAt: Date | null;
+  createdAt: Date | string;
+  scheduledAt: Date | string | null;
+  sentAt: Date | string | null;
+  deliveredAt: Date | string | null;
+  readAt: Date | string | null;
+  failedAt: Date | string | null;
   reasonCode: string | null;
   rawError: string | null;
 };
+
+type GroupRow = { id: string; createdAt: Date; attempts: Row[] };
 
 const EVENT_LABEL = new Map(NOTIFICATION_EVENT_CATALOG.map((event) => [event.type, event.title]));
 const EVENT_TYPES = [...EVENT_LABEL.keys()];
 const STATUSES = new Set(['pending', 'processing', 'sent', 'delivered', 'read', 'failed', 'skipped', 'unknown']);
 const asText = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+// PostgreSQL JSON timestamps from timestamp-without-timezone columns are UTC,
+// unlike normal Date columns returned by the Prisma driver.
+function utcDate(value: Date | string | null | undefined): Date | null {
+  if (!value) return null;
+  const normalized=typeof value==='string' && !/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? value+'Z' : value;
+  const date=new Date(normalized);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+function latestDate(values: Array<Date|null>): Date | null {
+  const valid=values.filter((value):value is Date=>Boolean(value));
+  return valid.length ? new Date(Math.max(...valid.map(value=>value.getTime()))) : null;
+}
 
 @Injectable()
 export class NotificationDeliveryLogService {
@@ -76,11 +92,11 @@ export class NotificationDeliveryLogService {
     const cursorAt = cursor?.date || null;
     const cursorId = cursor?.id || '';
 
-    const rows = await this.prisma.$queryRaw<Row[]>`
+    const rows = await this.prisma.$queryRaw<GroupRow[]>`
       WITH facts AS (
-        SELECT 'd:' || d."id" AS "id", n."type" AS "eventType", n."title",
+        SELECT 'n:' || n."id" AS "id", 'd:' || d."id" AS "attemptId", d."createdAt" AS "attemptCreatedAt", n."type" AS "eventType", n."title",
           person."recipientName", person."recipientCode", n."personPhone" AS phone, d."channel", d."recipientKey" AS address,
-          lower(d."status") AS status, d."createdAt", NULL::timestamp AS "scheduledAt", d."sentAt",
+          lower(d."status") AS status, n."createdAt", (SELECT min(j."scheduledFor") FROM "NotificationDelayedEventOutbox" j WHERE j."tenantId"=n."tenantId" AND j."notificationId"=n."id") AS "scheduledAt", d."sentAt",
           d."deliveredAt", d."readAt", d."failedAt", NULL::text AS "reasonCode", d."error" AS "rawError"
         FROM "NotificationDelivery" d
         JOIN "Notification" n ON n."id" = d."notificationId" AND n."tenantId" = d."tenantId"
@@ -122,11 +138,11 @@ export class NotificationDeliveryLogService {
           WHERE NOT EXISTS (SELECT 1 FROM verified) AND (SELECT COUNT(*) FROM phone_matches) = 1
         ) person ON true
         WHERE d."tenantId" = ${tenantId} AND n."purpose" = 'SERVICE' AND n."type" = ANY(${EVENT_TYPES}::text[])
-          AND (${cursorAt}::timestamp IS NULL OR (d."createdAt", 'd:' || d."id") ${compare} (${cursorAt}::timestamp, ${cursorId}))
+          AND (${cursorAt}::timestamp IS NULL OR (n."createdAt", 'n:' || n."id") ${compare} (${cursorAt}::timestamp, ${cursorId}))
 
         UNION ALL
 
-        SELECT 'a:' || a."id", a."eventType", ''::text,
+        SELECT 'a:' || a."id", 'a:' || a."id", a."createdAt", a."eventType", ''::text,
           trim(concat_ws(' ', p."data"->>'name', p."data"->>'surname')),
           u."data"->'relations'->>('person:' || p."key"), coalesce(p."data"->'phones'->>0, p."data"->>'phone'),
           a."channel", ''::text, 'skipped', a."createdAt", NULL::timestamp, NULL::timestamp,
@@ -139,7 +155,7 @@ export class NotificationDeliveryLogService {
 
         UNION ALL
 
-        SELECT 's:' || j."id", j."eventType", ''::text,
+        SELECT 's:' || j."id", 's:' || j."id", j."createdAt", j."eventType", ''::text,
           coalesce(nullif(trim(concat_ws(' ', p."data"->>'name', p."data"->>'surname')), ''), j."recipientName",
             CASE WHEN j."audience" = 'OWNER' THEN 'Профессионалу' ELSE NULL END),
           u."data"->'relations'->>('person:' || p."key"), coalesce(p."data"->'phones'->>0, p."data"->>'phone', j."personPhone"), ''::text, ''::text,
@@ -156,7 +172,7 @@ export class NotificationDeliveryLogService {
 
         UNION ALL
 
-        SELECT 'o:' || o."noticeId", n."type", n."title", 'Профессионалу', NULL::text, ''::text,
+        SELECT 'o:' || o."noticeId", 'o:' || o."noticeId", o."createdAt", n."type", n."title", 'Профессионалу', NULL::text, ''::text,
           'EMAIL', ''::text, lower(o."status"), o."createdAt", o."nextAttemptAt", o."sentAt",
           NULL::timestamp, NULL::timestamp, CASE WHEN o."status" = 'FAILED' THEN o."updatedAt" ELSE NULL END,
           NULL::text, o."lastError"
@@ -170,39 +186,70 @@ export class NotificationDeliveryLogService {
           ELSE 'unknown' END AS "displayStatus"
         FROM facts
       )
-      SELECT * FROM normalized
-      WHERE (${channel} = '' OR "channel" = ${channel}) AND (${status} = '' OR "displayStatus" = ${status})
+      , page_ids AS (
+        SELECT "id", "createdAt"
+        FROM normalized
+        WHERE (${channel} = '' OR "channel" = ${channel}) AND (${status} = '' OR "displayStatus" = ${status})
         AND (${q} = '' OR strpos(lower(coalesce("recipientName", '')), ${q}) > 0
           OR strpos(lower(coalesce("recipientCode", '')), ${q}) > 0
           OR ("channel" = 'EMAIL' AND strpos(lower(coalesce(address,'')), ${q}) > 0)
           OR strpos(lower("title"), ${q}) > 0 OR "eventType" = ANY(${matchingTypes}::text[])
           OR (length(${searchPhone}) >= 4 AND strpos(regexp_replace(coalesce(phone, ''), '[^0-9]', '', 'g'), ${searchPhone}) > 0))
-      ORDER BY "createdAt" ${direction}, "id" ${direction} LIMIT ${limit + 1}
+        GROUP BY "id", "createdAt"
+        ORDER BY "createdAt" ${direction}, "id" ${direction}
+        LIMIT ${limit + 1}
+      )
+      SELECT p."id", p."createdAt",
+        jsonb_agg(to_jsonb(n) ORDER BY n."attemptCreatedAt", n."attemptId") AS attempts
+      FROM page_ids p
+      JOIN normalized n ON n."id" = p."id" AND n."createdAt" = p."createdAt"
+      GROUP BY p."id", p."createdAt"
+      ORDER BY p."createdAt" ${direction}, p."id" ${direction}
     `;
     const page = rows.slice(0, limit);
     const last = page.at(-1);
     return {
-      items: page.map(row => {
-        const status = deliveryStatus(row.status);
-        // Only owner-scoped actual email or a valid phone, never private push endpoints or Telegram IDs.
-        const address = asText(row.address);
-        const phone = asText(row.phone).replace(/[^0-9]/g, '');
-        const canonicalPhone = phone.length === 10 ? '7' + phone : phone.length === 11 && phone.startsWith('8') ? '7' + phone.slice(1) : phone;
-        const actualPhone = /^\d{10,15}$/.test(canonicalPhone) ? '+' + canonicalPhone : '';
-        const recipientContact = row.channel === 'EMAIL' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)
-          ? address : row.channel === 'SMS' && /^\+?\d{10,15}$/.test(address) ? address : actualPhone;
+      items: page.map(group => {
+        const first=group.attempts[0];
+        const attempts=group.attempts.map(row=>{
+          const status=deliveryStatus(row.status);
+          const address=asText(row.address);
+          const phone=asText(row.phone).replace(/[^0-9]/g, '');
+          const canonicalPhone=phone.length===10 ? '7'+phone : phone.length===11 && phone.startsWith('8') ? '7'+phone.slice(1) : phone;
+          const actualPhone=/^\d{10,15}$/.test(canonicalPhone) ? '+'+canonicalPhone : '';
+          const recipientContact=row.channel==='EMAIL' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)
+            ? address : row.channel==='SMS' && /^\+?\d{10,15}$/.test(address) ? address : actualPhone;
+          return {
+            id:row.attemptId,channel:row.channel,destination:maskedDestination(row.channel,row.address),recipientContact,status,
+            createdAt:utcDate(row.attemptCreatedAt),scheduledAt:utcDate(row.scheduledAt),sentAt:utcDate(row.sentAt),
+            deliveredAt:utcDate(row.deliveredAt),readAt:utcDate(row.readAt),failedAt:utcDate(row.failedAt),
+            reason:deliveryReason(row.reasonCode || row.rawError,row.rawError,status),
+          };
+        });
+        // In-app delivery records are independent of external channels. They must not
+        // conceal a mail/push/Telegram failure in the overall delivery state.
+        const external=attempts.filter(a=>a.channel && a.channel!=='IN_APP');
+        const relevant=external.length ? external : attempts;
+        const statuses=[...new Set(relevant.map(a=>a.status))];
+        const status=statuses.length===1 ? statuses[0]
+          : statuses.every(x=>['read','delivered'].includes(x)) ? 'delivered'
+          : statuses.every(x=>['read','delivered','sent'].includes(x)) ? 'sent' : 'mixed';
+        const statusAt=latestDate(relevant.map(a=>a.status==='read'?a.readAt:a.status==='delivered'?a.deliveredAt:a.status==='sent'?a.sentAt:a.status==='failed'?a.failedAt:a.status==='pending'?a.scheduledAt||a.createdAt:a.createdAt));
+        const preferred=attempts.find(a=>a.channel==='EMAIL' && a.recipientContact.includes('@')) || relevant[0] || attempts[0];
+        const reasons=[...new Set(attempts.map(a=>a.reason).filter(Boolean))];
         return {
-          id: row.id, eventType: row.eventType, eventLabel: EVENT_LABEL.get(row.eventType) || row.eventType,
-          title: row.title || EVENT_LABEL.get(row.eventType) || 'Сервисное уведомление',
-          recipientName: row.recipientName || (row.phone ? maskedDestination('PHONE', row.phone) : ''),
-          recipientPhone: row.phone ? maskedDestination('PHONE', row.phone) : '',
-          recipientResolved: Boolean(row.recipientName?.trim()),
-          recipientCode: row.recipientCode && row.recipientCode !== '0000' ? row.recipientCode : '',
-          recipientContact,
-          channel: row.channel, destination: maskedDestination(row.channel, row.address), status,
-          createdAt: row.createdAt, scheduledAt: row.scheduledAt, sentAt: row.sentAt, deliveredAt: row.deliveredAt,
-          readAt: row.readAt, failedAt: row.failedAt,
-          reason: deliveryReason(row.reasonCode || row.rawError, row.rawError, status),
+          id:group.id,eventType:first.eventType,eventLabel:EVENT_LABEL.get(first.eventType)||first.eventType,
+          title:first.title || EVENT_LABEL.get(first.eventType) || 'Сервисное уведомление',
+          recipientName:first.recipientName || (first.phone ? maskedDestination('PHONE',first.phone) : ''),
+          recipientPhone:first.phone ? maskedDestination('PHONE',first.phone) : '',
+          recipientResolved:Boolean(first.recipientName?.trim()),
+          recipientCode:first.recipientCode && first.recipientCode!=='0000' ? first.recipientCode : '',
+          recipientContact:preferred.recipientContact,
+          channel:preferred.channel,channels:[...new Set(attempts.map(a=>a.channel).filter(Boolean))],
+          destination:preferred.destination,status,statusAt,createdAt:group.createdAt,
+          scheduledAt:latestDate(relevant.map(a=>a.scheduledAt)),sentAt:latestDate(relevant.map(a=>a.sentAt)),
+          deliveredAt:latestDate(relevant.map(a=>a.deliveredAt)),readAt:latestDate(relevant.map(a=>a.readAt)),
+          failedAt:latestDate(relevant.map(a=>a.failedAt)),reason:reasons.join('; '),deliveries:attempts,
         };
       }),
       nextCursor: rows.length > limit && last ? encodeDeliveryCursor(last.createdAt, last.id) : null,
