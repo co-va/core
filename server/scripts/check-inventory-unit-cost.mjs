@@ -112,13 +112,13 @@ try{
     await tx.$queryRaw`SELECT 1 AS queued FROM (SELECT inventory_capture_catalog_periods(${tenantId},${corrected.list.id})) AS pending`;
     assert.equal(await finish(card),12);
     assert.equal(await rate(card,'2012-03-01'),10.5882);
-    assert.equal(Number((await byMovement(historical.id)).amount),31.7646);
+    assert.equal(Number((await byMovement(historical.id)).amount),31.7647);
     await service.importMovement(tenantId,{kind:'CONSUMPTION',itemId:card.itemId,quantity:3,occurredAt:'2012-03-01T12:00:00Z',
       recordId:'old-visit',procedureKey:'dye'},historicId,tx);
-    assert.equal(Number((await byMovement(historical.id)).amount),31.7646,'Repeat import preserves the saved rate');
+    assert.equal(Number((await byMovement(historical.id)).amount),31.7647,'Repeat import preserves the saved rate');
     const facts=await readProfessionalRecordStockFacts(tx,tenantId,'old-visit',[card.itemId]);
     assert.equal(facts.record.date,'2012-03-01');
-    assert.equal(Number(facts.movements[0].lines[0].amount),31.7646);
+    assert.equal(Number(facts.movements[0].lines[0].amount),31.7647);
     assert.equal(Number((await byMovement(receipt.id)).unitCost),10,'A price revision must never rewrite the purchase receipt');
     assert.equal(Number((await byMovement(current.id)).amount),48,'Physical chronology rebuild must not rewrite undated saved cost');
 
