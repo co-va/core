@@ -452,14 +452,12 @@ export class DepositService {
   private async fundingOperation(tx: Prisma.TransactionClient, tenantId: string, depositId: string, operationId: string) {
     const operation = await tx.financeOperation.findUnique({
       where: { tenantId_operationId: { tenantId, operationId } },
-      include: { ledgerEntries: true },
     });
-    if (!operation || operation.kind !== 'deposit-funding' || operation.sourceType !== 'deposit' || operation.sourceId !== depositId) {
+    if (!operation) return null;
+    if (operation.kind !== 'deposit-funding' || operation.sourceType !== 'deposit' || operation.sourceId !== depositId || operation.status !== 'completed') {
       throw new NotFoundException('Внесение не найдено');
     }
-    if (text(objectValue(objectValue(operation.data).receiptCredit).recordId)) {
-      throw new BadRequestException('Измените перенесённую предоплату через исходный платёж записи');
-    }
+    // The transferred receipt is this funding operation; receiptCredit records provenance, not another payment.
     return operation;
   }
 
@@ -491,6 +489,7 @@ export class DepositService {
       }) as DepositRow | null;
       if (!row) throw new NotFoundException('Депозит не найден');
       const operation = await this.fundingOperation(tx, tenantId, id, text(operationId));
+      if (!operation) throw new NotFoundException('Внесение не найдено');
       const previous = objectValue(operation.data);
       const previousAmount = money(previous.amount ?? previous.total);
       const funding = await planProfessionalDepositFunding('correct', row, { contribution:nextAmount, previous:previousAmount });
@@ -504,6 +503,7 @@ export class DepositService {
           data: {
             ...clone(previous), amount: nextAmount, total: nextAmount,
             walletId: nextWalletId, walletName: nextWalletName,
+            ...(Array.isArray(previous.allocations) ? { allocations: [{ walletId: nextWalletId, walletName: nextWalletName, amount: nextAmount }] } : {}),
           } as Prisma.InputJsonValue,
         },
       });
@@ -538,6 +538,7 @@ export class DepositService {
       }) as DepositRow | null;
       if (!row) throw new NotFoundException('Депозит не найден');
       const operation = await this.fundingOperation(tx, tenantId, id, text(operationId));
+      if (!operation) return; // A confirmed retry must not subtract again.
       const fundingCount = await tx.financeOperation.count({
         where: { tenantId, kind: 'deposit-funding', sourceType: 'deposit', sourceId: id, status: 'completed' },
       });
@@ -596,16 +597,6 @@ export class DepositService {
     });
     if (!row) return;
 
-    const funding = await tx.financeOperation.findMany({
-      where: { tenantId, sourceType: 'deposit', sourceId: id, kind: 'deposit-funding' },
-      select: { data: true,linkedRecordId:true },
-    });
-    for(const entry of funding){
-      const recordId=text(objectValue(objectValue(entry.data).receiptCredit).recordId);
-      if(!recordId)continue;
-      const original=await tx.record.findUnique({where:{tenantId_recordId:{tenantId,recordId}},select:{id:true}});
-      if(original||text(entry.linkedRecordId))throw new BadRequestException('Сначала отмените перенос предоплаты в исходной записи');
-    }
     const operations = await tx.financeOperation.findMany({
       where: { tenantId, kind: { in: ['payment', 'refund'] } },
       orderBy: [{ occurredAt: 'asc' }, { createdAt: 'asc' }],

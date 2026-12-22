@@ -344,30 +344,82 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
   // payment of the deleted visit. Use the existing capability fixture for
   // this storage path (actual authorization is covered separately).
   const creditOwner=await seed('credit-owner'),creditProgram='credit-program';
-  await db.loyaltyDepositProgram.create({data:{tenantId,programId:creditProgram,data:{id:creditProgram,name:'Credit program',status:'active',amountMode:'fixed',amount:75000,benefitType:'none'}}});
+  await db.loyaltyDepositProgram.create({data:{tenantId,programId:creditProgram,data:{id:creditProgram,name:'Credit program',status:'active',showToAll:true,amountMode:'fixed',amount:75000,benefitType:'none'}}});
   const oldCapability=access.resolveCapability.bind(access);
   access.resolveCapability=async(t,key)=>['loyalty.deposit.access','loyalty.personal_account.access'].includes(key)?{enabled:true}:oldCapability(t,key);
   const creditRow=await create(creditOwner.person);
-  const firstCredit=await pay(creditRow,{paymentTiming:'prepayment',serviceAmount:2000,allocations:[{walletId:'cash',walletName:'Касса',amount:2000}]});
+  const firstCredit=await pay(creditRow,{paymentTiming:'prepayment',serviceAmount:2000,occurredAt:'2026-12-09T18:40:00Z',allocations:[{walletId:'cash',walletName:'Касса',amount:2000}]});
   const creditAck=await request('POST','/finance/payment-credits/'+firstCredit.operationId,{requestId:randomUUID(),destination:'program:deposit:'+creditProgram});assert.equal(creditAck.amount,2000);
   const secondCredit=await pay(creditRow,{paymentTiming:'prepayment',serviceAmount:1000,allocations:[{walletId:'card',walletName:'Карта',amount:1000}]});
   const secondAck=await request('POST','/finance/payment-credits/'+secondCredit.operationId,{requestId:randomUUID(),destination:'personal-account'});assert.equal(secondAck.amount,1000);
   access.resolveCapability=oldCapability;
   const creditOps=await db.financeOperation.findMany({where:{tenantId,operationId:{in:[firstCredit.operationId,secondCredit.operationId]}},include:{ledgerEntries:true},orderBy:{operationId:'asc'}});
   const creditDeposit=creditOps.find(op=>op.kind==='deposit-funding');assert.ok(creditDeposit);
-  await request('DELETE','/loyalty/deposits/'+creditDeposit.sourceId,undefined,ownerToken,400);
+  const creditDepositPath='/loyalty/deposits/'+creditDeposit.sourceId;
+  const normalFund=await request('POST',creditDepositPath+'/fund',{amount:33000,walletId:'card',walletName:'Карта',occurredAt:'2026-12-19T12:00:00Z'});
+  assert.equal(normalFund.fundedAmount,35000);assert.equal(normalFund.balance,35000);
+  assert.equal(Number(normalFund.terms.amount)-normalFund.fundedAmount,40000);
+  const normalId=normalFund.history.find(h=>h.kind==='deposit-funding'&&h.amount===33000).operationId;
+  const normalFact=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:normalId}},include:{ledgerEntries:true}});
   const creditDeleted=await deleteRecord(creditRow,null,{person:creditOwner});
   assert.ok(creditDeleted.affectedDepositIds.includes(creditDeposit.sourceId));
   const detached=await db.financeOperation.findMany({where:{tenantId,operationId:{in:[firstCredit.operationId,secondCredit.operationId]}},include:{ledgerEntries:true},orderBy:{operationId:'asc'}});
   assert.deepEqual(detached.map(op=>[op.operationId,op.kind,op.sourceType,op.sourceId,op.data,op.ledgerEntries]),creditOps.map(op=>[op.operationId,op.kind,op.sourceType,op.sourceId,op.data,op.ledgerEntries]));
   assert.ok(detached.every(op=>op.linkedRecordId===''));
-  assert.equal((await getDeposit(creditOwner.person,creditDeposit.sourceId)).balance,2000);
+  assert.equal((await getDeposit(creditOwner.person,creditDeposit.sourceId)).balance,35000);
   assert.equal((await request('GET',paPath(creditOwner.person))).balance,1000);
-  await request('DELETE','/loyalty/deposits/'+creditDeposit.sourceId);
+  // Reproduce the reported action from the deposit history, after the source visit was deleted.
+  const creditFundingPath=creditDepositPath+'/funding/'+firstCredit.operationId;
+  await request('DELETE','/loyalty/deposits/'+untouchedDeposit.depositId+'/funding/'+firstCredit.operationId,undefined,ownerToken,404);
+  const removedCredit=await request('DELETE',creditFundingPath);
+  assert.equal(removedCredit.depositId,creditDeposit.sourceId);assert.equal(removedCredit.fundedAmount,33000);
+  assert.equal(removedCredit.balance,33000);assert.equal(Number(removedCredit.terms.amount)-removedCredit.fundedAmount,42000);
+  assert.ok(!removedCredit.history.some(h=>h.operationId===firstCredit.operationId));
+  assert.equal(await db.financeOperation.count({where:{tenantId,operationId:firstCredit.operationId}}),0);
+  assert.equal(await db.financeLedgerEntry.count({where:{tenantId,financeOperationId:creditDeposit.id}}),0);
+  assert.deepEqual(await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:normalId}},include:{ledgerEntries:true}}),normalFact);
+  assert.equal((await userDeposit(creditOwner,creditDeposit.sourceId)).balance,33000);
+  assert.equal((await request('GET',paPath(creditOwner.person))).balance,1000);
+  assert.equal(await db.record.count({where:{tenantId,recordId:creditRow.id}}),0);
+  assert.deepEqual(await request('DELETE',creditFundingPath),removedCredit);
+  await unaffected();
+  console.log('PASS actual deposit history: transferred 2000 + direct 33000 → delete transferred receipt after source visit removal → 33000 balance, 42000 due, one remaining exact ledger and User history, idempotent retry');
+  await request('DELETE',creditDepositPath);
   assert.equal(await db.loyaltyDepositInstance.count({where:{tenantId,depositId:creditDeposit.sourceId}}),0);
   await request('POST',paPath(creditOwner.person)+'/withdraw',{amount:1000,walletId:'card',walletName:'Карта',occurredAt:now()});
   assert.equal((await request('GET',paPath(creditOwner.person))).balance,0);
   console.log('PASS: actual prepayment receipt reassigned to deposit and PA → visit delete keeps original incoming ledger and detaches live link → independent explicit card delete/PA withdrawal');
+  // The same explicit correction/delete actions must work while the original visit still exists.
+  const liveCreditOwner=await seed('live-credit-owner'),liveCreditRow=await create(liveCreditOwner.person);
+  access.resolveCapability=async(t,key)=>['loyalty.deposit.access','loyalty.personal_account.access'].includes(key)?{enabled:true}:oldCapability(t,key);
+  const liveCredit=await pay(liveCreditRow,{paymentTiming:'prepayment',serviceAmount:2000,allocations:[{walletId:'cash',walletName:'Касса',amount:1200},{walletId:'card',walletName:'Карта',amount:800}]});
+  await request('POST','/finance/payment-credits/'+liveCredit.operationId,{requestId:randomUUID(),destination:'program:deposit:'+programId});
+  const liveOp=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:liveCredit.operationId}},include:{ledgerEntries:true}});
+  const livePath='/loyalty/deposits/'+liveOp.sourceId;
+  await request('POST',livePath+'/fund',{amount:33000,walletId:'cash',walletName:'Касса',occurredAt:now()});
+  const priorLiveRecord=await db.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:liveCreditRow.id}}}),priorLiveFacts=await facts(liveCreditRow);
+  const creditCorrection=await request('PUT',livePath+'/funding/'+liveCredit.operationId,{amount:2500,walletId:'card',walletName:'Карта',occurredAt:now()});
+  assert.equal(creditCorrection.balance,35500);assert.equal(creditCorrection.fundedAmount,35500);
+  const correctedOp=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:liveCredit.operationId}},include:{ledgerEntries:true}});
+  assert.deepEqual(correctedOp.data.allocations,[{walletId:'card',walletName:'Карта',amount:2500}]);
+  assert.equal(correctedOp.data.receiptCredit.recordId,liveCreditRow.id);assert.equal(correctedOp.ledgerEntries.length,1);assert.equal(Number(correctedOp.ledgerEntries[0].amount),2500);
+  assert.equal((await request('DELETE',livePath+'/funding/'+liveCredit.operationId)).balance,33000);
+  assert.deepEqual(await db.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:liveCreditRow.id}}}),priorLiveRecord);
+  assert.deepEqual(await facts(liveCreditRow),priorLiveFacts);
+  // Whole card deletion is its own explicit command, not the source visit's deletion.
+  const cardCreditOwner=await seed('card-credit-owner'),cardCreditRow=await create(cardCreditOwner.person);
+  const cardCredit=await pay(cardCreditRow,{paymentTiming:'prepayment',serviceAmount:2000,allocations:[{walletId:'cash',walletName:'Касса',amount:2000}]});
+  await request('POST','/finance/payment-credits/'+cardCredit.operationId,{requestId:randomUUID(),destination:'program:deposit:'+creditProgram});
+  access.resolveCapability=oldCapability;
+  const cardCreditOp=await db.financeOperation.findUnique({where:{tenantId_operationId:{tenantId,operationId:cardCredit.operationId}}});
+  const cardRecordBefore=await db.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:cardCreditRow.id}}});
+  await request('DELETE','/loyalty/deposits/'+cardCreditOp.sourceId);
+  assert.equal(await db.financeOperation.count({where:{tenantId,operationId:cardCredit.operationId}}),0);
+  assert.equal(await db.financeLedgerEntry.count({where:{tenantId,financeOperationId:cardCreditOp.id}}),0);
+  assert.deepEqual(await db.record.findUnique({where:{tenantId_recordId:{tenantId,recordId:cardCreditRow.id}}}),cardRecordBefore);
+  assert.ok((await accountRecords(cardCreditOwner)).some(row=>row.id===cardCreditRow.id));
+  await unaffected();
+  console.log('PASS transferred split-wallet funding correction/deletion and whole deposit card deletion with source visit intact, no second payment or foreign changes');
   // Closed because it was completely spent is reversible; expired historical
   // allocation never invents a physical current balance.
   const closedOwner=await seed('closed-by-spend'),expiredOwner=await seed('expired-owner'),terminatedOwner=await seed('terminated-owner');
