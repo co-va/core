@@ -376,7 +376,7 @@ export class NotificationService {
   private async queueDelivery(tenantId: string, notificationId: string, channel: string, recipientKey: string) {
     const recipient = text(recipientKey);
     if (!recipient) return false;
-    const inserted=await this.prisma.$executeRaw`
+    await this.prisma.$executeRaw`
       INSERT INTO "NotificationDelivery" (
         "id", "tenantId", "notificationId", "channel", "recipientKey", "status", "createdAt", "error"
       ) VALUES (
@@ -384,7 +384,7 @@ export class NotificationService {
       )
       ON CONFLICT ("notificationId", "channel", "recipientKey") DO NOTHING
     `;
-    return inserted===1;
+    return true;
   }
 
   private async recordSkippedChannel(tenantId: string, notificationId: string, channel: string, reason: string) {

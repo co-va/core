@@ -228,6 +228,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     const matched=await notifications.accountIdentity(tid,accountId);
     assert.equal(matched.personKey,'profile-link-a');assert.equal(matched.uei,'E001');assert.equal(matched.telegramId,'1234002');
     assert.equal(await notifications.resolveEventAccount(tid,{key:duplicateKey,phones:[oldPhone],accounts:[]}), '');
+    await db.record.create({data:{tenantId:tid,recordId:'exact-record',data:{id:'exact-record',person:{key:'profile-link-a',accounts:[accountId]}}}});
     const exact1=await notifications.createInAppForAccount(tid,accountId,{type:'booking.reminder',purpose:'SERVICE',uei:'F001',
       title:'Exact private reminder',entityType:'record',entityId:'exact-record'});
     assert.equal(exact1.uei,'E001');
@@ -248,6 +249,9 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     assert.deepEqual(await notifications.emailDeliveryEligibility(tid,exact1.id,rightMail),{allowed:true,reason:''});
     assert.deepEqual(await notifications.telegramDeliveryEligibility(tid,exact1.id,wrongChat),{allowed:false,reason:'RECIPIENT_CHANGED'});
     assert.deepEqual(await notifications.telegramDeliveryEligibility(tid,exact1.id,rightChat),{allowed:true,reason:''});
+    await db.record.delete({where:{tenantId_recordId:{tenantId:tid,recordId:'exact-record'}}});
+    assert.deepEqual(await notifications.emailDeliveryEligibility(tid,exact1.id,rightMail),{allowed:false,reason:'SOURCE_DELETED'});
+    assert.deepEqual(await notifications.telegramDeliveryEligibility(tid,exact1.id,rightChat),{allowed:false,reason:'SOURCE_DELETED'});
     const inspected=await deliveryLog.list(tid,platform.id,{q:'Exact private reminder'});
     assert.equal(inspected.items[0].recipientName,'Independent profile-link-a');
 
