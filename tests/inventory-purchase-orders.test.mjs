@@ -23,7 +23,8 @@ assert.match(service, /allowPurchaseOrderReceipt:\s*true/);
 assert.match(service, /!options\.allowPurchaseOrderReceipt/);
 assert.match(finance, /source: \{ type: 'inventory-purchase-order', id: orderId \}/);
 assert.match(finance, /systemKey: 'MATERIALS'/);
-assert.match(finance, /'inventory-purchase-order'\) throw new BadRequestException/);
+assert.match(finance, /if\s*\(\s*original\.sourceType\s*===\s*'inventory-purchase-order'\s*\)\s*throw new BadRequestException/);
+assert.match(finance, /if\s*\(\s*current\.sourceType\s*===\s*'inventory-purchase-order'\s*\)\s*throw new BadRequestException/);
 
 const start=service.indexOf('  private async planPurchaseOrderStorageRows(');
 const end=service.indexOf('  // An accepted purchase',start);
