@@ -129,6 +129,15 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
     assert.equal(group.items[0].deliveries.find(d=>d.status==='failed').failedAt,time.toISOString());
     assert.equal(group.items[0].deliveries.find(d=>d.channel==='IN_APP').status,'delivered');
     assert.doesNotMatch(JSON.stringify(group),/secret|push\\.invalid/);
+    // Free search addresses the notification as a whole; channel/status still
+    // must describe the same delivery fact, not different channels.
+    const emailSearchPushFailed=await (await fetch(url+'?q='+encodeURIComponent('daria@')+'&channel=PUSH&status=failed',{headers})).json();
+    assert.deepEqual(emailSearchPushFailed.items.map(row=>row.id),['n:'+own.notificationId]);
+    assert.equal(emailSearchPushFailed.items[0].deliveries.length,4);
+    const unrelatedSearchPushFailed=await (await fetch(url+'?q='+encodeURIComponent('unrelated@')+'&channel=PUSH&status=failed',{headers})).json();
+    assert.deepEqual(unrelatedSearchPushFailed.items,[]);
+    const emailSearchWrongCombination=await (await fetch(url+'?q='+encodeURIComponent('daria@')+'&channel=EMAIL&status=failed',{headers})).json();
+    assert.deepEqual(emailSearchWrongCombination.items,[]);
     const wrongCombination=await (await fetch(url+'?channel=EMAIL&status=failed',{headers})).json();
     assert.equal(wrongCombination.items.length,0);
     // Identical title, recipient and timestamp do not imply the same notification.
