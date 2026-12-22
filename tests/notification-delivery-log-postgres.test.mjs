@@ -39,8 +39,8 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
       await db.membership.create({data:{tenantId:t.id,platformAccountId:account.id,role:'OWNER'}});
       await db.person.create({data:{tenantId:t.id,key:'client',data:{name:label,phones:['+7 (999) 555-01-01','8 (999) 555-01-02']}}});
       const n = randomUUID();
-      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title") VALUES
-        (${n},${t.id},'79995550102','booking.reminder','SERVICE','Напоминание о записи')`;
+      await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title","createdAt") VALUES
+        (${n},${t.id},'79995550102','booking.reminder','SERVICE','Напоминание о записи',${time})`;
       await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","sentAt","deliveredAt","error") VALUES
         (${randomUUID()},${t.id},${n},${channel},${address},${status},${time},${time},NULL,'')`;
       return {id:t.id, accountId:account.id, notificationId:n};
@@ -113,6 +113,34 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
     const email = await (await fetch(url+'?q='+encodeURIComponent('daria@'),{headers})).json();
     assert.equal(email.items.length,1);
     assert.equal(email.items[0].recipientContact,'daria@example.invalid');
+    assert.equal(email.items[0].id,'n:'+own.notificationId);
+    assert.deepEqual(new Set(email.items[0].channels),new Set(['PUSH','EMAIL']));
+    assert.equal(email.items[0].deliveries.length,2);
+    // Same notification, several distinct delivery facts, including another push endpoint.
+    await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","failedAt","error") VALUES
+      (${randomUUID()},${own.id},${own.notificationId},'PUSH','https://push.invalid/secret-2','failed',${time},${time},'raw secret')`;
+    await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","deliveredAt","error") VALUES
+      (${randomUUID()},${own.id},${own.notificationId},'IN_APP','79995550102','delivered',${time},${time},'')`;
+    const group = await (await fetch(url+'?channel=PUSH&status=failed',{headers})).json();
+    assert.equal(group.items.length,1);
+    assert.equal(group.items[0].id,'n:'+own.notificationId);
+    assert.equal(group.items[0].status,'mixed');
+    assert.equal(group.items[0].deliveries.length,4);
+    assert.equal(group.items[0].deliveries.find(d=>d.status==='failed').failedAt,time.toISOString());
+    assert.equal(group.items[0].deliveries.find(d=>d.channel==='IN_APP').status,'delivered');
+    assert.doesNotMatch(JSON.stringify(group),/secret|push\\.invalid/);
+    const wrongCombination=await (await fetch(url+'?channel=EMAIL&status=failed',{headers})).json();
+    assert.equal(wrongCombination.items.length,0);
+    // Identical title, recipient and timestamp do not imply the same notification.
+    const distinct=randomUUID();
+    await db.$executeRaw`INSERT INTO "Notification" ("id","tenantId","personPhone","type","purpose","title","createdAt") VALUES
+      (${distinct},${own.id},'79995550102','booking.reminder','SERVICE','Напоминание о записи',${time})`;
+    await db.$executeRaw`INSERT INTO "NotificationDelivery" ("id","tenantId","notificationId","channel","recipientKey","status","createdAt","sentAt","error") VALUES
+      (${randomUUID()},${own.id},${distinct},'PUSH','https://push.invalid/secret-3','sent',${time},${time},'')`;
+    const firstGroup=await (await fetch(url+'?q='+encodeURIComponent('Вера')+'&channel=PUSH&limit=1',{headers})).json();
+    const nextGroup=await (await fetch(url+'?q='+encodeURIComponent('Вера')+'&channel=PUSH&limit=1&cursor='+firstGroup.nextCursor,{headers})).json();
+    assert.deepEqual(new Set([firstGroup.items[0].id,nextGroup.items[0].id]),new Set(['n:'+own.notificationId,'n:'+distinct]));
+    assert.equal(nextGroup.nextCursor,null);
     assert.doesNotMatch(JSON.stringify(email),/unrelated|secret/);
     const nonexistent = await fetch(url+'?cursor=garbage',{headers});
     assert.equal(nonexistent.status,400);
