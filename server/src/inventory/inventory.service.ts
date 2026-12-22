@@ -2572,7 +2572,7 @@ export class InventoryService {
       if(original.sourceType==='inventory-purchase-order-cancelled')throw new BadRequestException('Этот приход уже отменён.');
       if (original.kind === 'CORRECTION' || original.sourceType === 'inventory-correction')
         throw new BadRequestException('Исправляйте исходное движение.');
-      if (original.sourceType === 'inventory-count' || original.lines.some(row => row.expectedQuantity != null && row.actualQuantity != null))
+      if (original.sourceType === 'inventory-count' || original.lines.some((row: AnyRecord) => row.expectedQuantity != null && row.actualQuantity != null))
         throw new BadRequestException('Физическую инвентаризацию корректируйте новой инвентаризацией.');
       // The requested quantities describe the full corrected original, not another delta.
       // Keep every historical correction as a fact, including old explicitly nested corrections.
