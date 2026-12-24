@@ -4,7 +4,7 @@ BEGIN;
 -- Repair ONLY pre-ownership native direct history with temporal audit proof.
 -- One temporal phone proof for direct messages and service notices.
 CREATE OR REPLACE FUNCTION historical_primary_account_id(p_phone TEXT,p_created TIMESTAMP)
-RETURNS TEXT STABLE LANGUAGE plpgsql AS $
+RETURNS TEXT STABLE LANGUAGE plpgsql AS $$
 DECLARE owner_id TEXT;
 BEGIN
   IF p_phone IS NULL OR p_phone='' THEN RETURN NULL; END IF;
@@ -30,7 +30,7 @@ BEGIN
       ELSE regexp_replace(a."phone",'[^0-9]','','g') END=p_phone;
   RETURN owner_id;
 END;
-$;
+$$;
 
 CREATE OR REPLACE FUNCTION communication_legacy_account_id(p_tenant TEXT,p_phone TEXT,p_uei TEXT,p_created TIMESTAMP)
 RETURNS TEXT STABLE LANGUAGE plpgsql AS $$
