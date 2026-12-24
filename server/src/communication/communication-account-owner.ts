@@ -28,7 +28,7 @@ function text(value:unknown){return String(value??'').trim();}
 function objectValue(value:unknown):Record<string,unknown>{return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};}
 function canonicalPhone(value:unknown){const digits=text(value).replace(/\D/g,'');if(digits.length===10)return '7'+digits;if(digits.length===11&&digits.startsWith('8'))return '7'+digits.slice(1);return digits;}
 export async function resolveDirectAccount(prisma:PrismaService,businessState:BusinessStateService,tenantId:string,phoneValue:unknown,ueiValue:unknown) {
-    const phone=canonicalPhone(phoneValue),uei=text(ueiValue);
+    const phone=canonicalPhone(phoneValue),uei=text(ueiValue)==='0000'?'':text(ueiValue);
     const ids=await businessState.accountIdsForIdentity(tenantId,uei?'':phone,uei);
     if(ids.length) {
       const active=await prisma.account.findMany({where:{id:{in:ids}}});
@@ -40,12 +40,16 @@ export async function resolveDirectAccount(prisma:PrismaService,businessState:Bu
           if(identity?.uei===uei)exact.push(row.id);
         }
         if(exact.length) {
-          const matched=valid.find(row=>exact.includes(row.id)&&canonicalPhone(row.phone)===phone);
-          return matched?.id||exact.sort()[0];
+          const matched=valid.filter(row=>exact.includes(row.id)&&canonicalPhone(row.phone)===phone);
+          if(matched.length===1)return matched[0].id;
+          if(!phone&&exact.length===1)return exact[0];
+          if(phone&&matched.length===0)throw new BadRequestException('Номер не соответствует выбранному аккаунту контакта');
+          throw new BadRequestException('Выберите конкретный аккаунт контакта');
         }
         throw new BadRequestException('Связь клиента с диалогом изменена');
       }
-      if(valid.length===1 && canonicalPhone(valid[0].phone)===phone)return valid[0].id;
+      const matched=valid.filter(row=>canonicalPhone(row.phone)===phone);
+      if(matched.length===1)return matched[0].id;
       throw new BadRequestException('Контакт связан с другим аккаунтом или неоднозначен');
     }
     if(uei||!phone)return '';
@@ -65,10 +69,6 @@ export async function verifiedDirectEmailOwner(prisma:PrismaService,businessStat
   if(rows.length!==1)return '';
   const selected=await resolveDirectAccount(prisma,businessState,tenantId,phone,uei);
   if(selected===rows[0].id)return selected;
-  if(selected&&text(uei)) {
-    const identity=await businessState.bookingIdentityForAccount(tenantId,rows[0].id);
-    if(identity?.uei===text(uei)&&identity.accountIds.includes(selected))return rows[0].id;
-  }
   return '';
 }
 

@@ -42,6 +42,14 @@ export class CommunicationDispatchService {
   async resolveChannel(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; channel?: unknown }) {
     const requested = messengerChannel(input?.channel);
     const externalThreadId = text(input?.phone)||text(input?.uei) ? '' : text(input?.externalThreadId);
+    // An explicit native send must retain the exact recipient error. The
+    // channel-picker hides ambiguous options, but a send must not silently
+    // turn ambiguous Professional contact membership into a missing channel.
+    if(requested==='CHAT') {
+      const account=await this.communications.resolveDirectAccount(tenantId,input?.phone,input?.uei);
+      if(!account)throw new NotFoundException('Канал CHAT у человека недоступен');
+      return requested;
+    }
     const available = await this.availableChannels(tenantId, input || {});
     if (requested) {
       if (!available.includes(requested)) throw new NotFoundException(`Канал ${requested} у человека недоступен`);

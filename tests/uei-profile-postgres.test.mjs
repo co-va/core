@@ -440,8 +440,8 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     assert.deepEqual(new Set((await ownRead.json()).map(row=>row.id)),new Set([aMessage.id,legacyMessageId]));
     assert.ok((await audit(aMessage.id)).readAt);
     const ownerList=await request(headers,route);assert.ok((await ownerList.json()).some(row=>row.id===aConversation));
-    // Explicit intentional UEI membership and ordinary groups are still
-    // authoritative. They are not inferred from a shared phone.
+    // Explicit UEI membership links Professional contact records, not distinct
+    // Account identities. Ordinary groups retain their intentional membership.
     const sharedTenant=await db.tenant.create({data:{name:'Isolated explicit shared identity dialog'}});
     tenants.push(sharedTenant.id);const sharedTid=sharedTenant.id;
     for(const [key,id,label,phone] of [['shared-A',accountId,'A',nextPhone],['shared-B',otherId,'B',oldPhone]])
@@ -455,10 +455,15 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     const sharedA=await request(headers,'/account/contacts/'+sharedTid+'/messenger/direct','POST',{});assert.equal(sharedA.status,201);
     const sharedId=(await sharedA.json()).id;
     const sharedB=await request(otherHeaders,sharedRoute);assert.equal(sharedB.status,200);
-    assert.deepEqual((await sharedB.json()).map(row=>row.id),[sharedId]);
-    const sharedNotice=await messenger.sendToConversation(sharedTid,sharedId,'professional',{}, {body:'Explicit shared member notice'});
-    const sharedRead=await request(otherHeaders,sharedRoute+'/'+sharedId+'/messages');assert.equal(sharedRead.status,200);
-    assert.ok((await sharedRead.json()).some(row=>row.id===sharedNotice.id));
+    assert.ok(!(await sharedB.json()).some(row=>row.id===sharedId));
+    const separateB=await request(otherHeaders,'/account/contacts/'+sharedTid+'/messenger/direct','POST',{});assert.equal(separateB.status,201);
+    const separateId=(await separateB.json()).id;assert.notEqual(separateId,sharedId);
+    const sharedNotice=await messenger.sendToConversation(sharedTid,sharedId,'professional',{}, {body:'Private direct notice for Account A'});
+    const sharedRead=await request(otherHeaders,sharedRoute+'/'+sharedId+'/messages');assert.equal(sharedRead.status,403);
+    const sharedOwnRead=await request(headers,sharedRoute+'/'+sharedId+'/messages');assert.equal(sharedOwnRead.status,200);
+    assert.ok((await sharedOwnRead.json()).some(row=>row.id===sharedNotice.id));
+    const separateRead=await request(otherHeaders,sharedRoute+'/'+separateId+'/messages');assert.equal(separateRead.status,200);
+    assert.ok(!(await separateRead.json()).some(row=>row.id===sharedNotice.id));
     const ordinaryGroup=await messenger.createGroup(sharedTid,'Existing ordinary group',[{uei:sharedUEI,display:'Member'}]);
     const groupMessage=await messenger.sendToConversation(sharedTid,ordinaryGroup.id,'professional',{}, {body:'Existing ordinary group message'});
     const groupList=await request(otherHeaders,sharedRoute+'/'+ordinaryGroup.id+'/messages');assert.equal(groupList.status,200);

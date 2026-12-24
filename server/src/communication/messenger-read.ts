@@ -19,7 +19,10 @@ async function markDirectRead(prisma:PrismaService,tenantId:string,scope:Prisma.
 }
 
 export async function markMessengerConversationRead(prisma:PrismaService,tenantId:string,conversationId:string,direction:MessengerUnreadDirection,accountId?:string){
-  const read=await markDirectRead(prisma,tenantId,Prisma.sql`m."conversationId"=${conversationId}`,direction,accountId);
+  const read=await markDirectRead(prisma,tenantId,Prisma.sql`m."conversationId"=${conversationId}
+    AND EXISTS(SELECT 1 FROM "MessengerConversation" c WHERE c.id=m."conversationId" AND c."tenantId"=m."tenantId"
+      AND (c."type"<>'DIRECT' OR (c."accountId" IS NOT NULL AND m."accountId"=c."accountId" AND m."recipientResolved"
+        AND (${!accountId} OR c."accountId"=${accountId||''}))))`,direction,accountId);
   return {readCount:read.length};
 }
 
