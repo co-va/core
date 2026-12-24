@@ -8,12 +8,15 @@ import { LoyaltyModule } from '../loyalty/loyalty.module';
 import { PrismaService } from '../prisma.service';
 import { RecordModule } from '../record/record.module';
 import { TenantDocumentArchiveModule } from '../tenant-document-archive/tenant-document-archive.module';
+import { CommunicationModule } from '../communication/communication.module';
+import { SaasAccessModule } from '../saas-access/saas-access.module';
+import { AccountMessengerController } from './account-messenger.controller';
 import { AccountContactsController } from './account-contacts.controller';
 import { AccountContactsService } from './account-contacts.service';
 
 @Module({
-  imports: [AuthModule, EmailVerificationModule, LoyaltyModule, RecordModule, TenantDocumentArchiveModule, NotificationModule],
-  controllers: [AccountContactsController],
+  imports: [AuthModule, EmailVerificationModule, LoyaltyModule, RecordModule, TenantDocumentArchiveModule, NotificationModule, CommunicationModule, SaasAccessModule],
+  controllers: [AccountContactsController, AccountMessengerController],
   providers: [AccountContactsService, AccountRecordReminderWorker, AccountGuard, PrismaService],
 })
 export class AccountContactsModule {}

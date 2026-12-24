@@ -3,34 +3,44 @@ import type { Request } from 'express';
 import { MessengerCoreService } from '../communication/messenger-core.service';
 import { markMessengerConversationRead } from '../communication/messenger-read';
 import { PrismaService } from '../prisma.service';
-import { AccountGuard } from './account.guard';
-import { OnlineBookingService } from './online-booking.service';
+import { AccountGuard } from '../account/account.guard';
+import { AccountContactsService } from './account-contacts.service';
+import { SaasAccessService } from '../saas-access/saas-access.service';
 
 type AccountRequest = Request & { accountAuth?: { accountId: string; tenantId: string } };
 
-@Controller('online-booking')
+@Controller('account/contacts')
 export class AccountMessengerController {
   constructor(
-    private readonly booking: OnlineBookingService,
+    private readonly contacts: AccountContactsService,
+    private readonly access: SaasAccessService,
     private readonly messenger: MessengerCoreService,
     private readonly prisma: PrismaService,
   ) {}
 
   private async identity(tenantId: string, accountId: string) {
-    const context = await this.booking.accountTenantContactContext(tenantId, accountId);
-    return {phone:context.phone,uei:context.uei,accountId};
+    await this.access.assertRealOperationsAllowed(tenantId);
+    return this.contacts.messengerIdentity(accountId, tenantId);
   }
 
   @UseGuards(AccountGuard)
-  @Get(':tenantId/account/messenger/conversations')
+  @Get(':tenantId/messenger/conversations')
   async conversations(@Param('tenantId') tenantId: string, @Req() request: AccountRequest) {
     const identity = await this.identity(tenantId, request.accountAuth!.accountId);
-    await this.messenger.ensureDirect(tenantId, identity);
     return this.messenger.conversations(tenantId, 'person', identity);
   }
 
+  // Opening a new direct dialog is explicit; listing contacts never writes.
   @UseGuards(AccountGuard)
-  @Get(':tenantId/account/messenger/conversations/:conversationId/messages')
+  @Post(':tenantId/messenger/direct')
+  async direct(@Param('tenantId') tenantId: string, @Req() request: AccountRequest) {
+    const identity = await this.identity(tenantId, request.accountAuth!.accountId);
+    const conversation = await this.messenger.ensureDirect(tenantId, identity);
+    return {id:conversation.id,type:conversation.type,tenantId:conversation.tenantId};
+  }
+
+  @UseGuards(AccountGuard)
+  @Get(':tenantId/messenger/conversations/:conversationId/messages')
   async messages(
     @Param('tenantId') tenantId: string,
     @Param('conversationId') conversationId: string,
@@ -44,7 +54,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Post(':tenantId/account/messenger/conversations/:conversationId/read')
+  @Post(':tenantId/messenger/conversations/:conversationId/read')
   async markRead(
     @Param('tenantId') tenantId: string,
     @Param('conversationId') conversationId: string,
@@ -56,7 +66,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Post(':tenantId/account/messenger/conversations/:conversationId/messages')
+  @Post(':tenantId/messenger/conversations/:conversationId/messages')
   async send(
     @Param('tenantId') tenantId: string,
     @Param('conversationId') conversationId: string,
@@ -68,7 +78,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Get(':tenantId/account/messenger/search')
+  @Get(':tenantId/messenger/search')
   async search(
     @Param('tenantId') tenantId: string,
     @Req() request: AccountRequest,
@@ -80,7 +90,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Put(':tenantId/account/messenger/messages/:messageId')
+  @Put(':tenantId/messenger/messages/:messageId')
   async edit(
     @Param('tenantId') tenantId: string,
     @Param('messageId') messageId: string,
@@ -92,7 +102,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Delete(':tenantId/account/messenger/messages/:messageId')
+  @Delete(':tenantId/messenger/messages/:messageId')
   async remove(
     @Param('tenantId') tenantId: string,
     @Param('messageId') messageId: string,
@@ -103,7 +113,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Post(':tenantId/account/messenger/messages/:messageId/reactions')
+  @Post(':tenantId/messenger/messages/:messageId/reactions')
   async react(
     @Param('tenantId') tenantId: string,
     @Param('messageId') messageId: string,
@@ -115,7 +125,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Post(':tenantId/account/messenger/messages/:messageId/pin')
+  @Post(':tenantId/messenger/messages/:messageId/pin')
   async pin(
     @Param('tenantId') tenantId: string,
     @Param('messageId') messageId: string,
@@ -126,7 +136,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Post(':tenantId/account/messenger/messages/:messageId/forward')
+  @Post(':tenantId/messenger/messages/:messageId/forward')
   async forward(
     @Param('tenantId') tenantId: string,
     @Param('messageId') messageId: string,
@@ -138,7 +148,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Post(':tenantId/account/messenger/messages/:messageId/vote')
+  @Post(':tenantId/messenger/messages/:messageId/vote')
   async vote(
     @Param('tenantId') tenantId: string,
     @Param('messageId') messageId: string,
@@ -150,7 +160,7 @@ export class AccountMessengerController {
   }
 
   @UseGuards(AccountGuard)
-  @Put(':tenantId/account/messenger/conversations/:conversationId/state')
+  @Put(':tenantId/messenger/conversations/:conversationId/state')
   async state(
     @Param('tenantId') tenantId: string,
     @Param('conversationId') conversationId: string,
