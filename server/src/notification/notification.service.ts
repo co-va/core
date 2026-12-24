@@ -391,7 +391,7 @@ export class NotificationService {
     await this.prisma.$executeRaw`
       INSERT INTO "NotificationDelivery" ("id", "tenantId", "notificationId", "channel", "recipientKey", "status", "createdAt", "error")
       SELECT ${randomUUID()}, ${tenantId}, n."id", ${channel}, '', 'skipped', CURRENT_TIMESTAMP, ${reason}
-      FROM "Notification" n WHERE n."id" = ${notificationId} AND n."tenantId" = ${tenantId} AND n."purpose" = 'SERVICE'
+      FROM "Notification" n WHERE n."id" = ${notificationId} AND n."tenantId" = ${tenantId} AND (n."purpose"='SERVICE' OR (n."purpose"='DIRECT' AND n."type"='chat.message' AND ${channel}='PUSH'))
       ON CONFLICT ("notificationId", "channel", "recipientKey") DO NOTHING
     `;
   }
@@ -565,6 +565,26 @@ export class NotificationService {
       await this.webPush.dispatchNotification(tenantId, notificationId);
     }
     return { notification: await this.getForAccount(tenantId, accountId, notificationId), routed };
+  }
+
+  // A chat message is the single in-app fact. A deterministic push-only
+  // delivery record uses the existing consent, recipient and delivery journal.
+  async queueDirectChatPush(tenantId:string, accountId:string, messageId:string) {
+    const identity=await this.accountIdentity(tenantId,accountId);
+    const id='chat:'+messageId;
+    const inserted=await this.prisma.$executeRaw`
+      INSERT INTO "Notification" ("id","tenantId","accountId","personPhone","uei","type","purpose","title","body","entityType","entityId","createdAt")
+      SELECT ${id},${tenantId},${accountId},${identity.personPhone},${identity.uei},'chat.message','DIRECT',
+        'Новое сообщение',CASE WHEN m."body"='' THEN 'Новое вложение' ELSE LEFT(m."body",160) END,'chat-message',m.id,CURRENT_TIMESTAMP
+      FROM "CommunicationMessage" m JOIN "Account" a ON a.id=m."accountId"
+      WHERE m.id=${messageId} AND m."tenantId"=${tenantId} AND m."accountId"=${accountId}
+        AND COALESCE(a."profileData"->>'deletedAt','')='' AND m."direction"='outbound'
+        AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND m."deletedAt" IS NULL
+      ON CONFLICT DO NOTHING
+    `;
+    if(!inserted)return;
+    const routed=await this.queueChannel(tenantId,id,'PUSH','DIRECT',identity);
+    if(routed.length) await this.webPush.dispatchNotification(tenantId,id);
   }
 
   async createInAppForAccount(tenantId: string, accountId: string, input: NotificationInput) {

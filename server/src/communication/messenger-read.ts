@@ -1,30 +1,31 @@
+import {Prisma} from '@prisma/client';
 import {communicationCanRead} from './communication-account-owner';
 import { PrismaService } from '../prisma.service';
 
 export type MessengerUnreadDirection = 'inbound' | 'outbound';
+type ReadMessage = {id:string;readAt:Date;deliveredAt:Date;status:string};
 
-export async function markMessengerConversationRead(
-  prisma: PrismaService,
-  tenantId: string,
-  conversationId: string,
-  direction: MessengerUnreadDirection,
-  accountId?:string,
-) {
-  const readCount = await prisma.$executeRaw`
+async function markDirectRead(prisma:PrismaService,tenantId:string,scope:Prisma.Sql,direction:MessengerUnreadDirection,accountId?:string) {
+  return prisma.$queryRaw<ReadMessage[]>`
     UPDATE "CommunicationMessage" m
-    SET "readAt" = CURRENT_TIMESTAMP,
-        "deliveredAt" = COALESCE("deliveredAt", CURRENT_TIMESTAMP),
-        "status" = 'read'
-    WHERE "tenantId" = ${tenantId}
-      AND "conversationId" = ${conversationId}
-      AND "purpose" = 'DIRECT'
-      AND "channel" IN ('IN_APP','PUSH')
-      AND "direction" = ${direction}
-      AND "readAt" IS NULL
-      AND "failedAt" IS NULL
+    SET "readAt"=CURRENT_TIMESTAMP,"deliveredAt"=COALESCE(m."deliveredAt",CURRENT_TIMESTAMP),"status"='read'
+    WHERE m."tenantId"=${tenantId} AND ${scope}
+      AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH')
+      AND m."direction"=${direction} AND m."readAt" IS NULL AND m."failedAt" IS NULL AND m."status"<>'failed'
       AND (${!accountId} OR EXISTS(SELECT 1 FROM "MessengerConversation" c WHERE c.id=m."conversationId"
         AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',accountId||'')})))
+    RETURNING m.id,m."readAt",m."deliveredAt",m."status"
   `;
+}
 
-  return { readCount: Math.max(0, Number(readCount || 0)) };
+export async function markMessengerConversationRead(prisma:PrismaService,tenantId:string,conversationId:string,direction:MessengerUnreadDirection,accountId?:string){
+  const read=await markDirectRead(prisma,tenantId,Prisma.sql`m."conversationId"=${conversationId}`,direction,accountId);
+  return {readCount:read.length};
+}
+
+// Professional's existing history route may contain service notices and
+// external channels. Acknowledge only actual native inbound messages returned.
+export async function markLegacyThreadRead(prisma:PrismaService,tenantId:string,ids:string[]){
+  if(!ids.length)return [];
+  return markDirectRead(prisma,tenantId,Prisma.sql`m.id IN (${Prisma.join(ids)})`,'inbound');
 }

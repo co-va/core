@@ -290,12 +290,18 @@ export class OnlineBookingService {
     contacts: AccountContactFact[],
   ) {
     await this.assertContactsAvailable(contacts, accountId, tx);
-    await tx.accountContact.deleteMany({ where: { accountId } });
-    if (contacts.length) {
-      await tx.accountContact.createMany({
-        data: contacts.map((contact) => ({ accountId, ...contact })),
-      });
-    }
+    // Keep an unchanged contact's original ownership timestamps. Recreating
+    // it on every profile save erases the historical proof used by chat,
+    // notifications and records. Actual changes still replace the fact.
+    const existing = await tx.accountContact.findMany({ where: { accountId } });
+    const key = (contact: {type: string; value: string; isPrimary: boolean}) =>
+      JSON.stringify([contact.type, contact.value, contact.isPrimary]);
+    const wanted = new Set(contacts.map(key));
+    const previous = new Set(existing.map(key));
+    const removed = existing.filter(contact => !wanted.has(key(contact))).map(contact => contact.id);
+    if (removed.length) await tx.accountContact.deleteMany({ where: { accountId, id: { in: removed } } });
+    const added = contacts.filter(contact => !previous.has(key(contact)));
+    if (added.length) await tx.accountContact.createMany({ data: added.map(contact => ({accountId,...contact})) });
   }
 
   private async tenantAccountIds(tenantId: string) {

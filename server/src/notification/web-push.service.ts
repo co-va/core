@@ -141,11 +141,12 @@ export class WebPushService {
     return rows.map((row) => text(row.endpoint)).filter(Boolean);
   }
 
-  private targetUrl(tenantId: string) {
+  private targetUrl(tenantId: string, type = '') {
+    const parameter=type==='chat.message'?'chat':'booking';
     const base = text(process.env.ACCOUNT_APP_URL).replace(/\/$/, '');
-    if (!base) return `/?booking=${encodeURIComponent(tenantId)}`;
+    if (!base) return `/?${parameter}=${encodeURIComponent(tenantId)}`;
     const url = new URL(base);
-    url.searchParams.set('booking', tenantId);
+    url.searchParams.set(parameter, tenantId);
     return url.toString();
   }
 
@@ -160,6 +161,7 @@ export class WebPushService {
            AND l."tenantId" = m."tenantId"
           WHERE ${communicationCanRead('m',accountId)} AND m."direction" = 'outbound'
             AND m."purpose" = 'DIRECT'
+            AND m."channel" IN ('IN_APP','PUSH') AND m."conversationId" IS NOT NULL AND m."deletedAt" IS NULL
             AND m."readAt" IS NULL
             AND m."failedAt" IS NULL
             AND m."status" <> 'failed'
@@ -307,7 +309,7 @@ export class WebPushService {
         entityId: row.entityId,
         tag: row.notificationId,
         badgeCount: unreadByAccount.get(row.accountId) || 0,
-        url: this.targetUrl(tenantId),
+        url: this.targetUrl(tenantId,row.type),
       });
       if (!await claimExternalDelivery(this.prisma, tenantId, row.deliveryId, 'PUSH')) continue;
       try {

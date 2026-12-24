@@ -1,8 +1,10 @@
 import {communicationCanRead,communicationOwner} from './communication-account-owner';
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
-import { CommunicationService } from './communication.service';
+import { CommunicationService, normalizeCommunicationAttachments } from './communication.service';
+import { markMessengerConversationRead } from './messenger-read';
+import { NotificationService } from '../notification/notification.service';
 
 export type MessengerActor = 'professional' | 'person';
 
@@ -35,23 +37,6 @@ function objectValue(value: unknown): Record<string, any> {
 function identityRef(identity: Identity) {
   return text(identity?.uei) || canonicalPhone(identity?.phone);
 }
-function cleanAttachments(value: unknown) {
-  const source = Array.isArray(value) ? value.slice(0, 3) : [];
-  let totalEncoded = 0;
-  return source.map((raw) => {
-    const item = objectValue(raw);
-    const type = text(item.type).toLowerCase();
-    const name = text(item.name).slice(0, 200) || 'Медиа';
-    const dataUrl = text(item.dataUrl);
-    const size = Math.max(0, Number(item.size || 0));
-    if (!/^(image|video)\//.test(type)) throw new BadRequestException('Поддерживаются только фото и видео');
-    if (!dataUrl.startsWith(`data:${type};base64,`)) throw new BadRequestException('Некорректный медиафайл');
-    if (size > 8 * 1024 * 1024 || dataUrl.length > 12 * 1024 * 1024) throw new BadRequestException('Медиафайл слишком большой');
-    totalEncoded += dataUrl.length;
-    if (totalEncoded > 24 * 1024 * 1024) throw new BadRequestException('Слишком большой общий объём вложений');
-    return { name, type, size, dataUrl };
-  });
-}
 function normalizeMessage(row: MessageRow | null) {
   if (!row) return null;
   const deleted = Boolean(row.deletedAt);
@@ -68,9 +53,11 @@ function normalizeMessage(row: MessageRow | null) {
 
 @Injectable()
 export class MessengerCoreService {
+  private readonly logger = new Logger(MessengerCoreService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly communications: CommunicationService,
+    private readonly notifications: NotificationService,
   ) {}
 
   private async directConversation(tenantId:string,identity:Identity) {
@@ -156,8 +143,10 @@ export class MessengerCoreService {
     identity: Identity,
     input: { body?: unknown; attachments?: unknown; replyToId?: unknown } = {},
   ) {
-    const conversation = await this.ensureDirect(tenantId, identity);
-    return this.recordInDirectConversation(tenantId,conversation,actor,identity,input);
+    const accountId=identity.accountId||await this.communications.resolveDirectAccount(tenantId,identity.phone,identity.uei);
+    if(!accountId)throw new BadRequestException('У контакта нет подтверждённого аккаунта для чата');
+    const conversation = await this.ensureDirect(tenantId, {...identity,accountId});
+    return this.recordInDirectConversation(tenantId,conversation,actor,{...identity,accountId},input);
   }
 
   private async recordInDirectConversation(
@@ -168,6 +157,7 @@ export class MessengerCoreService {
     const author=await this.participant(conversation.id,actor,identity);
     const provenOwner=conversation.accountId||((await this.prisma.$queryRaw<Array<{owner:string|null}>>`
       SELECT ${communicationOwner('c')} AS owner FROM "MessengerConversation" c WHERE c.id=${conversation.id} AND c."tenantId"=${tenantId}`)[0]?.owner);
+    if(!provenOwner)throw new BadRequestException('У контакта нет подтверждённого аккаунта для чата');
     const replyToId=text(input.replyToId);
     if(replyToId) {
       await this.assertMessageInConversation(conversation.id,replyToId);
@@ -182,6 +172,12 @@ export class MessengerCoreService {
       conversationId:conversation.id,authorParticipantId:author.id,replyToId,accountId:provenOwner||undefined,
       forwardedFromId:text(input.forwardedFromId),poll:input.poll,
     });
+    if(actor==='professional'){
+      // Persist the actual message once. Queue only a push delivery; never
+      // manufacture a second in-app chat message or turn a push failure into a resend.
+      try { await this.notifications.queueDirectChatPush(tenantId,provenOwner,created.id); }
+      catch(error){ this.logger.warn('Direct chat push queue failed: '+String(error)); }
+    }
     return this.messageById(tenantId,created.id);
   }
 
@@ -231,9 +227,15 @@ export class MessengerCoreService {
       FROM "CommunicationMessage" m
       WHERE m."tenantId"=${tenantId} AND m."conversationId"=${conversationId} AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH')
         AND (${actor==='professional'||conversation.type!=='DIRECT'} OR ${communicationCanRead('m',identity.accountId||'')})
-      ORDER BY m."createdAt" ASC,m.id ASC LIMIT ${safeLimit}
+      ORDER BY m."createdAt" DESC,m.id DESC LIMIT ${safeLimit}
     `;
-    return rows.map(normalizeMessage);
+    return rows.reverse().map(normalizeMessage);
+  }
+
+  async readMessages(tenantId:string,conversationId:string,actor:MessengerActor,identity:Identity={},limit=500){
+    const rows=await this.messages(tenantId,conversationId,actor,identity,limit);
+    const ack=await markMessengerConversationRead(this.prisma,tenantId,conversationId,actor==='professional'?'inbound':'outbound',identity.accountId);
+    return ack.readCount?this.messages(tenantId,conversationId,actor,identity,limit):rows;
   }
 
   async conversations(tenantId: string, actor: MessengerActor, identity: Identity = {}) {
@@ -244,7 +246,7 @@ export class MessengerCoreService {
           SELECT c.*,
             COALESCE((SELECT CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
             (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
-            (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL) AS "unreadCount"
+            (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL AND m."deletedAt" IS NULL AND m."status"<>'failed') AS "unreadCount"
           FROM "MessengerConversation" c
           WHERE c."tenantId" = ${tenantId}
           ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH')), c."updatedAt") DESC
@@ -253,7 +255,7 @@ export class MessengerCoreService {
           SELECT c.*,
             COALESCE((SELECT CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
             (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
-            (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL) AS "unreadCount"
+            (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL AND m."deletedAt" IS NULL AND m."status"<>'failed') AS "unreadCount"
           FROM "MessengerConversation" c
           WHERE c."tenantId"=${tenantId} AND (
             (c."type"='DIRECT' AND ${communicationCanRead('c',identity.accountId||'')})
@@ -305,7 +307,7 @@ export class MessengerCoreService {
     }
     const author = await this.participant(conversationId, actor, identity);
     const body = text(input.body);
-    const attachments = cleanAttachments(input.attachments);
+    const attachments = normalizeCommunicationAttachments(input.attachments);
     const kind = text(input.kind).toLowerCase() || (attachments.length ? 'media' : 'message');
     const poll = input.poll && typeof input.poll === 'object' ? input.poll : null;
     if (!body && !attachments.length && !poll) throw new BadRequestException('Пустое сообщение');

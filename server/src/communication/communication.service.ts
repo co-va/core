@@ -67,7 +67,7 @@ function telegramUsername(value: unknown) {
   return clean ? `@${clean}` : '';
 }
 
-function normalizeAttachments(value: unknown) {
+export function normalizeCommunicationAttachments(value: unknown) {
   const source = Array.isArray(value) ? value.slice(0, 3) : [];
   let totalEncoded = 0;
   return source.map((raw) => {
@@ -76,7 +76,7 @@ function normalizeAttachments(value: unknown) {
     const name = text(item.name).slice(0, 200) || 'Медиа';
     const dataUrl = text(item.dataUrl);
     const size = Math.max(0, Number(item.size || 0));
-    if (!/^(image|video)\//.test(type)) throw new BadRequestException('Поддерживаются только фото и видео');
+    if (!/^(image|video)\//.test(type) && type!=='application/pdf') throw new BadRequestException('Поддерживаются только фото, видео и PDF');
     if (!dataUrl.startsWith(`data:${type};base64,`)) throw new BadRequestException('Некорректный медиафайл');
     if (size > 8 * 1024 * 1024) throw new BadRequestException('Один файл должен быть не больше 8 МБ');
     if (dataUrl.length > 12 * 1024 * 1024) throw new BadRequestException('Медиафайл слишком большой');
@@ -189,7 +189,7 @@ export class CommunicationService {
     if (!purpose) throw new BadRequestException('Не указан purpose сообщения');
     const channel = text(input?.channel).toUpperCase() || 'IN_APP';
     const body = text(input?.body);
-    const attachments = normalizeAttachments(input?.attachments);
+    const attachments = normalizeCommunicationAttachments(input?.attachments);
     const attachmentsJson = JSON.stringify(attachments);
     const status = text(input?.status).toLowerCase() || 'created';
     const externalMessageId = text(input?.externalMessageId);

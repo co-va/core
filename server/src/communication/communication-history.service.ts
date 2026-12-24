@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
+import { markLegacyThreadRead } from './messenger-read';
 
 type CommunicationHistoryRow = {
   id: string; tenantId: string; personPhone: string; uei: string; direction: string; kind: string; purpose: string | null; channel: string; body: string;
@@ -41,9 +42,9 @@ export class CommunicationHistoryService {
     const externalThreadId = text(input?.externalThreadId);
     if (!personPhone && !uei && !externalThreadId) throw new BadRequestException('Не указан диалог');
     const safeLimit = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 300)));
-    return this.prisma.$queryRaw<CommunicationHistoryRow[]>`
+    const rows=await this.prisma.$queryRaw<CommunicationHistoryRow[]>`
       WITH history AS (
-        SELECT m."id", m."tenantId", m."personPhone", m."uei", m."direction", m."kind", m."purpose", m."channel", m."body", m."attachments",
+        SELECT m."id", m."tenantId", m."personPhone", m."uei", m."direction", m."kind", m."purpose", m."channel", CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END AS "body", CASE WHEN m."deletedAt" IS NOT NULL THEN '[]'::jsonb ELSE m."attachments" END AS "attachments",
           m."externalMessageId", m."externalThreadId", m."status", m."createdAt", m."sentAt", m."deliveredAt",
           m."readAt", m."failedAt", m."error",
           COALESCE((
@@ -71,15 +72,19 @@ export class CommunicationHistoryService {
         WHERE n."tenantId" = ${tenantId}
           AND ((${personPhone} <> '' AND n."personPhone" = ${personPhone}) OR (${personPhone} = '' AND ${uei} <> '' AND n."uei" = ${uei}))
       )
-      SELECT * FROM history ORDER BY "createdAt" ASC, "id" ASC LIMIT ${safeLimit}
+      SELECT * FROM history ORDER BY "createdAt" DESC, "id" DESC LIMIT ${safeLimit}
     `;
+    const ids=rows.filter(row=>row.direction==='inbound'&&row.purpose==='DIRECT'&&['IN_APP','PUSH'].includes(row.channel)).map(row=>row.id);
+    const read=await markLegacyThreadRead(this.prisma,tenantId,ids);
+    const updated=new Map(read.map(row=>[row.id,row]));
+    return rows.reverse().map(row=>({...row,...updated.get(row.id)}));
   }
 
   async listThreads(tenantId: string, limit = 200) {
     const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 200)));
     return this.prisma.$queryRaw<CommunicationHistoryRow[]>`
       WITH history AS (
-        SELECT m."id", m."tenantId", m."personPhone", m."uei", m."direction", m."kind", m."purpose", m."channel", m."body", m."attachments",
+        SELECT m."id", m."tenantId", m."personPhone", m."uei", m."direction", m."kind", m."purpose", m."channel", CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END AS "body", CASE WHEN m."deletedAt" IS NOT NULL THEN '[]'::jsonb ELSE m."attachments" END AS "attachments",
           m."externalMessageId", m."externalThreadId", m."status", m."createdAt", m."sentAt", m."deliveredAt",
           m."readAt", m."failedAt", m."error",
           COALESCE((

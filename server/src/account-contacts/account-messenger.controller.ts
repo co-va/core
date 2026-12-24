@@ -52,9 +52,7 @@ export class AccountMessengerController {
     @Query('limit') limit = '500',
   ) {
     const identity = await this.identity(tenantId, request.accountAuth!.accountId);
-    const result=await this.messenger.messages(tenantId, conversationId, 'person', identity, Number(limit));
-    const ack=await markMessengerConversationRead(this.prisma,tenantId,conversationId,'outbound',identity.accountId);
-    return ack.readCount?this.messenger.messages(tenantId,conversationId,'person',identity,Number(limit)):result;
+    return this.messenger.readMessages(tenantId, conversationId, 'person', identity, Number(limit));
   }
 
   @UseGuards(AccountGuard)

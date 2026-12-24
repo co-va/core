@@ -27,5 +27,8 @@ export function notificationSourceGone(alias:'n') {
       AND NOT EXISTS(SELECT 1 FROM "BusinessRecord" r WHERE r."tenantId"=${tbl}."tenantId" AND r."recordId"=${tbl}."entityId"))
     OR (${tbl}."entityType"='finance-operation' AND COALESCE(${tbl}."entityId",'')<>''
       AND NOT EXISTS(SELECT 1 FROM "FinanceOperation" f WHERE f."tenantId"=${tbl}."tenantId" AND f."operationId"=${tbl}."entityId"))
+    OR (${tbl}."entityType"=\'chat-message\' AND NOT EXISTS(SELECT 1 FROM "CommunicationMessage" m
+      WHERE m."tenantId"=${tbl}."tenantId" AND m.id=${tbl}."entityId" AND m."accountId"=${tbl}."accountId"
+        AND m."direction"=\'outbound\' AND m."purpose"=\'DIRECT\' AND m."deletedAt" IS NULL))
   )`;
 }
