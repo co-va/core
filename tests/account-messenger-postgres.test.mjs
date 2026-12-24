@@ -393,7 +393,7 @@ test('User and Professional share one direct conversation and exact read receipt
     const legacyMessage=randomUUID();
     await db.$executeRaw`INSERT INTO "CommunicationMessage" (id,"tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","recipientResolved","createdAt")
       VALUES (${legacyMessage},${tenantId},${legacyPhone},'OLD-UEI','inbound','message','DIRECT','IN_APP','Historical Account message before Account audit','sent',TRUE,${legacyAt})`;
-    assert.equal((await db.$queryRaw`SELECT chat_historical_person_owner(${tenantId},${legacyPhone},'OLD-UEI',${legacyAt}) AS owner`)[0].owner,legacyOwner);
+    assert.equal((await db.$queryRaw`SELECT chat_historical_person_owner(${tenantId},${legacyPhone},'OLD-UEI',(${legacyAt}::timestamptz AT TIME ZONE 'UTC')) AS owner`)[0].owner,legacyOwner);
     // A real conflicting historical contact bound to another Account precludes any claim.
     const conflictToken=await seed('L012',true),conflictOwner=clients.at(-1),conflictPhone=phones.L012.slice(1);
     await db.account.update({where:{id:conflictOwner},data:{createdAt:associationAt}});
@@ -405,7 +405,7 @@ test('User and Professional share one direct conversation and exact read receipt
     const conflictMessage=randomUUID();
     await db.$executeRaw`INSERT INTO "CommunicationMessage" (id,"tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","recipientResolved","createdAt")
       VALUES (${conflictMessage},${tenantId},${conflictPhone},'','inbound','message','DIRECT','IN_APP','Unproved conflicting old message','sent',TRUE,${legacyAt})`;
-    assert.equal((await db.$queryRaw`SELECT chat_historical_person_owner(${tenantId},${conflictPhone},'',${legacyAt}) AS owner`)[0].owner,null);
+    assert.equal((await db.$queryRaw`SELECT chat_historical_person_owner(${tenantId},${conflictPhone},'',(${legacyAt}::timestamptz AT TIME ZONE 'UTC')) AS owner`)[0].owner,null);
     // Reproduce pre-migration split conversations in the isolated database.
     const kOpen=await call(user+'/direct',legacyToken,'POST',{});assert.equal(kOpen.code,201);
     await db.$executeRawUnsafe('DROP INDEX "MessengerConversation_direct_account_key"');
