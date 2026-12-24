@@ -1,9 +1,11 @@
-import {communicationCanRead,communicationOwner} from './communication-account-owner';
+import {communicationCanRead,communicationOwner,communicationEmailCanRead} from './communication-account-owner';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
 import { CommunicationService, normalizeCommunicationAttachments } from './communication.service';
 import { markMessengerConversationRead } from './messenger-read';
+import { notificationAccountOwner } from '../notification/notification-account-owner';
 import { NotificationService } from '../notification/notification.service';
 
 export type MessengerActor = 'professional' | 'person';
@@ -47,7 +49,7 @@ function normalizeMessage(row: MessageRow | null) {
     deleted,
     reactions: Array.isArray(row.reactions) ? row.reactions : [],
     poll: row.poll && typeof row.poll === 'object' ? row.poll : null,
-    channel: 'CHAT',
+    channel: ['IN_APP','PUSH'].includes(row.channel)?'CHAT':row.channel,
   };
 }
 
@@ -216,19 +218,45 @@ export class MessengerCoreService {
     return this.messages(tenantId, conversation.id, actor, identity);
   }
 
+  private async historyRows(tenantId:string,conversation:ConversationRow,actor:MessengerActor,
+    identity:Identity,limit:number,query=''){
+    const owner=actor==='professional'?(conversation.accountId||''):(identity.accountId||'');
+    const pattern='%'+query.replace(/%/g,'\\%').replace(/_/g,'\\_')+'%';
+    return this.prisma.$queryRaw<MessageRow[]>`
+      WITH history AS (
+        SELECT m."id",m."tenantId",m."personPhone",m."uei",m."direction",m."kind",m."purpose",m."channel",m."body",m."attachments",
+          m."externalMessageId",m."externalThreadId",m."status",m."createdAt",m."sentAt",m."deliveredAt",m."readAt",m."failedAt",m."error",
+          m."conversationId",m."authorParticipantId",m."replyToId",m."forwardedFromId",m."editedAt",m."deletedAt",m."pinnedAt",m."reactions",m."poll"
+        FROM "CommunicationMessage" m
+        WHERE m."tenantId"=${tenantId} AND (
+          (m."conversationId"=${conversation.id} AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH')
+            AND (${actor==='professional'||conversation.type!=='DIRECT'} OR ${communicationCanRead('m',identity.accountId||'')}))
+          OR (${conversation.type==='DIRECT'} AND ${owner}<>'' AND ${communicationEmailCanRead(owner)})
+        )
+        UNION ALL
+        -- System/service events are their original Notification facts, not
+        -- duplicate human messages. No raw phone joins or push-only copies.
+        SELECT 'notification:'||n.id,n."tenantId",n."personPhone",n."uei",'system','notification',n."purpose",'IN_APP',
+          CASE WHEN n."body"='' THEN n."title" ELSE n."title"||E'\\n'||n."body" END,
+          '[]'::jsonb,'','',d."status",n."createdAt",d."sentAt",d."deliveredAt",d."readAt",d."failedAt",d."error",
+          ${conversation.id},NULL::text,NULL::text,NULL::text,NULL::timestamp,NULL::timestamp,NULL::timestamp,'[]'::jsonb,NULL::jsonb
+        FROM "Notification" n
+        JOIN LATERAL (SELECT d.* FROM "NotificationDelivery" d WHERE d."tenantId"=n."tenantId" AND d."notificationId"=n.id
+          AND d."channel"='IN_APP' AND d."failedAt" IS NULL AND d."status"<>'failed'
+          ORDER BY d."createdAt" DESC,d.id DESC LIMIT 1) d ON TRUE
+        WHERE ${conversation.type==='DIRECT'} AND ${owner}<>'' AND n."tenantId"=${tenantId}
+          AND ${notificationAccountOwner('n')}=${owner} AND n."purpose" IN ('SERVICE','SYSTEM')
+      )
+      SELECT * FROM history WHERE (${!query} OR ("deletedAt" IS NULL AND "body" ILIKE ${pattern}))
+      ORDER BY "createdAt" DESC,id DESC LIMIT ${limit}
+    `;
+  }
+
   async messages(tenantId: string, conversationId: string, actor: MessengerActor, identity: Identity = {}, limit = 500) {
     const conversation=await this.assertConversation(tenantId, conversationId);
     await this.participant(conversationId, actor, identity);
     const safeLimit = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 500)));
-    const rows = await this.prisma.$queryRaw<MessageRow[]>`
-      SELECT "id", "tenantId", "personPhone", "uei", "direction", "kind", "purpose", "channel", "body", "attachments",
-        "externalMessageId", "externalThreadId", "status", "createdAt", "sentAt", "deliveredAt", "readAt", "failedAt", "error",
-        "conversationId", "authorParticipantId", "replyToId", "forwardedFromId", "editedAt", "deletedAt", "pinnedAt", "reactions", "poll"
-      FROM "CommunicationMessage" m
-      WHERE m."tenantId"=${tenantId} AND m."conversationId"=${conversationId} AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH')
-        AND (${actor==='professional'||conversation.type!=='DIRECT'} OR ${communicationCanRead('m',identity.accountId||'')})
-      ORDER BY m."createdAt" DESC,m.id DESC LIMIT ${safeLimit}
-    `;
+    const rows=await this.historyRows(tenantId,conversation,actor,identity,safeLimit);
     return rows.reverse().map(normalizeMessage);
   }
 
@@ -244,24 +272,24 @@ export class MessengerCoreService {
     const rows = actor === 'professional'
       ? await this.prisma.$queryRaw<any[]>`
           SELECT c.*,
-            COALESCE((SELECT CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
-            (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
+            COALESCE((SELECT CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END FROM "CommunicationMessage" m WHERE m."tenantId"=c."tenantId" AND ((m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH')) OR (c."type"='DIRECT' AND ${communicationEmailCanRead(Prisma.sql`c."accountId"`)})) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
+            (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."tenantId"=c."tenantId" AND ((m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH')) OR (c."type"='DIRECT' AND ${communicationEmailCanRead(Prisma.sql`c."accountId"`)})) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
             (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL AND m."deletedAt" IS NULL AND m."status"<>'failed') AS "unreadCount"
           FROM "MessengerConversation" c
           WHERE c."tenantId" = ${tenantId}
-          ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH')), c."updatedAt") DESC
+          ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."tenantId"=c."tenantId" AND ((m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH')) OR (c."type"='DIRECT' AND ${communicationEmailCanRead(Prisma.sql`c."accountId"`)}))), c."updatedAt") DESC
         `
       : await this.prisma.$queryRaw<any[]>`
           SELECT c.*,
-            COALESCE((SELECT CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
-            (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
+            COALESCE((SELECT CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END FROM "CommunicationMessage" m WHERE m."tenantId"=c."tenantId" AND ((m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')})) OR (c."type"='DIRECT' AND ${communicationEmailCanRead(identity.accountId||'')})) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
+            (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."tenantId"=c."tenantId" AND ((m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')})) OR (c."type"='DIRECT' AND ${communicationEmailCanRead(identity.accountId||'')})) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
             (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL AND m."deletedAt" IS NULL AND m."status"<>'failed') AS "unreadCount"
           FROM "MessengerConversation" c
           WHERE c."tenantId"=${tenantId} AND (
             (c."type"='DIRECT' AND ${communicationCanRead('c',identity.accountId||'')})
             OR (c."type"<>'DIRECT' AND EXISTS(SELECT 1 FROM "MessengerParticipant" p WHERE p."conversationId"=c.id
               AND p."kind"='PERSON' AND p."refId"=${personRef} AND p."leftAt" IS NULL)))
-          ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')})), c."updatedAt") DESC
+          ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."tenantId"=c."tenantId" AND ((m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')})) OR (c."type"='DIRECT' AND ${communicationEmailCanRead(identity.accountId||'')}))), c."updatedAt") DESC
         `;
     return rows.map(({accountId,recipientResolved,...row})=>row);
   }
@@ -461,15 +489,7 @@ export class MessengerCoreService {
     if (conversationId) {
       const conversation=await this.assertConversation(tenantId, conversationId);
       await this.participant(conversationId, actor, identity);
-      const rows = await this.prisma.$queryRaw<MessageRow[]>`
-        SELECT "id", "tenantId", "personPhone", "uei", "direction", "kind", "purpose", "channel", "body", "attachments",
-          "externalMessageId", "externalThreadId", "status", "createdAt", "sentAt", "deliveredAt", "readAt", "failedAt", "error",
-          "conversationId", "authorParticipantId", "replyToId", "forwardedFromId", "editedAt", "deletedAt", "pinnedAt", "reactions", "poll"
-        FROM "CommunicationMessage" m
-        WHERE m."tenantId"=${tenantId} AND m."conversationId"=${conversationId} AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND m."deletedAt" IS NULL AND m."body" ILIKE ${pattern}
-          AND (${actor==='professional'||conversation.type!=='DIRECT'} OR ${communicationCanRead('m',identity.accountId||'')})
-        ORDER BY "createdAt" DESC LIMIT 100
-      `;
+      const rows=await this.historyRows(tenantId,conversation,actor,identity,100,query);
       return rows.map(normalizeMessage);
     }
     if (actor !== 'professional') throw new BadRequestException('Выберите диалог');

@@ -244,6 +244,112 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.deepEqual((await db.$queryRaw`SELECT "accountId","body" FROM "Notification" WHERE id=${oldNotice}`)[0],{accountId:hOwner,body:'Original reminder'});
     assert.equal((await db.$queryRaw`SELECT COUNT(*)::int count FROM "NotificationDelivery" WHERE "notificationId"=${oldNotice}`)[0].count,0,'Recovery must never deliver old notifications again');
     console.log('PASS profile contact recreation does not orphan audited historical chat; existing empty canonical chat receives exact original ID, reassigned phone remains isolated, idempotent');
+    // Existing external channels: provider transport is replaced, not the
+    // real PostgreSQL/message/delivery/identity chain.
+    const TelegramBotService=service('communication/telegram-bot.service','TelegramBotService');
+    const bot=new TelegramBotService(db,communications,notifications);
+    const connection={id:'fixture-bot-connection',tenantId,connectedAt:new Date(0)};
+    bot.rowForTenant=async()=>connection;
+    const externalA='1122334455',externalB='2233445566';
+    const telegramDate=Math.floor(Date.now()/1000)-120;
+    const update=(chat,updateId,body)=>({update_id:updateId,message:{message_id:42,date:telegramDate,text:body,
+      from:{id:Number(chat),is_bot:false,username:'fixture_'+chat},chat:{id:Number(chat),type:'private'}}});
+    const noticeBefore=notices.length;
+    const peopleBefore=await db.person.count({where:{tenantId}});
+    await bot.processUpdate(connection,update(externalA,1,'From Telegram A'));
+    await bot.processUpdate(connection,update(externalB,2,'From Telegram B'));
+    await bot.processUpdate(connection,update(externalA,1,'From Telegram A'));
+    const extRows=await db.$queryRaw`SELECT id,"externalThreadId",body,"accountId","createdAt" FROM "CommunicationMessage"
+      WHERE "tenantId"=${tenantId} AND "channel"='TELEGRAM' AND "externalMessageId"='42' ORDER BY "externalThreadId"`;
+    assert.equal(extRows.length,2);assert.deepEqual(extRows.map(row=>row.externalThreadId),[externalA,externalB]);
+    assert.ok(extRows.every(row=>row.accountId===null&&row.createdAt.getTime()===telegramDate*1000));
+    assert.equal(notices.length,noticeBefore+2,'Repeated external update does not push a second time');
+    assert.equal(await db.person.count({where:{tenantId}}),peopleBefore,'Plain Telegram does not invent a person/account binding');
+    const threads=await history.listThreads(tenantId);
+    assert.deepEqual(new Set(threads.filter(row=>row.channel==='TELEGRAM').map(row=>row.externalThreadId)),new Set([externalA,externalB]));
+    assert.ok(threads.filter(row=>row.channel==='TELEGRAM').every(row=>row.unreadCount===1));
+    let tgAttempts=0;
+    bot.sendMessage=async(_tenant,peer,body)=>{tgAttempts++;assert.equal(peer,externalA);return {message_id:43};};
+    const telegramSent=await bot.sendExternalThreadMessage(tenantId,{externalThreadId:externalA,body:'Telegram reply',purpose:'DIRECT'});
+    assert.equal(telegramSent.status,'sent');assert.equal(telegramSent.externalMessageId,'43');
+    bot.sendMessage=async()=>{tgAttempts++;throw Error('Provider response lost');};
+    const telegramUnknown=await bot.sendExternalThreadMessage(tenantId,{externalThreadId:externalA,body:'Uncertain Telegram attempt',purpose:'DIRECT'});
+    assert.equal(telegramUnknown.status,'unknown');assert.equal(tgAttempts,2);
+    assert.equal((await db.$queryRaw`SELECT count(*)::int count FROM "CommunicationMessage" WHERE "tenantId"=${tenantId} AND body='Uncertain Telegram attempt'`)[0].count,1);
+    const telegramHistory=await history.listThread(tenantId,{externalThreadId:externalA});
+    assert.ok(telegramHistory.some(row=>row.id===telegramSent.id));assert.ok(!telegramHistory.some(row=>row.body==='From Telegram B'));
+    const telegramUnread=(await history.listThreads(tenantId)).filter(row=>row.channel==='TELEGRAM');
+    assert.equal(telegramUnread.find(row=>row.externalThreadId===externalA).unreadCount,0);assert.equal(telegramUnread.find(row=>row.externalThreadId===externalB).unreadCount,1);
+    const originalFetch=globalThis.fetch;
+    try{
+      globalThis.fetch=async()=>new Response(JSON.stringify({ok:false,error_code:403,description:'Forbidden'}),{status:403});
+      await assert.rejects(()=>bot.telegramApi('fixture','sendMessage',{}),error=>error.constructor.name==='TelegramRejectedError');
+      globalThis.fetch=async()=>new Response(JSON.stringify({ok:false,error_code:502,description:'Unavailable'}),{status:502});
+      await assert.rejects(()=>bot.telegramApi('fixture','sendMessage',{}),error=>error.constructor.name==='ServiceUnavailableException');
+    }finally{globalThis.fetch=originalFetch;}
+    let greetings=0;bot.publicBookingUrl=async()=>'';bot.decryptToken=()=> 'fixture-token';
+    bot.telegramApi=async(_token,method,payload)=>{assert.equal(method,'sendMessage');assert.equal(String(payload.chat_id),externalA);greetings++;return {message_id:45};};
+    const startUpdate=update(externalA,3,'/start');startUpdate.message.message_id=44;
+    await bot.processUpdate(connection,startUpdate);await bot.processUpdate(connection,startUpdate);
+    assert.equal(greetings,1,'Replayed /start must not send another greeting');
+    const systemRows=await db.$queryRaw`SELECT id FROM "CommunicationMessage" WHERE "tenantId"=${tenantId} AND "channel"='TELEGRAM' AND "externalThreadId"=${externalA} AND "purpose"='SYSTEM'`;
+    assert.equal(systemRows.length,2);
+    console.log('PASS actual Telegram updates, per-peer message IDs, replay, original timestamp, external reply and unknown acceptance, no false contact link; bot system greeting is a single distinct event');
+
+    const EmailChannelService=service('communication/email-channel.service','EmailChannelService');
+    const ProfessionalEmailRejectedError=service('communication/professional-email.service','ProfessionalEmailRejectedError');
+    const accountA=await db.account.findUnique({where:{id:clients[0]}});
+    const emailA=accountA.email;
+    await db.$executeRaw`UPDATE "Account" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE id=${clients[0]}`;
+    await db.accountContact.create({data:{accountId:clients[0],type:'EMAIL',value:emailA,isPrimary:true}});
+    await db.person.update({where:{tenantId_key:{tenantId,key:'A001'}},data:{data:{key:'A001',name:'A001',phones:[phones.A001],accounts:[clients[0]],emails:[emailA],uei:'A001'}}});
+    await db.person.create({data:{tenantId,key:'WRONG_EMAIL',data:{key:'WRONG_EMAIL',name:'Wrong',phones:[phones.A001],emails:['wrong@example.invalid'],uei:'X999'}}});
+    const prior=(await db.ueiState.findUnique({where:{tenantId}})).data;
+    await db.ueiState.update({where:{tenantId},data:{data:{...prior,relations:{...prior.relations,'person:A001':'A001','person:WRONG_EMAIL':'X999'},
+      entities:{...prior.entities,A001:{owner:{type:'person',id:'A001'},members:['person:A001']},X999:{owner:{type:'person',id:'WRONG_EMAIL'},members:['person:WRONG_EMAIL']}}}}});
+    assert.equal((await communications.emailIdentity(tenantId,{phone:phones.A001,uei:'A001'})).externalUserId,emailA);
+    assert.equal(await communications.emailIdentity(tenantId,{phone:phones.A001}),null);
+    let emailAttempts=0;let emailMode='sent';
+    const emailTransport={isConnected:async()=>true,send:async(_tenant,input)=>{
+      emailAttempts++;assert.equal(input.to,emailA);
+      if(emailMode==='unknown')throw Error('Lost SMTP response after DATA');
+      if(emailMode==='rejected')throw new ProfessionalEmailRejectedError('Explicit rejection');
+      return {messageId:'email-fixture-1'};
+    }};
+    const emailService=new EmailChannelService(db,communications,{canSendMarketing:async()=>false},notifications,emailTransport);
+    const emailPayload={phone:phones.A001,uei:'A001',purpose:'DIRECT',body:'Email from professional'};
+    const emailSent=await emailService.sendMessage(tenantId,emailPayload);
+    assert.equal(emailSent.status,'sent');assert.equal(emailSent.externalMessageId,'email-fixture-1');
+    assert.equal((await db.$queryRaw`SELECT "accountId" FROM "CommunicationMessage" WHERE id=${emailSent.id}`)[0].accountId,clients[0]);
+    emailMode='unknown';
+    const emailUnknown=await emailService.sendMessage(tenantId,{...emailPayload,body:'Uncertain email'});
+    assert.equal(emailUnknown.status,'unknown');
+    emailMode='rejected';
+    const emailFailed=await emailService.sendMessage(tenantId,{...emailPayload,body:'Rejected email'});
+    assert.equal(emailFailed.status,'failed');
+    await assert.rejects(()=>emailService.sendMessage(tenantId,{...emailPayload,purpose:'MARKETING'}),/согласия/);
+    await assert.rejects(()=>emailService.sendMessage(tenantId,{...emailPayload,expectedEmail:'wrong@example.invalid'}),/изменился/);
+    assert.equal(emailAttempts,3);
+    const systemNotice=await notifications.createInAppForAccount(tenantId,clients[0],{purpose:'SERVICE',type:'booking.reminder',title:'Reminder',body:'Actual service event'});
+    const mergedHistory=(await call(user+'/conversations/'+id+'/messages',a)).data;
+    assert.equal(mergedHistory.filter(row=>row.id==='notification:'+systemNotice.id&&row.direction==='system').length,1);
+    assert.equal(mergedHistory.filter(row=>row.id===emailSent.id&&row.channel==='EMAIL').length,1);
+    assert.ok(!mergedHistory.some(row=>row.id===emailUnknown.id||row.id===emailFailed.id||row.id==='notification:chat:'+reply.data.id));
+    const emailSearch=await call(user+'/search?conversationId='+encodeURIComponent(id)+'&q=Email%20from',a);
+    assert.deepEqual(emailSearch.data.map(row=>row.id),[emailSent.id]);
+    assert.equal((await call(user+'/conversations/'+id+'/messages',b)).code,403);
+    const ProfessionalEmailService=service('communication/professional-email.service','ProfessionalEmailService');
+    const smtp=new ProfessionalEmailService(db);
+    smtp.rowForTenant=async()=>({status:'active',email:'sender@example.invalid',provider:'fixture'});
+    smtp.configurationReady=()=>true;smtp.accessToken=async()=> 'fixture-token';
+    smtp.yandexTransport=()=>({sendMail:async()=>({messageId:'provider-ack',accepted:[emailA],rejected:[]})});
+    assert.equal((await smtp.send(tenantId,{to:emailA,subject:'Test',html:'Test'})).messageId,'provider-ack');
+    smtp.yandexTransport=()=>({sendMail:async()=>({messageId:'generated-only',accepted:[],rejected:[]})});
+    await assert.rejects(()=>smtp.send(tenantId,{to:emailA,subject:'Test',html:'Test'}),error=>error.constructor.name==='ServiceUnavailableException');
+    smtp.yandexTransport=()=>({sendMail:async()=>({messageId:'rejected',accepted:[],rejected:[emailA]})});
+    await assert.rejects(()=>smtp.send(tenantId,{to:emailA,subject:'Test',html:'Test'}),error=>error instanceof ProfessionalEmailRejectedError);
+    console.log('PASS exact EMAIL contact, consent, confirmed/unknown/rejected receipt, verified email and one service notification in unified account history, no push copy or foreign history; provider ACK and rejection classification');
+
     console.log('PASS real isolated PostgreSQL/HTTP: User creates and sends, Professional reads and replies, User reads, same conversation, unauthorised contacts denied');
   } finally{
     if(tenant){await db.$executeRaw`DELETE FROM "NotificationDelivery" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "Notification" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "MessengerConversation" WHERE "tenantId"=${tenant.id}`;await db.tenant.delete({where:{id:tenant.id}});}

@@ -58,7 +58,7 @@ export class CommunicationDispatchService {
     return preferred || available[0];
   }
 
-  async send(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; channel?: unknown; subject?: unknown; body?: unknown; attachments?: unknown; purpose: MessagePurpose }) {
+  async send(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; channel?: unknown; subject?: unknown; body?: unknown; attachments?: unknown; purpose: MessagePurpose; expectedEmail?:unknown }) {
     await this.access.assertRealOperationsAllowed(tenantId);
     const body = text(input?.body);
     const attachments = Array.isArray(input?.attachments) ? input.attachments : [];
@@ -89,7 +89,7 @@ export class CommunicationDispatchService {
       if (!externalThreadId) throw new NotFoundException('Telegram-диалог недоступен');
       return this.telegram.sendExternalThreadMessage(tenantId, { externalThreadId, body, purpose: input.purpose });
     }
-    if (channel === 'EMAIL') return this.email.sendMessage(tenantId, { phone: input?.phone, uei: input?.uei, subject: input?.subject, body, purpose: input.purpose });
+    if (channel === 'EMAIL') return this.email.sendMessage(tenantId, { phone: input?.phone, uei: input?.uei, subject: input?.subject, body, purpose: input.purpose,expectedEmail:input.expectedEmail });
     throw new BadRequestException('Канал пока не подключён');
   }
 }

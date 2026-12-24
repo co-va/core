@@ -1,6 +1,6 @@
 import {communicationCanRead,resolveDirectAccount,verifiedDirectEmailOwner} from './communication-account-owner';
 import { Prisma } from '@prisma/client';
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { BusinessStateService } from '../business-state/business-state.service';
 import { PlatformNoticeService } from '../platform-notice/platform-notice.service';
@@ -88,6 +88,7 @@ export function normalizeCommunicationAttachments(value: unknown) {
 
 @Injectable()
 export class CommunicationService {
+  private readonly logger = new Logger(CommunicationService.name);
   constructor(
     private readonly prisma: PrismaService,
     private readonly businessState: BusinessStateService,
@@ -148,38 +149,35 @@ export class CommunicationService {
 
   async emailIdentity(tenantId: string, input: { phone?: unknown; uei?: unknown }) {
     const personPhone = canonicalPhone(input?.phone);
-    const requestedUei = text(input?.uei);
+    const requestedUei = text(input?.uei)==='0000'?'':text(input?.uei);
     if (!personPhone && !requestedUei) throw new BadRequestException('Не указан человек');
 
     const business = await this.businessState.get(tenantId);
-    const relations = objectValue(objectValue(business.uei).relations);
-    const people = (Array.isArray(business.people) ? business.people : []).map((value) => objectValue(value));
-    const matches = people.filter((person) => {
-      const personKey = text(person.key);
-      const linkedUei = text(relations[`person:${personKey}`] || person.uei);
-      return (personPhone && personHasPhone(person, personPhone)) || (requestedUei && linkedUei === requestedUei);
-    });
-
-    for (const person of matches) {
-      const email = (Array.isArray(person.emails) ? person.emails : []).map(canonicalEmail).find(Boolean) || '';
-      if (!email) continue;
-      const resolvedPhone = (Array.isArray(person.phones) ? person.phones : []).map(canonicalPhone).find(Boolean) || personPhone;
-      const personKey = text(person.key);
-      const resolvedUei = text(relations[`person:${personKey}`] || person.uei || requestedUei);
-      return {
-        id: `email:${personKey || resolvedPhone || resolvedUei}`,
-        personPhone: resolvedPhone,
-        uei: resolvedUei,
-        externalUserId: email,
-        display: email,
-      };
+    const state=objectValue(business.uei),relations=objectValue(state.relations),entities=objectValue(state.entities);
+    const people = (Array.isArray(business.people) ? business.people : []).map(value=>objectValue(value));
+    const ueiOf=(person:Record<string,any>)=>text(relations['person:'+text(person.key)]||person.uei);
+    // UEI is authoritative. A phone shared with another card must never
+    // cause an email to be sent to that unrelated card.
+    const group=requestedUei?people.filter(person=>ueiOf(person)===requestedUei):people.filter(person=>personHasPhone(person,personPhone));
+    if(requestedUei&&personPhone&&!group.some(person=>personHasPhone(person,personPhone)))return null;
+    const matches=personPhone?group.filter(person=>personHasPhone(person,personPhone)):group;
+    let person=matches.length===1?matches[0]:null;
+    if(!person&&requestedUei&&matches.length>1){
+      const entity=objectValue(entities[requestedUei]),owner=objectValue(entity.owner);
+      const members=Array.isArray(entity.members)?entity.members.map(text):[];
+      if(owner.type==='person')person=matches.find(row=>text(row.key)===text(owner.id)&&members.includes('person:'+text(row.key)))||null;
     }
-    return null;
+    if(!person)return null;
+    const email=(Array.isArray(person.emails)?person.emails:[]).map(canonicalEmail).find(Boolean)||'';
+    if(!email)return null;
+    const resolvedPhone=personPhone||(Array.isArray(person.phones)?person.phones:[]).map(canonicalPhone).find(Boolean)||'';
+    const resolvedUei=ueiOf(person);
+    return {id:'email:'+text(person.key), personPhone:resolvedPhone, uei:resolvedUei, externalUserId:email, display:email};
   }
 
   async recordMessage(tenantId: string, input: {
     phone?: unknown; uei?: unknown; direction?: unknown; kind?: unknown; purpose?: unknown; channel?: unknown; body?: unknown; attachments?: unknown;
-    externalMessageId?: unknown; externalThreadId?: unknown; status?: unknown; error?: unknown;
+    externalMessageId?: unknown; externalThreadId?: unknown; status?: unknown; error?: unknown; occurredAt?: Date;
   }, linkage?: {conversationId?:string;authorParticipantId?:string;accountId?:string;replyToId?:string;forwardedFromId?:string;poll?:unknown}) {
     const personPhone = canonicalPhone(input?.phone);
     const uei = text(input?.uei);
@@ -200,6 +198,8 @@ export class CommunicationService {
     if (!body && !attachments.length) throw new BadRequestException('Пустое сообщение');
     const id = randomUUID();
     const now = new Date();
+    const sourceTime=input.occurredAt;
+    const createdAt=sourceTime instanceof Date&&Number.isFinite(sourceTime.getTime())&&sourceTime<=now?sourceTime:now;
     // A real external direct email may be visible only to its verified
     // account destination. Uncertain history provenance must not turn a
     // successful provider send into a failed/retried provider operation.
@@ -214,7 +214,7 @@ export class CommunicationService {
         "conversationId","authorParticipantId","replyToId","forwardedFromId","poll","accountId","recipientResolved"
       ) VALUES (
         ${id}, ${tenantId}, ${personPhone}, ${uei}, ${direction}, ${kind}, ${purpose}, ${channel}, ${body}, ${attachmentsJson}::jsonb,
-        ${externalMessageId}, ${externalThreadId}, ${status}, ${now},
+        ${externalMessageId}, ${externalThreadId}, ${status}, ${createdAt},
         ${status === 'sent' ? now : null}, ${status === 'delivered' ? now : null}, ${status === 'failed' ? now : null}, ${error},
         ${linkage?.conversationId||null}, ${linkage?.authorParticipantId||null},
         ${linkage?.replyToId||null}, ${linkage?.forwardedFromId||null}, ${linkage?.poll?JSON.stringify(linkage.poll):null}::jsonb,${accountId||null},TRUE
@@ -228,6 +228,19 @@ export class CommunicationService {
       return inserted;
     };
     const inserted=linkage?.conversationId?await this.prisma.$transaction(persist):await persist(this.prisma);
+    if(!inserted){
+      if(!externalMessageId)throw new BadRequestException('Не удалось сохранить сообщение');
+      // Telegram IDs are per chat, not per bot. A replay returns the actual
+      // stored message, never a new non-existent random ID.
+      const existing=await this.prisma.$queryRaw<CommunicationMessageRow[]>`
+        SELECT "id","tenantId","personPhone","uei","direction","kind","purpose","channel","body","attachments",
+          "externalMessageId","externalThreadId","status","createdAt","sentAt","deliveredAt","readAt","failedAt","error"
+        FROM "CommunicationMessage" WHERE "tenantId"=${tenantId} AND "channel"=${channel}
+          AND "externalMessageId"=${externalMessageId} AND (${channel}<>'TELEGRAM' OR "externalThreadId"=${externalThreadId}) LIMIT 1
+      `;
+      if(!existing[0])throw new BadRequestException('Не удалось сохранить сообщение');
+      return {...existing[0],replayed:true};
+    }
     if (inserted && direction === 'inbound' && purpose === 'DIRECT' && status !== 'failed') {
       await this.platformNotices.pushToTenantOwner(tenantId, {
         type: 'DIRECT_MESSAGE_RECEIVED',
@@ -243,7 +256,37 @@ export class CommunicationService {
         },
       }).catch(() => ({ sent: 0, failed: 0 }));
     }
-    return { id, tenantId, personPhone, uei, direction, kind, purpose, channel, body, attachments, externalMessageId, externalThreadId, status, createdAt: now, error };
+    return { id, tenantId, personPhone, uei, direction, kind, purpose, channel, body, attachments, externalMessageId, externalThreadId, status, createdAt, error, replayed:false };
+  }
+
+  // Common outbound EMAIL/Telegram attempt. Persist one logical message
+  // before the provider call. An uncertain acceptance must not be reported
+  // as a failure and cause a second send.
+  async submitExternalMessage(tenantId:string,input:{
+    phone?:unknown;uei?:unknown;purpose:MessagePurpose;channel:'EMAIL'|'TELEGRAM';externalThreadId:string;body:string;
+  },send:()=>Promise<string>,definitivelyRejected:(error:unknown)=>boolean){
+    const pending=await this.recordMessage(tenantId,{...input,direction:'outbound',kind:'message',status:'processing'});
+    let receipt='',outcome:'sent'|'failed'|'unknown'='unknown',failure:unknown=null;
+    try { receipt=text(await send());if(receipt&&receipt!=='0')outcome='sent'; }
+    catch(error){failure=error;outcome=definitivelyRejected(error)?'failed':'unknown';}
+    const detail=failure instanceof Error?failure.message:failure?text(failure):outcome==='unknown'?'Не подтверждён результат отправки':'';
+    try{
+      const rows=await this.prisma.$queryRaw<CommunicationMessageRow[]>`
+        UPDATE "CommunicationMessage" SET "status"=${outcome},"externalMessageId"=${outcome==='sent'?receipt:''},
+          "sentAt"=CASE WHEN ${outcome}='sent' THEN CURRENT_TIMESTAMP ELSE NULL END,
+          "failedAt"=CASE WHEN ${outcome}='failed' THEN CURRENT_TIMESTAMP ELSE NULL END,
+          "error"=${detail.slice(0,2000)}
+        WHERE "tenantId"=${tenantId} AND id=${pending.id} AND "status"='processing'
+        RETURNING "id","tenantId","personPhone","uei","direction","kind","purpose","channel","body","attachments",
+          "externalMessageId","externalThreadId","status","createdAt","sentAt","deliveredAt","readAt","failedAt","error"
+      `;
+      if(!rows[0])throw new Error('Не удалось подтвердить результат');
+      return rows[0]; // the original attempt shows its confirmed or uncertain state
+    }catch(error){
+      this.logger.warn('External message receipt was not persisted: '+(error instanceof Error?error.message:String(error)));
+      // The persisted processing row remains single. Do not retry the provider.
+      return {...pending,status:'unknown',error:'Результат отправки не подтверждён'};
+    }
   }
 
   async resolveDirectAccount(tenantId:string,phoneValue:unknown,ueiValue:unknown) {

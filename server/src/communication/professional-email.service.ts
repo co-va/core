@@ -140,7 +140,7 @@ export class ProfessionalEmailService {
     const row = await this.rowForTenant(tenantId);
     const suggestedEmail = await this.accountEmail(platformAccountId);
     if (!row) {
-      return { connected: false, email: '', suggestedEmail, provider: '', connectionAvailable: true };
+      return { connected: false, email: '', suggestedEmail, provider: '', connectionAvailable: this.configurationReady() };
     }
     return {
       connected: true,
@@ -390,10 +390,15 @@ export class ProfessionalEmailService {
         text: input.text,
         headers: input.tag ? { 'X-Message-Tag': input.tag } : undefined,
       });
-      if (!result.messageId) throw new Error('Почтовый сервис не вернул идентификатор письма');
+      // SMTP acceptance is not delivery/read. With one target it must be
+      // acknowledged by the server, not merely have a locally generated ID.
+      const address=(value:unknown)=>canonicalEmail(value&&typeof value==='object'?(value as {address?:unknown}).address:value);
+      if(Array.isArray(result.rejected)&&result.rejected.map(address).includes(to))throw new ProfessionalEmailRejectedError('Почтовый сервис отклонил письмо');
+      if(!result.messageId||!Array.isArray(result.accepted)||!result.accepted.map(address).includes(to))throw new Error('Почтовый сервис не подтвердил приём письма');
       return { provider: row.provider, messageId: result.messageId, fromEmail: row.email };
     } catch (error) {
       this.logger.error(`Professional email send failed for tenant ${tenantId}: ${errorMessage(error)}`);
+      if(error instanceof ProfessionalEmailRejectedError)throw error;
       const code=Number((error as {responseCode?:unknown})?.responseCode || 0);
       // SMTP explicit negative completion is different from a lost connection
       // after DATA (which could already be accepted on the server).

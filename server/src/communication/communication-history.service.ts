@@ -36,12 +36,19 @@ function normalizeChannels(value: unknown) {
 export class CommunicationHistoryService {
   constructor(private readonly prisma: PrismaService) {}
 
+  private async expireUnconfirmedExternal(tenantId:string){
+    await this.prisma.$executeRaw`UPDATE "CommunicationMessage" SET "status"='unknown',"error"='Результат отправки не подтверждён'
+      WHERE "tenantId"=${tenantId} AND "direction"='outbound' AND "channel" IN ('EMAIL','TELEGRAM')
+        AND "status"='processing' AND "createdAt"<CURRENT_TIMESTAMP-INTERVAL '2 minutes'`;
+  }
+
   async listThread(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown }, limit = 300) {
     const personPhone = canonicalPhone(input?.phone);
     const uei = text(input?.uei);
     const externalThreadId = text(input?.externalThreadId);
     if (!personPhone && !uei && !externalThreadId) throw new BadRequestException('Не указан диалог');
     const safeLimit = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 300)));
+    await this.expireUnconfirmedExternal(tenantId);
     const rows=await this.prisma.$queryRaw<CommunicationHistoryRow[]>`
       WITH history AS (
         SELECT m."id", m."tenantId", m."personPhone", m."uei", m."direction", m."kind", m."purpose", m."channel", CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END AS "body", CASE WHEN m."deletedAt" IS NOT NULL THEN '[]'::jsonb ELSE m."attachments" END AS "attachments",
@@ -57,24 +64,24 @@ export class CommunicationHistoryService {
         FROM "CommunicationMessage" m
         WHERE m."tenantId" = ${tenantId}
           AND (
-            (${personPhone} <> '' AND m."personPhone" = ${personPhone})
-            OR (${personPhone} = '' AND ${uei} <> '' AND m."uei" = ${uei})
+            (${personPhone} <> '' AND m."channel"<>'TELEGRAM' AND m."personPhone" = ${personPhone} AND (${uei}='' OR m."uei" IN ('',${uei})))
+            OR (${personPhone} = '' AND ${uei} <> '' AND m."channel"<>'TELEGRAM' AND m."uei" = ${uei})
             OR (${personPhone} = '' AND ${uei} = '' AND ${externalThreadId} <> '' AND m."channel" = 'TELEGRAM' AND m."externalThreadId" = ${externalThreadId})
           )
         UNION ALL
         SELECT ('notification:' || n."id") AS "id", n."tenantId", n."personPhone", n."uei", 'system' AS "direction",
           'notification' AS "kind", n."purpose" AS "purpose", 'IN_APP' AS "channel",
           CASE WHEN n."body" = '' THEN n."title" ELSE n."title" || E'\n' || n."body" END AS "body",
-          '[]'::jsonb AS "attachments", '' AS "externalMessageId", n."entityId" AS "externalThreadId", d."status", n."createdAt", d."sentAt",
+          '[]'::jsonb AS "attachments", '' AS "externalMessageId", '' AS "externalThreadId", d."status", n."createdAt", d."sentAt",
           d."deliveredAt", d."readAt", d."failedAt", d."error", '' AS "display"
         FROM "Notification" n
         INNER JOIN "NotificationDelivery" d ON d."notificationId" = n."id" AND d."tenantId" = n."tenantId" AND d."channel" = 'IN_APP'
         WHERE n."tenantId" = ${tenantId}
-          AND ((${personPhone} <> '' AND n."personPhone" = ${personPhone}) OR (${personPhone} = '' AND ${uei} <> '' AND n."uei" = ${uei}))
+          AND ((${personPhone} <> '' AND n."personPhone" = ${personPhone} AND (${uei}='' OR n."uei" IN ('',${uei}))) OR (${personPhone} = '' AND ${uei} <> '' AND n."uei" = ${uei}))
       )
       SELECT * FROM history ORDER BY "createdAt" DESC, "id" DESC LIMIT ${safeLimit}
     `;
-    const ids=rows.filter(row=>row.direction==='inbound'&&row.purpose==='DIRECT'&&['IN_APP','PUSH'].includes(row.channel)).map(row=>row.id);
+    const ids=rows.filter(row=>row.direction==='inbound'&&row.purpose==='DIRECT'&&['IN_APP','PUSH','TELEGRAM'].includes(row.channel)).map(row=>row.id);
     const read=await markLegacyThreadRead(this.prisma,tenantId,ids);
     const updated=new Map(read.map(row=>[row.id,row]));
     return rows.reverse().map(row=>({...row,...updated.get(row.id)}));
@@ -82,7 +89,8 @@ export class CommunicationHistoryService {
 
   async listThreads(tenantId: string, limit = 200) {
     const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 200)));
-    return this.prisma.$queryRaw<CommunicationHistoryRow[]>`
+    await this.expireUnconfirmedExternal(tenantId);
+    const rows=await this.prisma.$queryRaw<CommunicationHistoryRow[]>`
       WITH history AS (
         SELECT m."id", m."tenantId", m."personPhone", m."uei", m."direction", m."kind", m."purpose", m."channel", CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END AS "body", CASE WHEN m."deletedAt" IS NOT NULL THEN '[]'::jsonb ELSE m."attachments" END AS "attachments",
           m."externalMessageId", m."externalThreadId", m."status", m."createdAt", m."sentAt", m."deliveredAt",
@@ -99,33 +107,28 @@ export class CommunicationHistoryService {
         SELECT ('notification:' || n."id") AS "id", n."tenantId", n."personPhone", n."uei", 'system' AS "direction",
           'notification' AS "kind", n."purpose" AS "purpose", 'IN_APP' AS "channel",
           CASE WHEN n."body" = '' THEN n."title" ELSE n."title" || E'\n' || n."body" END AS "body",
-          '[]'::jsonb AS "attachments", '' AS "externalMessageId", n."entityId" AS "externalThreadId", d."status", n."createdAt", d."sentAt",
+          '[]'::jsonb AS "attachments", '' AS "externalMessageId", '' AS "externalThreadId", d."status", n."createdAt", d."sentAt",
           d."deliveredAt", d."readAt", d."failedAt", d."error", '' AS "display"
         FROM "Notification" n
         INNER JOIN "NotificationDelivery" d ON d."notificationId" = n."id" AND d."tenantId" = n."tenantId" AND d."channel" = 'IN_APP'
         WHERE n."tenantId" = ${tenantId}
+      ), classified AS (
+        SELECT *,CASE
+          WHEN "channel"='TELEGRAM' AND "externalThreadId"<>'' THEN 'telegram:' || "externalThreadId"
+          WHEN "uei"<>'' AND "uei"<>'0000' THEN 'uei:' || "uei"
+          WHEN "personPhone"<>'' THEN 'phone:' || "personPhone"
+          ELSE NULL END AS "threadKey"
+        FROM history
       ), latest AS (
-        SELECT DISTINCT ON (
-          CASE
-            WHEN "personPhone" <> '' THEN 'phone:' || "personPhone"
-            WHEN "uei" <> '' THEN 'uei:' || "uei"
-            WHEN "channel" = 'TELEGRAM' AND "externalThreadId" <> '' THEN 'telegram:' || "externalThreadId"
-            ELSE NULL
-          END
-        ) * FROM history
-        WHERE "uei" <> '' OR "personPhone" <> '' OR ("channel" = 'TELEGRAM' AND "externalThreadId" <> '')
-        ORDER BY
-          CASE
-            WHEN "personPhone" <> '' THEN 'phone:' || "personPhone"
-            WHEN "uei" <> '' THEN 'uei:' || "uei"
-            WHEN "channel" = 'TELEGRAM' AND "externalThreadId" <> '' THEN 'telegram:' || "externalThreadId"
-            ELSE NULL
-          END,
-          "createdAt" DESC,
-          "id" DESC
+        SELECT DISTINCT ON ("threadKey") *,
+          (COUNT(*) FILTER (WHERE "direction"='inbound' AND "purpose"='DIRECT' AND "readAt" IS NULL AND "failedAt" IS NULL AND "status"<>'failed') OVER (PARTITION BY "threadKey"))::int AS "unreadCount"
+        FROM classified WHERE "threadKey" IS NOT NULL
+        ORDER BY "threadKey","createdAt" DESC,"id" DESC
       )
       SELECT * FROM latest ORDER BY "createdAt" DESC, "id" DESC LIMIT ${safeLimit}
     `;
+    // Telegram threads are technical peer identities, not phone or UEI cards.
+    return rows.map(row=>row.channel==='TELEGRAM'&&row.externalThreadId?{...row,personPhone:'',uei:''}:row);
   }
 
   async getPreferences(tenantId: string, input: { phone?: unknown; uei?: unknown }) {

@@ -240,7 +240,7 @@ export class CommunicationBroadcastService {
   private async ensureRateLimit(tenantId: string, nextCount: number) {
     const since = new Date(Date.now() - 60_000);
     const rows = await this.prisma.$queryRaw<Array<{ count: number }>>`
-      SELECT COALESCE(SUM("sentCount"), 0)::int AS "count" FROM "CommunicationBroadcastRun"
+      SELECT COALESCE(SUM("eligibleCount"), 0)::int AS "count" FROM "CommunicationBroadcastRun"
       WHERE "tenantId" = ${tenantId} AND "createdAt" >= ${since}
     `;
     const used = Number(rows[0]?.count || 0);
@@ -261,22 +261,25 @@ export class CommunicationBroadcastService {
       INSERT INTO "CommunicationBroadcastRun" ("id", "tenantId", "channel", "name", "body", "requestedCount", "eligibleCount", "sentCount", "failedCount", "status", "createdAt")
       VALUES (${runId}, ${tenantId}, ${preview.channel}, ${name}, ${body}, ${preview.requestedCount}, ${preview.eligibleCount}, 0, 0, 'sending', CURRENT_TIMESTAMP)
     `;
-    let sentCount = 0; let failedCount = 0; const failures: Array<{ personKey: string; phone: string; error: string }> = [];
+    let sentCount = 0; let failedCount = 0; let unknownCount=0; const failures: Array<{ personKey: string; phone: string; error: string }> = [];
     for (const recipient of preview.audience) {
       try {
         const renderedBody = this.renderTemplate(body, recipient);
-        await this.dispatch.send(tenantId, { phone: recipient.phone, uei: recipient.uei, channel: preview.channel, subject: name, body: renderedBody, purpose: 'MARKETING' });
-        sentCount += 1;
+        const result=await this.dispatch.send(tenantId, { phone: recipient.phone, uei: recipient.uei, channel: preview.channel, subject: name, body: renderedBody, purpose: 'MARKETING',expectedEmail:recipient.email });
+        if(result?.status==='sent'||result?.status==='delivered'||result?.status==='read')sentCount+=1;
+        else if(result?.status==='unknown'||result?.status==='processing'){
+          unknownCount+=1;failures.push({personKey:recipient.personKey,phone:recipient.phone,error:'Результат не подтверждён; не повторять отправку автоматически'});
+        }else {failedCount+=1;failures.push({personKey:recipient.personKey,phone:recipient.phone,error:result?.error||'Сообщение не отправлено'});}
       } catch (error) {
         failedCount += 1;
         failures.push({ personKey: recipient.personKey, phone: recipient.phone, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    const status = failedCount ? (sentCount ? 'partial' : 'failed') : 'sent';
+    const status=unknownCount?'unknown':failedCount?(sentCount?'partial':'failed'):'sent';
     await this.prisma.$executeRaw`
       UPDATE "CommunicationBroadcastRun" SET "sentCount" = ${sentCount}, "failedCount" = ${failedCount}, "status" = ${status}, "finishedAt" = CURRENT_TIMESTAMP
       WHERE "id" = ${runId} AND "tenantId" = ${tenantId}
     `;
-    return { runId, name, status, ...preview, sentCount, failedCount, failures };
+    return { runId, name, status, ...preview, sentCount, failedCount, unknownCount, failures };
   }
 }
