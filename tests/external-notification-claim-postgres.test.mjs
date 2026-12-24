@@ -128,7 +128,7 @@ test('External notification claims and uncertain delivery are durable across wor
     await assert.rejects(()=>smtp.send(tenantId,input),ProfessionalEmailRejectedError);
     smtp.yandexTransport=()=>({sendMail:async()=>{throw Error('connection lost after DATA')}});
     await assert.rejects(()=>smtp.send(tenantId,input),error=>!(error instanceof ProfessionalEmailRejectedError));
-    smtp.yandexTransport=()=>({sendMail:async()=>({messageId:'synthetic-message'})});
+    smtp.yandexTransport=()=>({sendMail:async()=>({messageId:'synthetic-message',accepted:[input.to],rejected:[]})});
     assert.equal((await smtp.send(tenantId,input)).messageId,'synthetic-message');
     // The existing Professional mail channel has the same durable claim, without touching
     // the separate owner-service Postbox outbox. Both workers read the same actual DB row.

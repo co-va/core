@@ -35,14 +35,14 @@ test('User and Professional share one direct conversation and exact read receipt
   },new NotificationDeliveryLogService(db));
   const messenger=new MessengerCoreService(db,communications,notifications);
   const CommunicationHistoryService=service('communication/communication-history.service','CommunicationHistoryService');
-  const history=new CommunicationHistoryService(db);
-  const dispatch=new CommunicationDispatchService(communications,history,messenger,{},{isAvailable:async()=>false},access);
+  const historyService=new CommunicationHistoryService(db);
+  const dispatch=new CommunicationDispatchService(communications,historyService,messenger,{},{isAvailable:async()=>false},access);
   const contacts=new AccountContactsService(db,{accountConsentState:async()=>({consents:[]})},{},{},{});
   const {Module}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
   class FixtureApp {}
   Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountMessengerController,CommunicationController,ProfessionalMessengerController],providers:[
     AccountGuard,JwtAuthGuard,{provide:PrismaService,useValue:db},{provide:AccountContactsService,useValue:contacts},
-    {provide:SaasAccessService,useValue:access},{provide:BusinessStateService,useValue:business},{provide:CommunicationDispatchService,useValue:dispatch},{provide:MessengerCoreService,useValue:messenger},{provide:CommunicationService,useValue:communications},{provide:CommunicationHistoryService,useValue:history},
+    {provide:SaasAccessService,useValue:access},{provide:BusinessStateService,useValue:business},{provide:CommunicationDispatchService,useValue:dispatch},{provide:MessengerCoreService,useValue:messenger},{provide:CommunicationService,useValue:communications},{provide:CommunicationHistoryService,useValue:historyService},
     ...[['telegram-bot.service','TelegramBotService'],['professional-email.service','ProfessionalEmailService'],['communication-broadcast.service','CommunicationBroadcastService']].map(([file,name])=>({provide:service('communication/'+file,name),useValue:{}})),
   ]})(FixtureApp);
   const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
@@ -265,7 +265,7 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.ok(extRows.every(row=>row.accountId===null&&row.createdAt.getTime()===telegramDate*1000));
     assert.equal(notices.length,noticeBefore+2,'Repeated external update does not push a second time');
     assert.equal(await db.person.count({where:{tenantId}}),peopleBefore,'Plain Telegram does not invent a person/account binding');
-    const threads=await history.listThreads(tenantId);
+    const threads=await historyService.listThreads(tenantId);
     assert.deepEqual(new Set(threads.filter(row=>row.channel==='TELEGRAM').map(row=>row.externalThreadId)),new Set([externalA,externalB]));
     assert.ok(threads.filter(row=>row.channel==='TELEGRAM').every(row=>row.unreadCount===1));
     let tgAttempts=0;
@@ -276,9 +276,9 @@ test('User and Professional share one direct conversation and exact read receipt
     const telegramUnknown=await bot.sendExternalThreadMessage(tenantId,{externalThreadId:externalA,body:'Uncertain Telegram attempt',purpose:'DIRECT'});
     assert.equal(telegramUnknown.status,'unknown');assert.equal(tgAttempts,2);
     assert.equal((await db.$queryRaw`SELECT count(*)::int count FROM "CommunicationMessage" WHERE "tenantId"=${tenantId} AND body='Uncertain Telegram attempt'`)[0].count,1);
-    const telegramHistory=await history.listThread(tenantId,{externalThreadId:externalA});
+    const telegramHistory=await historyService.listThread(tenantId,{externalThreadId:externalA});
     assert.ok(telegramHistory.some(row=>row.id===telegramSent.id));assert.ok(!telegramHistory.some(row=>row.body==='From Telegram B'));
-    const telegramUnread=(await history.listThreads(tenantId)).filter(row=>row.channel==='TELEGRAM');
+    const telegramUnread=(await historyService.listThreads(tenantId)).filter(row=>row.channel==='TELEGRAM');
     assert.equal(telegramUnread.find(row=>row.externalThreadId===externalA).unreadCount,0);assert.equal(telegramUnread.find(row=>row.externalThreadId===externalB).unreadCount,1);
     const originalFetch=globalThis.fetch;
     try{
