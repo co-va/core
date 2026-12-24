@@ -1,4 +1,4 @@
-import {communicationCanRead,communicationOwner,communicationEmailCanRead} from './communication-account-owner';
+import {communicationEmailCanRead} from './communication-account-owner';
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
@@ -64,41 +64,23 @@ export class MessengerCoreService {
 
   private async directConversation(tenantId:string,identity:Identity) {
     const personPhone=canonicalPhone(identity?.phone),uei=text(identity?.uei);
-    if(!personPhone&&!uei&&!identity.accountId)throw new BadRequestException('Не указан человек');
     const accountId=identity.accountId||await this.communications.resolveDirectAccount(tenantId,personPhone,uei);
-    const find=()=>accountId
-      ? this.prisma.$queryRaw<ConversationRow[]>`SELECT c.* FROM "MessengerConversation" c
-        WHERE c."tenantId"=${tenantId} AND c."type"='DIRECT' AND ${communicationCanRead('c',accountId)}
-        ORDER BY (c."uei"=${uei}) DESC,(c."accountId"=${accountId}) DESC,c."updatedAt" DESC LIMIT 1`
-      : this.prisma.$queryRaw<ConversationRow[]>`SELECT c.* FROM "MessengerConversation" c
-        WHERE c."tenantId"=${tenantId} AND c."type"='DIRECT' AND c."accountId" IS NULL
-          AND ((${uei}<>'' AND c."uei"=${uei}) OR (${uei}='' AND c."uei"='' AND ${personPhone}<>'' AND c."personPhone"=${personPhone}))
-        ORDER BY c."updatedAt" DESC LIMIT 1`;
+    if(!accountId)throw new BadRequestException('У контакта нет подтверждённого аккаунта для чата');
+    const find=()=>this.prisma.$queryRaw<ConversationRow[]>`SELECT c.* FROM "MessengerConversation" c
+      WHERE c."tenantId"=${tenantId} AND c."type"='DIRECT' AND c."accountId"=${accountId} AND c."recipientResolved" LIMIT 1`;
     const before=(await find())[0];
-    if(before){
-      if(accountId&&!before.accountId) {
-        const claimed=await this.prisma.$queryRaw<ConversationRow[]>`UPDATE "MessengerConversation" c
-          SET "accountId"=${communicationOwner('c')},"recipientResolved"=TRUE
-          WHERE c.id=${before.id} AND c."accountId" IS NULL AND ${communicationCanRead('c',accountId)}
-          RETURNING c.*`;
-        if(claimed[0])return claimed[0];
-        const reread=(await find())[0];
-        if(reread)return reread;
-      } else return before;
-    }
-    const id=randomUUID();
+    if(before)return before;
     await this.prisma.$executeRaw`INSERT INTO "MessengerConversation"
       ("id","tenantId","type","personPhone","uei","accountId","recipientResolved","createdAt","updatedAt")
-      VALUES (${id},${tenantId},'DIRECT',${personPhone},${uei},${accountId||null},TRUE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+      VALUES (${randomUUID()},${tenantId},'DIRECT',${personPhone},${uei},${accountId},TRUE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
       ON CONFLICT DO NOTHING`;
     const conversation=(await find())[0];
     if(!conversation)throw new BadRequestException('Не удалось создать диалог');
-    await this.ensureDirectParticipants(conversation);
     return conversation;
   }
 
   private async ensureDirectParticipants(conversation: ConversationRow) {
-    const personRef = conversation.uei || conversation.personPhone || conversation.accountId;
+    const personRef = conversation.accountId;
     await this.prisma.$executeRaw`
       INSERT INTO "MessengerParticipant" ("id", "conversationId", "kind", "refId", "display", "role", "joinedAt")
       VALUES (${randomUUID()}, ${conversation.id}, 'PROFESSIONAL', ${conversation.tenantId}, '', 'OWNER', CURRENT_TIMESTAMP)
@@ -107,8 +89,10 @@ export class MessengerCoreService {
     if (personRef) {
       await this.prisma.$executeRaw`
         INSERT INTO "MessengerParticipant" ("id", "conversationId", "kind", "refId", "display", "role", "joinedAt")
-        VALUES (${randomUUID()}, ${conversation.id}, 'PERSON', ${personRef}, '', 'MEMBER', CURRENT_TIMESTAMP)
-        ON CONFLICT ("conversationId", "kind", "refId") DO NOTHING
+        SELECT ${randomUUID()}, ${conversation.id}, 'PERSON', ${personRef}, '', 'MEMBER', CURRENT_TIMESTAMP
+        WHERE NOT EXISTS(SELECT 1 FROM "MessengerParticipant" p WHERE p."conversationId"=${conversation.id}
+          AND p."kind"='PERSON' AND p."leftAt" IS NULL)
+        ON CONFLICT ("conversationId", "kind", "refId") DO UPDATE SET "leftAt"=NULL
       `;
     }
   }
@@ -122,9 +106,9 @@ export class MessengerCoreService {
         ? await this.prisma.$queryRaw<ParticipantRow[]>`SELECT p.* FROM "MessengerParticipant" p
           JOIN "MessengerConversation" c ON c.id=p."conversationId"
           WHERE c.id=${conversationId} AND p."kind"='PERSON' AND p."leftAt" IS NULL AND (
-            (c."type"='DIRECT' AND ${communicationCanRead('c',identity.accountId)})
+            (c."type"='DIRECT' AND c."accountId"=${identity.accountId} AND c."recipientResolved")
             OR (c."type"<>'DIRECT' AND p."refId"=${refId}))
-          LIMIT 1`
+          ORDER BY (p."refId"=${identity.accountId}) DESC,p."joinedAt",p.id LIMIT 1`
         : await this.prisma.$queryRaw<ParticipantRow[]>`SELECT p.* FROM "MessengerParticipant" p
           JOIN "MessengerConversation" c ON c.id=p."conversationId"
           WHERE c.id=${conversationId} AND p."kind"='PERSON' AND p."refId"=${refId} AND p."leftAt" IS NULL
@@ -157,8 +141,7 @@ export class MessengerCoreService {
   ) {
     // The target identity describes the dialog, not the authenticated caller.
     const author=await this.participant(conversation.id,actor,identity);
-    const provenOwner=conversation.accountId||((await this.prisma.$queryRaw<Array<{owner:string|null}>>`
-      SELECT ${communicationOwner('c')} AS owner FROM "MessengerConversation" c WHERE c.id=${conversation.id} AND c."tenantId"=${tenantId}`)[0]?.owner);
+    const provenOwner=conversation.accountId;
     if(!provenOwner)throw new BadRequestException('У контакта нет подтверждённого аккаунта для чата');
     const replyToId=text(input.replyToId);
     if(replyToId) {
@@ -166,8 +149,10 @@ export class MessengerCoreService {
       if(actor==='person'){const reply=await this.messageById(tenantId,replyToId);if(reply)await this.assertMessageAccess(reply,actor,identity);}
     }
     const kind=text(input.kind).toLowerCase()||(Array.isArray(input.attachments)&&input.attachments.length?'media':'message');
+    const recipient=await this.prisma.account.findUnique({where:{id:provenOwner},select:{phone:true}});
+    if(!recipient)throw new BadRequestException('Аккаунт диалога не найден');
     const created=await this.communications.recordMessage(tenantId,{
-      phone:conversation.personPhone,uei:conversation.uei,
+      phone:recipient.phone,uei:text(identity.uei)||conversation.uei,
       direction:actor==='professional'?'outbound':'inbound',
       kind,purpose:'DIRECT',channel:'IN_APP',body:input.body,attachments:input.attachments,status:'sent',
     },{
@@ -229,7 +214,7 @@ export class MessengerCoreService {
         FROM "CommunicationMessage" m
         WHERE m."tenantId"=${tenant} AND (
           (m."conversationId"=${conversationId} AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH')
-            AND (${actor==='professional'} OR NOT (${isDirect}) OR ${communicationCanRead('m',identity.accountId||'')}))
+            AND (NOT (${isDirect}) OR (${owner}<>'' AND m."accountId"=${owner} AND m."recipientResolved")))
           OR (${isDirect} AND ${owner}<>'' AND ${communicationEmailCanRead(owner)})
         )
         UNION ALL
@@ -276,8 +261,8 @@ export class MessengerCoreService {
   async conversations(tenantId: string, actor: MessengerActor, identity: Identity = {}, includeHistorySummary = false) {
     const personRef=identityRef(identity);
     const owner=actor==='professional'?Prisma.sql`COALESCE(c."accountId",'')`:(identity.accountId||'');
-    const access=actor==='professional'?Prisma.sql`TRUE`:Prisma.sql`(
-      (c."type"='DIRECT' AND ${communicationCanRead('c',identity.accountId||'')})
+    const access=actor==='professional'?Prisma.sql`(c."type"<>'DIRECT' OR (c."accountId" IS NOT NULL AND c."recipientResolved"))`:Prisma.sql`(
+      (c."type"='DIRECT' AND c."accountId"=${identity.accountId||''} AND c."recipientResolved")
       OR (c."type"<>'DIRECT' AND EXISTS(SELECT 1 FROM "MessengerParticipant" p WHERE p."conversationId"=c.id
         AND p."kind"='PERSON' AND p."refId"=${personRef} AND p."leftAt" IS NULL)))`;
     const unreadDirection=actor==='professional'?'inbound':'outbound';
@@ -379,7 +364,7 @@ export class MessengerCoreService {
     if(actor==='professional')return;
     if(!identity.accountId)throw new ForbiddenException('Нет доступа к сообщению');
     const rows=await this.prisma.$queryRaw<Array<{ok:boolean}>>`SELECT
-      (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId)}) AS ok
+      (c."type"<>'DIRECT' OR (m."accountId"=${identity.accountId} AND m."recipientResolved")) AS ok
       FROM "CommunicationMessage" m JOIN "MessengerConversation" c ON c.id=m."conversationId"
       WHERE m.id=${message.id} AND m."tenantId"=${message.tenantId}`;
     if(!rows[0]?.ok)throw new ForbiddenException('Нет доступа к сообщению');

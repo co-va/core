@@ -376,6 +376,74 @@ test('User and Professional share one direct conversation and exact read receipt
     await assert.rejects(()=>smtp.send(tenantId,{to:emailA,subject:'Test',html:'Test'}),error=>error instanceof ProfessionalEmailRejectedError);
     console.log('PASS exact EMAIL contact, consent, confirmed/unknown/rejected receipt, verified email and one service notification in unified account history, no push copy or foreign history; provider ACK and rejection classification');
 
+    // Before the Account audit, the actual Professional Person audit already
+    // recorded contact -> Account associations. Retiming isolated fixture
+    // facts reproduces old rows from that writer without guessing by current UEI.
+    const professionalDates=await db.$queryRaw`SELECT finished_at AT TIME ZONE 'UTC' as "professionalAt"
+      FROM "_prisma_migrations" WHERE migration_name='20261019170000_professional_history' AND rolled_back_at IS NULL`;
+    const personAuditAt=professionalDates[0].professionalAt.getTime();
+    assert.ok(auditAt>personAuditAt+2);
+    const legacyAt=new Date(Math.floor((personAuditAt+auditAt)/2)),associationAt=new Date(legacyAt.getTime()-1);
+    const legacyToken=await seed('K011',true),legacyOwner=clients.at(-1),legacyPhone=phones.K011.slice(1);
+    await db.account.update({where:{id:legacyOwner},data:{createdAt:associationAt}});
+    await db.accountTenantLink.update({where:{accountId_tenantId:{accountId:legacyOwner,tenantId}},data:{createdAt:associationAt}});
+    await db.accountContact.create({data:{accountId:legacyOwner,type:'PHONE',value:legacyPhone,isPrimary:true}});
+    await db.$executeRaw`UPDATE "BusinessHistoryEvent" SET "recordedAt"=${associationAt}
+      WHERE "tenantId"=${tenantId} AND "entityType"='person' AND "entityId"='K011' AND "eventType"='insert'`;
+    const legacyMessage=randomUUID();
+    await db.$executeRaw`INSERT INTO "CommunicationMessage" (id,"tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","recipientResolved","createdAt")
+      VALUES (${legacyMessage},${tenantId},${legacyPhone},'OLD-UEI','inbound','message','DIRECT','IN_APP','Historical Account message before Account audit','sent',TRUE,${legacyAt})`;
+    assert.equal((await db.$queryRaw`SELECT chat_historical_person_owner(${tenantId},${legacyPhone},'OLD-UEI',${legacyAt}) AS owner`)[0].owner,legacyOwner);
+    // A real conflicting historical contact bound to another Account precludes any claim.
+    const conflictToken=await seed('L012',true),conflictOwner=clients.at(-1),conflictPhone=phones.L012.slice(1);
+    await db.account.update({where:{id:conflictOwner},data:{createdAt:associationAt}});
+    await db.accountTenantLink.update({where:{accountId_tenantId:{accountId:conflictOwner,tenantId}},data:{createdAt:associationAt}});
+    await db.accountContact.create({data:{accountId:conflictOwner,type:'PHONE',value:conflictPhone,isPrimary:true}});
+    await db.person.create({data:{tenantId,key:'CONFLICT_L012',data:{key:'CONFLICT_L012',name:'Conflicting historical link',phones:[phones.L012],accounts:[legacyOwner]}}});
+    await db.$executeRaw`UPDATE "BusinessHistoryEvent" SET "recordedAt"=${associationAt}
+      WHERE "tenantId"=${tenantId} AND "entityType"='person' AND "entityId" IN ('L012','CONFLICT_L012') AND "eventType"='insert'`;
+    const conflictMessage=randomUUID();
+    await db.$executeRaw`INSERT INTO "CommunicationMessage" (id,"tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","recipientResolved","createdAt")
+      VALUES (${conflictMessage},${tenantId},${conflictPhone},'','inbound','message','DIRECT','IN_APP','Unproved conflicting old message','sent',TRUE,${legacyAt})`;
+    assert.equal((await db.$queryRaw`SELECT chat_historical_person_owner(${tenantId},${conflictPhone},'',${legacyAt}) AS owner`)[0].owner,null);
+    // Reproduce pre-migration split conversations in the isolated database.
+    const kOpen=await call(user+'/direct',legacyToken,'POST',{});assert.equal(kOpen.code,201);
+    await db.$executeRawUnsafe('DROP INDEX "MessengerConversation_direct_account_key"');
+    await db.$executeRawUnsafe('CREATE UNIQUE INDEX "MessengerConversation_direct_account_key" ON "MessengerConversation" ("tenantId","accountId","uei") WHERE "type"=\'DIRECT\' AND "accountId" IS NOT NULL');
+    const duplicate=randomUUID();
+    await db.$executeRaw`INSERT INTO "MessengerConversation" (id,"tenantId","type","personPhone","uei","accountId","recipientResolved","createdAt","updatedAt")
+      VALUES (${duplicate},${tenantId},'DIRECT',${legacyPhone},'OTHER-UEI',${legacyOwner},TRUE,${legacyAt},${legacyAt})`;
+    const existingOld=await communications.recordMessage(tenantId,{phone:legacyPhone,uei:'OTHER-UEI',direction:'outbound',kind:'message',purpose:'DIRECT',channel:'IN_APP',body:'Original second dialog',status:'sent'},{accountId:legacyOwner,conversationId:duplicate});
+    const oldSnapshot=await db.$queryRaw`SELECT id,body,"createdAt",status FROM "CommunicationMessage" WHERE id IN (${legacyMessage},${existingOld.id}) ORDER BY id`;
+    const migration=readFileSync(new URL('../server/prisma/migrations/20261224120000_direct_account_pair/migration.sql',import.meta.url),'utf8');
+    const statements=migration.replace(/^BEGIN;\n/,'').replace(/\nCOMMIT;\s*$/,'')
+      .split(/^(?=CREATE OR REPLACE FUNCTION|WITH proven AS|DO \$\$|WITH ranked AS|DROP INDEX|CREATE UNIQUE INDEX)/m)
+      .filter(x=>/^(CREATE OR REPLACE FUNCTION|WITH proven AS|DO \$\$|WITH ranked AS|DROP INDEX|CREATE UNIQUE INDEX)/.test(x));
+    assert.equal(statements.length,7);
+    const migrate=()=>db.$transaction(async tx=>{for(const sql of statements)await tx.$executeRawUnsafe(sql);});
+    await migrate();await migrate();
+    const kList=(await call(user+'/conversations',legacyToken)).data;
+    assert.equal(kList.length,1);
+    assert.deepEqual(await db.$queryRaw`SELECT id,body,"createdAt",status FROM "CommunicationMessage" WHERE id IN (${legacyMessage},${existingOld.id}) ORDER BY id`,oldSnapshot);
+    assert.deepEqual(new Set((await call(user+'/conversations/'+kList[0].id+'/messages',legacyToken)).data.map(r=>r.id)),new Set([legacyMessage,existingOld.id]));
+    assert.deepEqual((await db.$queryRaw`SELECT "accountId","conversationId" FROM "CommunicationMessage" WHERE id=${conflictMessage}`)[0],{accountId:null,conversationId:null});
+    assert.equal((await call(user+'/conversations/'+kList[0].id+'/messages',conflictToken)).code,403);
+    assert.equal((await call(user+'/direct',legacyToken,'POST',{})).data.id,kList[0].id);
+    // Master may link records under a common UEI. Two technical Accounts are
+    // still separate private chat participants, and changing UEI cannot split a chat.
+    const shared=await db.ueiState.findUnique({where:{tenantId}});
+    await db.ueiState.update({where:{tenantId},data:{data:{...shared.data,relations:{...shared.data.relations,'person:K011':'SHARED','person:L012':'SHARED'},entities:{...shared.data.entities,SHARED:{owner:{type:'person',id:'K011'},members:['person:K011','person:L012']}}}}});
+    assert.equal((await call(user+'/direct',legacyToken,'POST',{})).data.id,kList[0].id);
+    assert.equal((await call(user+'/conversations/'+kList[0].id+'/messages',conflictToken)).code,403);
+    const lOpen=await call(user+'/direct',conflictToken,'POST',{});assert.equal(lOpen.code,201);assert.notEqual(lOpen.data.id,kList[0].id);
+    assert.deepEqual((await call(user+'/conversations/'+lOpen.data.id+'/messages',conflictToken)).data,[]);
+    const refused=await call('/communications/chat/messages',prof,'POST',{channel:'PUSH',uei:'SHARED',body:'Must not choose an arbitrary Account'});
+    assert.equal(refused.code,400);
+    const directed=await call('/communications/chat/messages',prof,'POST',{channel:'PUSH',phone:phones.L012,uei:'SHARED',body:'Exact technical Account'});
+    assert.equal(directed.code,201,JSON.stringify(directed.data));
+    assert.equal(directed.data.conversationId,lOpen.data.id);
+    assert.equal((await call(user+'/conversations/'+kList[0].id+'/messages',conflictToken)).code,403);
+    console.log('PASS historical exact Account ownership from recorded Person association, conflicting old history isolated, one direct conversation per Account despite UEI changes and linked master cards');
     console.log('PASS real isolated PostgreSQL/HTTP: User creates and sends, Professional reads and replies, User reads, same conversation, unauthorised contacts denied');
   } finally{
     if(tenant){await db.$executeRaw`DELETE FROM "NotificationDelivery" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "Notification" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "MessengerConversation" WHERE "tenantId"=${tenant.id}`;await db.tenant.delete({where:{id:tenant.id}});}

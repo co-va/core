@@ -40,8 +40,10 @@ export async function resolveDirectAccount(prisma:PrismaService,businessState:Bu
           if(identity?.uei===uei)exact.push(row.id);
         }
         if(exact.length) {
-          const matched=valid.find(row=>exact.includes(row.id)&&canonicalPhone(row.phone)===phone);
-          return matched?.id||exact.sort()[0];
+          const matched=valid.filter(row=>exact.includes(row.id)&&canonicalPhone(row.phone)===phone);
+          if(matched.length===1)return matched[0].id;
+          if(exact.length===1)return exact[0];
+          throw new BadRequestException('Выберите конкретный аккаунт контакта');
         }
         throw new BadRequestException('Связь клиента с диалогом изменена');
       }
@@ -65,10 +67,6 @@ export async function verifiedDirectEmailOwner(prisma:PrismaService,businessStat
   if(rows.length!==1)return '';
   const selected=await resolveDirectAccount(prisma,businessState,tenantId,phone,uei);
   if(selected===rows[0].id)return selected;
-  if(selected&&text(uei)) {
-    const identity=await businessState.bookingIdentityForAccount(tenantId,rows[0].id);
-    if(identity?.uei===text(uei)&&identity.accountIds.includes(selected))return rows[0].id;
-  }
   return '';
 }
 
