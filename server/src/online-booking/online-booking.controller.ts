@@ -3,6 +3,7 @@ import type { Request } from 'express';
 import { AccountRecordService } from '../account/account-record.service';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CommunicationService } from '../communication/communication.service';
+import { MessengerCoreService } from '../communication/messenger-core.service';
 import { AccountDocumentService } from '../document-registry/account-document.service';
 import { NotificationEventService } from '../notification/notification-event.service';
 import { NotificationService } from '../notification/notification.service';
@@ -25,6 +26,7 @@ export class OnlineBookingController {
     private readonly notificationEvents: NotificationEventService,
     private readonly communications: CommunicationService,
     private readonly personIdentity: PersonIdentityService,
+    private readonly messenger: MessengerCoreService,
   ) {}
 
   private accountTelegramSettings() {
@@ -291,17 +293,9 @@ export class OnlineBookingController {
     const attachments = Array.isArray(body?.attachments) ? body.attachments : [];
     if (!message && !attachments.length) throw new BadRequestException('Пустое сообщение');
     const context = await this.booking.accountTenantContactContext(tenantId, request.accountAuth!.accountId);
-    return this.communications.recordMessage(tenantId, {
-      phone: context.phone,
-      uei: context.uei,
-      direction: 'inbound',
-      kind: attachments.length ? 'media' : 'message',
-      purpose: 'DIRECT',
-      channel: 'IN_APP',
-      body: message,
-      attachments,
-      status: 'sent',
-    },{accountId:request.accountAuth!.accountId});
+    return this.messenger.recordDirectMessage(tenantId,'person',{
+      phone:context.phone,uei:context.uei,accountId:request.accountAuth!.accountId,
+    },{body:message,attachments});
   }
 
   @UseGuards(AccountGuard, BookingPdnConsentGuard)

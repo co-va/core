@@ -49,6 +49,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   ...[['event/event.service','EventService'],['note/note.service','NoteService'],['profile/profile.service','ProfileService'],
        ['online-booking/online-booking.service','OnlineBookingService'],['account/account-record.service','AccountRecordService'],
        ['document-registry/account-document.service','AccountDocumentService'],['communication/communication.service','CommunicationService'],
+       ['communication/messenger-core.service','MessengerCoreService'],
        ['online-booking/person-identity.service','PersonIdentityService']].map(([p,n])=>({provide:get(p,n),useValue:{}}))
  ]})(App);
  const api=await NestFactory.create(App,{logger:false,abortOnError:false});

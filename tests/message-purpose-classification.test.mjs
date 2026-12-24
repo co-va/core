@@ -31,7 +31,7 @@ assert.match(communication, /"kind", "purpose", "channel"/);
 assert.match(dispatch, /purpose: MessagePurpose/);
 assert.match(controller, /purpose: 'DIRECT'/);
 assert.match(broadcast, /purpose: 'MARKETING'/);
-assert.match(bookingAccount, /purpose: 'DIRECT'/);
+assert.match(bookingAccount, /this\.messenger\.recordDirectMessage\(tenantId,'person'/);
 assert.match(bookingFlow, /createEventForPerson\([\s\S]*type: 'booking\.created'/);
 
 // Lifecycle events have one classification source: the event catalog. They are SERVICE, not SYSTEM.

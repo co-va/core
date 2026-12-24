@@ -18,7 +18,7 @@ export async function markMessengerConversationRead(
     WHERE "tenantId" = ${tenantId}
       AND "conversationId" = ${conversationId}
       AND "purpose" = 'DIRECT'
-      AND "channel" = 'IN_APP'
+      AND "channel" IN ('IN_APP','PUSH')
       AND "direction" = ${direction}
       AND "readAt" IS NULL
       AND "failedAt" IS NULL

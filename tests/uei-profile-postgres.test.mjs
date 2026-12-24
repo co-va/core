@@ -462,6 +462,12 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     const groupMessage=await messenger.sendToConversation(sharedTid,ordinaryGroup.id,'professional',{}, {body:'Existing ordinary group message'});
     const groupList=await request(otherHeaders,sharedRoute+'/'+ordinaryGroup.id+'/messages');assert.equal(groupList.status,200);
     assert.ok((await groupList.json()).some(row=>row.id===groupMessage.id));
+    const oldWriter=await request(otherHeaders,'/online-booking/'+chatTid+'/account/chat/messages','POST',{body:'New message via existing legacy entry'});
+    assert.equal(oldWriter.status,201,await (oldWriter.ok?Promise.resolve(''):oldWriter.clone().text()));
+    const oldWriterMessage=await oldWriter.json();
+    assert.equal(oldWriterMessage.conversationId,bConversation);
+    assert.ok(oldWriterMessage.authorParticipantId);
+    console.log('PASS legacy User writer uses the canonical conversation and never creates detached messages');
     console.log('PASS: PostgreSQL actual account Messenger/legacy chat routes reject foreign read/send/edit/delete/reaction on reused phone, exact owner retained, invalid reply and aborted message are atomic, valid direct reply/poll/vote/forward and badges');
     console.log('PASS: PostgreSQL previous phone-key route leaked on actual phone reuse; exact recipient Account, stable/outbox provenance, deleted history/seen and badge retain only rightful owner; verified Telegram/queued destination/forged ID protected');
 

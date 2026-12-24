@@ -229,7 +229,7 @@ export class MessengerCoreService {
         "externalMessageId", "externalThreadId", "status", "createdAt", "sentAt", "deliveredAt", "readAt", "failedAt", "error",
         "conversationId", "authorParticipantId", "replyToId", "forwardedFromId", "editedAt", "deletedAt", "pinnedAt", "reactions", "poll"
       FROM "CommunicationMessage" m
-      WHERE m."tenantId"=${tenantId} AND m."conversationId"=${conversationId} AND m."purpose"='DIRECT' AND m."channel"='IN_APP'
+      WHERE m."tenantId"=${tenantId} AND m."conversationId"=${conversationId} AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH')
         AND (${actor==='professional'||conversation.type!=='DIRECT'} OR ${communicationCanRead('m',identity.accountId||'')})
       ORDER BY m."createdAt" ASC,m.id ASC LIMIT ${safeLimit}
     `;
@@ -242,24 +242,24 @@ export class MessengerCoreService {
     const rows = actor === 'professional'
       ? await this.prisma.$queryRaw<any[]>`
           SELECT c.*,
-            COALESCE((SELECT m."body" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."channel" = 'IN_APP' ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
-            (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."channel" = 'IN_APP' ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
-            (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."channel" = 'IN_APP' AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL) AS "unreadCount"
+            COALESCE((SELECT CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
+            (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
+            (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL) AS "unreadCount"
           FROM "MessengerConversation" c
           WHERE c."tenantId" = ${tenantId}
-          ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."channel" = 'IN_APP'), c."updatedAt") DESC
+          ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH')), c."updatedAt") DESC
         `
       : await this.prisma.$queryRaw<any[]>`
           SELECT c.*,
-            COALESCE((SELECT m."body" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."channel" = 'IN_APP' AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
-            (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."channel" = 'IN_APP' AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
-            (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."channel" = 'IN_APP' AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL) AS "unreadCount"
+            COALESCE((SELECT CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1), '') AS "body",
+            (SELECT m."createdAt" FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) ORDER BY m."createdAt" DESC, m."id" DESC LIMIT 1) AS "lastMessageAt",
+            (SELECT COUNT(*)::int FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')}) AND m."direction" = ${unreadDirection} AND m."readAt" IS NULL AND m."failedAt" IS NULL) AS "unreadCount"
           FROM "MessengerConversation" c
           WHERE c."tenantId"=${tenantId} AND (
             (c."type"='DIRECT' AND ${communicationCanRead('c',identity.accountId||'')})
             OR (c."type"<>'DIRECT' AND EXISTS(SELECT 1 FROM "MessengerParticipant" p WHERE p."conversationId"=c.id
               AND p."kind"='PERSON' AND p."refId"=${personRef} AND p."leftAt" IS NULL)))
-          ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."channel" = 'IN_APP' AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')})), c."updatedAt") DESC
+          ORDER BY COALESCE((SELECT MAX(m."createdAt") FROM "CommunicationMessage" m WHERE m."conversationId" = c."id" AND m."purpose" = 'DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND (c."type"<>'DIRECT' OR ${communicationCanRead('m',identity.accountId||'')})), c."updatedAt") DESC
         `;
     return rows.map(({accountId,recipientResolved,...row})=>row);
   }
@@ -464,7 +464,7 @@ export class MessengerCoreService {
           "externalMessageId", "externalThreadId", "status", "createdAt", "sentAt", "deliveredAt", "readAt", "failedAt", "error",
           "conversationId", "authorParticipantId", "replyToId", "forwardedFromId", "editedAt", "deletedAt", "pinnedAt", "reactions", "poll"
         FROM "CommunicationMessage" m
-        WHERE m."tenantId"=${tenantId} AND m."conversationId"=${conversationId} AND m."channel"='IN_APP' AND m."deletedAt" IS NULL AND m."body" ILIKE ${pattern}
+        WHERE m."tenantId"=${tenantId} AND m."conversationId"=${conversationId} AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH') AND m."deletedAt" IS NULL AND m."body" ILIKE ${pattern}
           AND (${actor==='professional'||conversation.type!=='DIRECT'} OR ${communicationCanRead('m',identity.accountId||'')})
         ORDER BY "createdAt" DESC LIMIT 100
       `;
@@ -476,7 +476,7 @@ export class MessengerCoreService {
         "externalMessageId", "externalThreadId", "status", "createdAt", "sentAt", "deliveredAt", "readAt", "failedAt", "error",
         "conversationId", "authorParticipantId", "replyToId", "forwardedFromId", "editedAt", "deletedAt", "pinnedAt", "reactions", "poll"
       FROM "CommunicationMessage"
-      WHERE "tenantId" = ${tenantId} AND "channel" = 'IN_APP' AND "deletedAt" IS NULL AND "body" ILIKE ${pattern}
+      WHERE "tenantId" = ${tenantId} AND "purpose" = 'DIRECT' AND "channel" IN ('IN_APP','PUSH') AND "deletedAt" IS NULL AND "body" ILIKE ${pattern}
       ORDER BY "createdAt" DESC LIMIT 100
     `;
     return rows.map(normalizeMessage);
