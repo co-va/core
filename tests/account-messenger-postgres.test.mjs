@@ -429,7 +429,7 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.deepEqual((await db.$queryRaw`SELECT "accountId","conversationId" FROM "CommunicationMessage" WHERE id=${conflictMessage}`)[0],{accountId:null,conversationId:null});
     assert.equal((await call(user+'/conversations/'+kList[0].id+'/messages',conflictToken)).code,403);
     assert.equal((await call(user+'/direct',legacyToken,'POST',{})).data.id,kList[0].id);
-    // Master may link records under a common UEI. Two technical Accounts are
+    // Professional may link records under a common UEI. Two technical Accounts are
     // still separate private chat participants, and changing UEI cannot split a chat.
     const shared=await db.ueiState.findUnique({where:{tenantId}});
     await db.ueiState.update({where:{tenantId},data:{data:{...shared.data,relations:{...shared.data.relations,'person:K011':'SHARED','person:L012':'SHARED'},entities:{...shared.data.entities,SHARED:{owner:{type:'person',id:'K011'},members:['person:K011','person:L012']}}}}});
@@ -443,18 +443,18 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.equal(directed.code,201,JSON.stringify(directed.data));
     assert.equal(directed.data.conversationId,lOpen.data.id);
     assert.equal((await call(user+'/conversations/'+kList[0].id+'/messages',conflictToken)).code,403);
-    const masterList=await call('/communications/chat/threads',prof);
-    assert.equal(masterList.code,200);
-    assert.equal(masterList.data.filter(row=>row.threadKey==='account:'+legacyOwner).length,1);
-    assert.equal(masterList.data.filter(row=>row.threadKey==='account:'+conflictOwner).length,1);
-    const masterK=await call('/communications/chat/thread?phone='+encodeURIComponent(phones.K011),prof);
-    assert.equal(masterK.code,200);
-    assert.ok(masterK.data.some(row=>row.id===legacyMessage));
-    assert.ok(!masterK.data.some(row=>row.id===directed.data.id||row.id===conflictMessage));
-    const masterL=await call('/communications/chat/thread?phone='+encodeURIComponent(phones.L012),prof);
-    assert.ok(masterL.data.some(row=>row.id===directed.data.id));
-    assert.ok(!masterL.data.some(row=>row.id===legacyMessage));
-    console.log('PASS historical exact Account ownership from recorded Person association, conflicting old history isolated, one direct conversation per Account despite UEI changes and linked master cards');
+    const professionalList=await call('/communications/chat/threads',prof);
+    assert.equal(professionalList.code,200);
+    assert.equal(professionalList.data.filter(row=>row.threadKey==='account:'+legacyOwner).length,1);
+    assert.equal(professionalList.data.filter(row=>row.threadKey==='account:'+conflictOwner).length,1);
+    const professionalK=await call('/communications/chat/thread?phone='+encodeURIComponent(phones.K011),prof);
+    assert.equal(professionalK.code,200);
+    assert.ok(professionalK.data.some(row=>row.id===legacyMessage));
+    assert.ok(!professionalK.data.some(row=>row.id===directed.data.id||row.id===conflictMessage));
+    const professionalL=await call('/communications/chat/thread?phone='+encodeURIComponent(phones.L012),prof);
+    assert.ok(professionalL.data.some(row=>row.id===directed.data.id));
+    assert.ok(!professionalL.data.some(row=>row.id===legacyMessage));
+    console.log('PASS historical exact Account ownership from recorded Person association, conflicting old history isolated, one direct conversation per Account despite UEI changes and linked Professional cards');
     console.log('PASS real isolated PostgreSQL/HTTP: User creates and sends, Professional reads and replies, User reads, same conversation, unauthorised contacts denied');
   } finally{
     if(tenant){await db.$executeRaw`DELETE FROM "NotificationDelivery" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "Notification" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "MessengerConversation" WHERE "tenantId"=${tenant.id}`;await db.tenant.delete({where:{id:tenant.id}});}
