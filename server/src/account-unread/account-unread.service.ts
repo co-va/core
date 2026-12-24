@@ -65,6 +65,7 @@ export class AccountUnreadService {
         AND ${communicationCanRead('m',accountId)}
         AND m."direction" = 'outbound'
         AND m."purpose" = 'DIRECT'
+        AND m."channel" IN ('IN_APP','PUSH') AND m."conversationId" IS NOT NULL AND m."deletedAt" IS NULL
         AND m."readAt" IS NULL
         AND m."failedAt" IS NULL
         AND m."status" <> 'failed'
@@ -79,6 +80,7 @@ export class AccountUnreadService {
        AND l."tenantId" = m."tenantId"
       WHERE ${communicationCanRead('m',accountId)} AND m."direction" = 'outbound'
         AND m."purpose" = 'DIRECT'
+        AND m."channel" IN ('IN_APP','PUSH') AND m."conversationId" IS NOT NULL AND m."deletedAt" IS NULL
         AND m."readAt" IS NULL
         AND m."failedAt" IS NULL
         AND m."status" <> 'failed'

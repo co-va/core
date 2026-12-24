@@ -38,7 +38,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
   const online=new OnlineBookingService(db,{},documents,business,{}, {}, {},identity,{}, {}, {}, {assertRealOperationsAllowed:async()=>{}});
   const directNotices=[];
   const communications=new CommunicationService(db,business,{pushToTenantOwner:async(...args)=>{directNotices.push(args);}});
-  const messenger=new MessengerCoreService(db,communications);
+  const messenger=new MessengerCoreService(db,communications,{queueDirectChatPush:async()=>{}});
   const {Module}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
   const stubs=[
     ['account/account-record.service','AccountRecordService'],['account/account-contact-record.service','AccountContactRecordService'],
@@ -156,6 +156,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     assert.deepEqual(await db.accountContact.findMany({where:{accountId},orderBy:{type:'asc'}}),actualContacts);
     const unrelated=await update({name:'Synthetic Profile Updated'});
     assert.equal(unrelated.status,200);
+    assert.deepEqual(await db.accountContact.findMany({where:{accountId},orderBy:{type:'asc'}}),actualContacts,'Unchanged phone/email keep original contact ID and ownership timestamps');
     assert.deepEqual((await me()).profileData.telegrams,['@extra_3','@extra_4']);
     assert.equal((await me()).profileData.photo,realPhoto);
     // Global profile and every explicitly linked Prof card are one save, not

@@ -131,7 +131,7 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
         // Transport errors, incomplete responses and 5xx are not delivery facts.
         if (data.ok === false && Number.isInteger(data.error_code) && data.error_code >= 400 && data.error_code < 500)
           throw new TelegramRejectedError(message);
-        throw new BadRequestException(message);
+        throw new ServiceUnavailableException(message);
       }
       this.logger.log(`[telegram-api] ${method} ok ${Date.now() - startedAt}ms`);
       return data.result;
@@ -266,11 +266,11 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
   private async sendSystemMessage(connection: TelegramBotRow, chatId: string | number, body: string, replyMarkup: Record<string, any> | null = null) {
     const purpose: MessagePurpose = 'SYSTEM';
     if (!normalizeMessagePurpose(purpose)) throw new BadRequestException('Некорректный purpose системного сообщения');
-    return this.telegramApi(this.decryptToken(connection), 'sendMessage', {
-      chat_id: chatId,
-      text: body,
-      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-    });
+    return this.communications.submitExternalMessage(connection.tenantId,{
+      purpose,channel:'TELEGRAM',body,externalThreadId:String(chatId),
+    },async()=>String((await this.telegramApi(this.decryptToken(connection),'sendMessage',{
+      chat_id:chatId,text:body,...(replyMarkup?{reply_markup:replyMarkup}:{})
+    }))?.message_id||''), error=>error instanceof TelegramRejectedError);
   }
 
   async isExternalThreadAvailable(tenantId: string, externalThreadId: unknown) {
@@ -288,35 +288,10 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
     if (!body) throw new BadRequestException('Пустое сообщение');
     const identity = await this.communications.telegramThreadIdentity(tenantId, externalThreadId);
     if (!identity || !(await this.rowForTenant(tenantId))) throw new NotFoundException('Telegram-диалог недоступен');
-    try {
-      const result = await this.sendMessage(tenantId, externalThreadId, body);
-      return this.communications.recordMessage(tenantId, {
-        phone: identity.personPhone,
-        uei: identity.uei,
-        direction: 'outbound',
-        kind: 'message',
-        purpose,
-        channel: 'TELEGRAM',
-        body,
-        externalMessageId: String(result?.message_id || ''),
-        externalThreadId,
-        status: 'sent',
-      });
-    } catch (error) {
-      await this.communications.recordMessage(tenantId, {
-        phone: identity.personPhone,
-        uei: identity.uei,
-        direction: 'outbound',
-        kind: 'message',
-        purpose,
-        channel: 'TELEGRAM',
-        body,
-        externalThreadId,
-        status: 'failed',
-        error: errorMessage(error),
-      });
-      throw error;
-    }
+    return this.communications.submitExternalMessage(tenantId,{
+      phone:identity.personPhone,uei:identity.uei,purpose,channel:'TELEGRAM',body,externalThreadId,
+    },async()=>String((await this.sendMessage(tenantId,externalThreadId,body))?.message_id||''),
+      error=>error instanceof TelegramRejectedError||error instanceof NotFoundException);
   }
 
   private async dispatchAllTenants() {
@@ -408,6 +383,8 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
         allowed_updates: ['message'],
       }) as Array<Record<string, any>>;
       if (!Array.isArray(updates) || !updates.length) return;
+      const current=await this.rowForTenant(tenantId);
+      if(!current||current.id!==row.id)return;
       for (const update of updates) {
         const messageTimestampMs = Number(update?.message?.date || 0) * 1000;
         const predatesConnection = Number.isFinite(messageTimestampMs)
@@ -419,8 +396,8 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
         const nextOffset = Math.trunc(updateId) + 1;
         await this.prisma.$executeRaw`
           UPDATE "TelegramBotConnection"
-          SET "inboundOffset" = ${BigInt(nextOffset)}, "updatedAt" = CURRENT_TIMESTAMP
-          WHERE "tenantId" = ${tenantId}
+          SET "inboundOffset" = GREATEST("inboundOffset",${BigInt(nextOffset)}), "updatedAt" = CURRENT_TIMESTAMP
+          WHERE "tenantId" = ${tenantId} AND "id"=${row.id}
         `;
         row.inboundOffset = BigInt(nextOffset);
       }
@@ -432,6 +409,7 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
   private async processUpdate(connection: TelegramBotRow, update: Record<string, any>) {
     const message = update?.message;
     if (!message?.from?.id || !message?.chat?.id || message.chat.type !== 'private' || message.from.is_bot) return { ok: true };
+    if(!Number.isInteger(Number(message.message_id))||Number(message.message_id)<=0)return {ok:true};
 
     const chatId = String(message.chat.id);
     const username = telegramUsername(message.from.username);
@@ -443,6 +421,14 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
     });
 
     if (isStart) {
+      // The received command is a system event, not a human chat message.
+      // Save its exact peer/message ID first; replays must not greet twice.
+      const command=await this.communications.recordMessage(connection.tenantId,{
+        phone:identity?.personPhone,uei:identity?.uei,direction:'inbound',kind:'command',purpose:'SYSTEM',
+        channel:'TELEGRAM',body:messageBody,externalMessageId:String(message.message_id),externalThreadId:chatId,
+        occurredAt:Number(message.date)>0?new Date(Number(message.date)*1000):undefined,status:'delivered'
+      });
+      if(command.replayed)return {ok:true};
       const bookingUrl = await this.publicBookingUrl(connection.tenantId);
       await this.sendSystemMessage(
         connection,
@@ -464,6 +450,7 @@ export class TelegramBotService implements OnModuleInit, OnModuleDestroy {
         body: messageBody,
         externalMessageId: String(message.message_id || ''),
         externalThreadId: chatId,
+        occurredAt:Number(message.date)>0?new Date(Number(message.date)*1000):undefined,
         status: 'delivered',
       });
     }

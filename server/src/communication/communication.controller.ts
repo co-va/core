@@ -55,7 +55,7 @@ export class CommunicationController {
   @UseGuards(JwtAuthGuard)
   @Get('messenger/conversations/:conversationId/messages')
   messengerMessages(@Req() request: OwnerRequest, @Param('conversationId') conversationId: string, @Query('limit') limit = '500') {
-    return this.messenger.messages(request.auth!.tenantId, conversationId, 'professional', {}, Number(limit));
+    return this.messenger.readMessages(request.auth!.tenantId, conversationId, 'professional', {}, Number(limit));
   }
 
   @UseGuards(JwtAuthGuard)

@@ -26,18 +26,22 @@ export class CommunicationDispatchService {
   ) {}
 
   async availableChannels(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown }) {
-    const externalThreadId = text(input?.externalThreadId);
+    const externalThreadId = text(input?.phone)||text(input?.uei) ? '' : text(input?.externalThreadId);
     if (externalThreadId) {
       return await this.telegram.isExternalThreadAvailable(tenantId, externalThreadId) ? ['TELEGRAM'] : [];
     }
-    const channels: string[] = ['CHAT'];
+    const channels: string[] = [];
+    let directAccount='';
+    try { directAccount=await this.communications.resolveDirectAccount(tenantId,input?.phone,input?.uei); }
+    catch(error){ if(!(error instanceof BadRequestException))throw error; }
+    if(directAccount)channels.push('CHAT');
     if (await this.email.isAvailable(tenantId) && await this.communications.emailIdentity(tenantId, input || {})) channels.push('EMAIL');
     return channels;
   }
 
   async resolveChannel(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; channel?: unknown }) {
     const requested = messengerChannel(input?.channel);
-    const externalThreadId = text(input?.externalThreadId);
+    const externalThreadId = text(input?.phone)||text(input?.uei) ? '' : text(input?.externalThreadId);
     const available = await this.availableChannels(tenantId, input || {});
     if (requested) {
       if (!available.includes(requested)) throw new NotFoundException(`Канал ${requested} у человека недоступен`);
@@ -54,7 +58,7 @@ export class CommunicationDispatchService {
     return preferred || available[0];
   }
 
-  async send(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; channel?: unknown; subject?: unknown; body?: unknown; attachments?: unknown; purpose: MessagePurpose }) {
+  async send(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; channel?: unknown; subject?: unknown; body?: unknown; attachments?: unknown; purpose: MessagePurpose; expectedEmail?:unknown }) {
     await this.access.assertRealOperationsAllowed(tenantId);
     const body = text(input?.body);
     const attachments = Array.isArray(input?.attachments) ? input.attachments : [];
@@ -81,11 +85,11 @@ export class CommunicationDispatchService {
       });
     }
     if (channel === 'TELEGRAM') {
-      const externalThreadId = text(input?.externalThreadId);
+      const externalThreadId = text(input?.phone)||text(input?.uei) ? '' : text(input?.externalThreadId);
       if (!externalThreadId) throw new NotFoundException('Telegram-диалог недоступен');
       return this.telegram.sendExternalThreadMessage(tenantId, { externalThreadId, body, purpose: input.purpose });
     }
-    if (channel === 'EMAIL') return this.email.sendMessage(tenantId, { phone: input?.phone, uei: input?.uei, subject: input?.subject, body, purpose: input.purpose });
+    if (channel === 'EMAIL') return this.email.sendMessage(tenantId, { phone: input?.phone, uei: input?.uei, subject: input?.subject, body, purpose: input.purpose,expectedEmail:input.expectedEmail });
     throw new BadRequestException('Канал пока не подключён');
   }
 }

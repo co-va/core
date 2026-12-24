@@ -21,9 +21,9 @@ expect(
   'Telegram polling must skip only messages that predate the bot connection while preserving post-connection backlog after recovery.',
 );
 expect(
-  source.includes('SET "inboundOffset" = ${BigInt(nextOffset)}')
+  source.includes('SET "inboundOffset" = GREATEST("inboundOffset",${BigInt(nextOffset)})')
     && source.includes('row.inboundOffset = BigInt(nextOffset);'),
-  'Telegram polling must persist the next offset after every handled or intentionally skipped update.',
+  'Telegram polling must persist a monotonic offset after every handled or intentionally skipped update.',
 );
 expect(
   !source.includes('handleWebhook(')

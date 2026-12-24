@@ -60,7 +60,7 @@ export class EmailChannelService implements OnModuleInit, OnModuleDestroy {
 
   async sendMessage(
     tenantId: string,
-    input: { phone?: unknown; uei?: unknown; subject?: unknown; body?: unknown; purpose?: unknown },
+    input: { phone?: unknown; uei?: unknown; subject?: unknown; body?: unknown; purpose?: unknown; expectedEmail?:unknown },
   ) {
     const body = text(input?.body);
     if (!body) throw new BadRequestException('Пустое сообщение');
@@ -68,7 +68,8 @@ export class EmailChannelService implements OnModuleInit, OnModuleDestroy {
     if (!purpose) throw new BadRequestException('Не указан purpose сообщения');
 
     const identity = await this.communications.emailIdentity(tenantId, input || {});
-    if (!identity) throw new BadRequestException('Email у человека не указан');
+    if (!identity) throw new BadRequestException('Email у человека не указан или неоднозначен');
+    if(text(input.expectedEmail)&&text(input.expectedEmail).toLowerCase()!==identity.externalUserId)throw new BadRequestException('Email получателя изменился');
 
     if (
       purpose === 'MARKETING'
@@ -79,41 +80,16 @@ export class EmailChannelService implements OnModuleInit, OnModuleDestroy {
 
     const subject = text(input?.subject) || (purpose === 'MARKETING' ? 'Сообщение' : 'Уведомление');
 
-    try {
-      const sent = await this.professionalEmail.send(tenantId, {
-        to: identity.externalUserId,
-        subject,
-        text: body,
-        html: `<div style="font-family:Arial,sans-serif;white-space:pre-wrap">${escapeHtml(body)}</div>`,
-        tag: `communication-${purpose.toLowerCase()}`,
+    return this.communications.submitExternalMessage(tenantId,{
+      phone:identity.personPhone,uei:identity.uei,purpose,channel:'EMAIL',body,externalThreadId:identity.externalUserId,
+    },async()=>{
+      const sent=await this.professionalEmail.send(tenantId,{
+        to:identity.externalUserId,subject,text:body,
+        html:`<div style="font-family:Arial,sans-serif;white-space:pre-wrap">${escapeHtml(body)}</div>`,
+        tag:`communication-${purpose.toLowerCase()}`,
       });
-      return this.communications.recordMessage(tenantId, {
-        phone: identity.personPhone,
-        uei: identity.uei,
-        direction: 'outbound',
-        kind: 'message',
-        purpose,
-        channel: 'EMAIL',
-        body,
-        externalMessageId: sent.messageId,
-        externalThreadId: identity.externalUserId,
-        status: 'sent',
-      });
-    } catch (error) {
-      await this.communications.recordMessage(tenantId, {
-        phone: identity.personPhone,
-        uei: identity.uei,
-        direction: 'outbound',
-        kind: 'message',
-        purpose,
-        channel: 'EMAIL',
-        body,
-        externalThreadId: identity.externalUserId,
-        status: 'failed',
-        error: error instanceof Error ? error.message : String(error),
-      });
-      throw error;
-    }
+      return sent.messageId;
+    },error=>error instanceof ProfessionalEmailRejectedError||error instanceof BadRequestException);
   }
 
   private async pendingTenantIds() {

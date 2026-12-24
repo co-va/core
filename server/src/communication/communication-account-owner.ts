@@ -71,3 +71,21 @@ export async function verifiedDirectEmailOwner(prisma:PrismaService,businessStat
   }
   return '';
 }
+
+/** Only an email actually sent to this verified account belongs in its
+ * unified history. Old phone-derived ownership alone is not email proof. */
+export function communicationEmailCanRead(accountId:string|Prisma.Sql) {
+  return Prisma.sql`m."channel"='EMAIL' AND m."direction"='outbound' AND m."purpose"='DIRECT'
+    AND m."accountId"=${accountId} AND m."recipientResolved" AND m."externalThreadId"<>''
+    AND m."status" IN ('sent','delivered','read') AND (
+      EXISTS(SELECT 1 FROM "_prisma_migrations" x WHERE x.migration_name='20261222173300_direct_communication_account_owner'
+        AND x.rolled_back_at IS NULL AND (x.finished_at AT TIME ZONE 'UTC')<=m."createdAt")
+      OR EXISTS(SELECT 1 FROM "Account" a JOIN "AccountContact" p ON p."accountId"=a.id
+        WHERE a.id=m."accountId" AND p."type"='EMAIL' AND p."isPrimary" AND LOWER(p."value")=LOWER(m."externalThreadId")
+          AND LOWER(a.email)=LOWER(m."externalThreadId") AND a."emailVerifiedAt"<=m."createdAt" AND a."createdAt"<=m."createdAt"
+          AND EXISTS(SELECT 1 FROM "_prisma_migrations" x WHERE x.migration_name='20261106233000_account_owned_history'
+            AND x.rolled_back_at IS NULL AND (x.finished_at AT TIME ZONE 'UTC')<=m."createdAt")
+          AND NOT EXISTS(SELECT 1 FROM "AccountHistoryEvent" h WHERE h."accountId"=a.id AND h."entityType"='account'
+            AND h."occurredAt">=m."createdAt" AND h."data"->'changedFields' ? 'email'))
+    )`;
+}

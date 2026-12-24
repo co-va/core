@@ -59,8 +59,9 @@ expect(
   'Incoming private Telegram text must persist as the same external Telegram conversation.',
 );
 expect(
-  telegramBot.includes("direction: 'outbound'")
-    && telegramBot.includes("channel: 'TELEGRAM'")
+  telegramBot.includes('submitExternalMessage(tenantId')
+    && communicationService.includes("direction:'outbound'")
+    && telegramBot.includes("channel:'TELEGRAM'")
     && telegramBot.includes('externalThreadId,'),
   'Professional Telegram replies must persist as outbound Telegram history.',
 );

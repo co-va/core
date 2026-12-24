@@ -11,7 +11,7 @@ assert.match(service, /telegramApi\(token, 'getUpdates'/);
 assert.match(service, /const storedOffset = Number\(row\.inboundOffset \|\| 0\)/);
 assert.match(service, /const offset = Number\.isFinite\(storedOffset\) && storedOffset > 0 \? storedOffset : 0/);
 assert.match(service, /offset,\s*limit: 100/);
-assert.match(service, /SET "inboundOffset" = \$\{BigInt\(nextOffset\)\}/);
+assert.match(service, /SET "inboundOffset" = GREATEST\("inboundOffset",\$\{BigInt\(nextOffset\)\}\)/);
 assert.doesNotMatch(service, /offset:\s*-1/);
 assert.match(service, /"inboundOffset"/);
 assert.match(service, /transport: 'polling'/);
