@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
+import {readFileSync} from 'node:fs';
 
 test('User and Professional share one direct conversation and exact read receipts', {skip:process.env.MESSENGER_TEST!=='isolated-postgres'}, async()=>{
   const url=new URL(process.env.DATABASE_URL);
@@ -106,6 +107,59 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.equal((await rows()).length,2,'Opening an existing Professional chat does not duplicate it');
     assert.equal((await call(user+'/conversations/'+old.data.conversationId+'/messages',a)).code,403);
     console.log('PASS existing Professional PUSH/chat history appears in User under the original message and conversation ids; no duplicate');
+    // Repeat the exact migration against populated historical fixtures:
+    // an old User writer left native messages without conversation ids.
+    const orphanToken=await seed('E005',true);
+    const orphanOwner=clients.at(-1),orphanPhone=phones.E005;
+    const detached=await communications.recordMessage(tenantId,{phone:orphanPhone,direction:'outbound',kind:'message',purpose:'DIRECT',channel:'IN_APP',body:'Original detached history',status:'sent'},{accountId:orphanOwner});
+    const oldInbound=await communications.recordMessage(tenantId,{phone:orphanPhone,direction:'inbound',kind:'message',purpose:'DIRECT',channel:'IN_APP',body:'Original User reply',status:'sent'},{accountId:orphanOwner});
+    const oldPush=await communications.recordMessage(tenantId,{phone:orphanPhone,direction:'outbound',kind:'message',purpose:'DIRECT',channel:'PUSH',body:'Original Push chat',status:'sent'},{accountId:orphanOwner});
+    const existingDetached=await communications.recordMessage(tenantId,{phone:phones.D004,uei:'D004',direction:'inbound',kind:'message',purpose:'DIRECT',channel:'IN_APP',body:'Old reply in existing dialog',status:'sent'},{accountId:clients.at(-2)});
+    const marketing=await communications.recordMessage(tenantId,{phone:orphanPhone,direction:'outbound',kind:'message',purpose:'MARKETING',channel:'IN_APP',body:'Not a conversation',status:'sent'},{accountId:orphanOwner});
+    const unresolved=await communications.recordMessage(tenantId,{phone:orphanPhone,direction:'outbound',kind:'message',purpose:'DIRECT',channel:'IN_APP',body:'Unproved owner with same phone',status:'sent'});
+    // A real historical conversation without resolved ownership may be
+    // claimed only if all its native messages prove the exact same account.
+    const claimedToken=await seed('F006',true),claimedOwner=clients.at(-1),claimedSeed=randomUUID();
+    await db.$executeRaw`INSERT INTO "MessengerConversation" ("id","tenantId","type","personPhone","uei","recipientResolved") VALUES (${claimedSeed},${tenantId},'DIRECT',${phones.F006},'',TRUE)`;
+    const claimMessage=await communications.recordMessage(tenantId,{phone:phones.F006,direction:'outbound',kind:'message',purpose:'DIRECT',channel:'IN_APP',body:'Proven original dialog',status:'sent'},{accountId:claimedOwner});
+    await db.$executeRaw`UPDATE "CommunicationMessage" SET "conversationId"=${claimedSeed} WHERE id=${claimMessage.id}`;
+    const mixedToken=await seed('G007',true),mixedOwner=clients.at(-1),mixedSeed=randomUUID();
+    await db.$executeRaw`INSERT INTO "MessengerConversation" ("id","tenantId","type","personPhone","uei","recipientResolved") VALUES (${mixedSeed},${tenantId},'DIRECT',${phones.G007},'',TRUE)`;
+    const safeMixed=await communications.recordMessage(tenantId,{phone:phones.G007,direction:'outbound',kind:'message',purpose:'DIRECT',channel:'IN_APP',body:'Only owned native history',status:'sent'},{accountId:mixedOwner});
+    const unsafeMixed=await communications.recordMessage(tenantId,{phone:phones.G007,direction:'outbound',kind:'message',purpose:'DIRECT',channel:'IN_APP',body:'Unproved historical neighbour',status:'sent'});
+    await db.$executeRaw`UPDATE "CommunicationMessage" SET "conversationId"=${mixedSeed} WHERE id=ANY(${[safeMixed.id,unsafeMixed.id]}::text[])`;
+    const before=(await rows()).length;
+    assert.deepEqual((await call(user+'/conversations',orphanToken)).data,[]);
+    const originalIds=[detached.id,oldInbound.id,oldPush.id,existingDetached.id,marketing.id,unresolved.id,claimMessage.id,safeMixed.id,unsafeMixed.id];
+    const original=await db.$queryRaw`SELECT id,body,"createdAt","readAt","status","channel" FROM "CommunicationMessage" WHERE id=ANY(${originalIds}::text[]) ORDER BY id`;
+    const repair=readFileSync(new URL('../server/prisma/migrations/20261224062500_restore_native_direct_message_links/migration.sql',import.meta.url),'utf8');
+    await db.$executeRawUnsafe(repair);
+    await db.$executeRawUnsafe(repair); // idempotency
+    assert.deepEqual(await db.$queryRaw`SELECT id,body,"createdAt","readAt","status","channel" FROM "CommunicationMessage" WHERE id=ANY(${originalIds}::text[]) ORDER BY id`,original);
+    assert.equal((await rows()).length,before+2,'Only the orphan and mixed-but-proven history need new dialogues');
+    const claimedRows=(await call(user+'/conversations',claimedToken)).data;
+    assert.deepEqual(claimedRows.map(r=>r.id),[claimedSeed],'Verified existing dialog keeps its original ID');
+    const mixedRows=(await call(user+'/conversations',mixedToken)).data;
+    assert.equal(mixedRows.length,1);assert.notEqual(mixedRows[0].id,mixedSeed);
+    assert.deepEqual((await call(user+'/conversations/'+mixedRows[0].id+'/messages',mixedToken)).data.map(r=>r.id),[safeMixed.id]);
+    assert.deepEqual((await db.$queryRaw`SELECT "accountId" FROM "MessengerConversation" WHERE id=${mixedSeed}`)[0],{accountId:null});
+    assert.equal((await db.$queryRaw`SELECT "conversationId" FROM "CommunicationMessage" WHERE id=${unsafeMixed.id}`)[0].conversationId,mixedSeed);
+    const historicRows=(await call(user+'/conversations',historic)).data;
+    assert.deepEqual(historicRows.map(r=>r.id),[old.data.conversationId]);
+    assert.deepEqual(new Set((await call(user+'/conversations/'+old.data.conversationId+'/messages',historic)).data.map(r=>r.id)),new Set([old.data.id,existingDetached.id]));
+    const recovered=(await call(user+'/conversations',orphanToken)).data;
+    assert.equal(recovered.length,1);const restoredId=recovered[0].id;
+    const recoveredHistory=await call(user+'/conversations/'+restoredId+'/messages',orphanToken);
+    assert.equal(recoveredHistory.code,200,JSON.stringify(recoveredHistory.data));
+    assert.deepEqual(new Set(recoveredHistory.data.map(row=>row.id)),new Set([detached.id,oldInbound.id,oldPush.id]));
+    assert.ok(recoveredHistory.data.every(row=>row.conversationId===restoredId&&row.authorParticipantId));
+    assert.ok(recoveredHistory.data.find(row=>row.id===oldPush.id).readAt);
+    assert.equal((await call(user+'/conversations',orphanToken)).data[0].unreadCount,0);
+    assert.equal((await call(user+'/conversations/'+restoredId+'/messages',a)).code,403);
+    const untouched=await db.$queryRaw`SELECT id,"conversationId" FROM "CommunicationMessage" WHERE id=ANY(${[marketing.id,unresolved.id]}::text[])`;
+    assert.ok(untouched.every(row=>row.conversationId===null));
+    console.log('PASS repair links original native direct messages, keeps existing dialog ID, preserves text/time/status, isolates unproved and marketing, repeat creates no duplicate');
+
     console.log('PASS real isolated PostgreSQL/HTTP: User creates and sends, Professional reads and replies, User reads, same conversation, unauthorised contacts denied');
   } finally{
     if(tenant){await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "MessengerConversation" WHERE "tenantId"=${tenant.id}`;await db.tenant.delete({where:{id:tenant.id}});}
