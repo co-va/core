@@ -330,11 +330,37 @@ test('User and Professional share one direct conversation and exact read receipt
     await assert.rejects(()=>emailService.sendMessage(tenantId,{...emailPayload,purpose:'MARKETING'}),/согласия/);
     await assert.rejects(()=>emailService.sendMessage(tenantId,{...emailPayload,expectedEmail:'wrong@example.invalid'}),/изменился/);
     assert.equal(emailAttempts,3);
+    // Existing service history alone must be listed before and after the
+    // explicit opening. No phantom conversation, no notification resend.
+    const serviceOnlyToken=await seed('J010',true),serviceOnlyAccount=clients.at(-1);
+    const serviceOnly=await notifications.createInAppForAccount(tenantId,serviceOnlyAccount,{purpose:'SERVICE',type:'booking.reminder',title:'Existing notice',body:'Original service-only dialog'});
+    const beforeSummary=(await rows()).length;
+    assert.deepEqual((await call(user+'/conversations',serviceOnlyToken)).data,[]);
+    const pending=await call(user+'/conversations?includeHistorySummary=true',serviceOnlyToken);
+    assert.equal(pending.code,200,JSON.stringify(pending.data));
+    assert.deepEqual(pending.data.map(r=>[r.id,r.type,r.pendingDirect,r.body]),[[null,'DIRECT',true,'Existing notice\nOriginal service-only dialog']]);
+    assert.ok(pending.data[0].lastMessageAt);
+    assert.ok(!(await call(user+'/conversations?includeHistorySummary=true',b)).data.some(r=>r.body?.includes('Original service-only dialog')));
+    assert.equal((await rows()).length,beforeSummary,'Reading service history summary must not create dialog');
+    const opened=await call(user+'/direct',serviceOnlyToken,'POST',{});
+    assert.equal(opened.code,201);
+    const listAfterOpen=(await call(user+'/conversations',serviceOnlyToken)).data;
+    assert.equal(listAfterOpen.length,1);
+    assert.equal(listAfterOpen[0].id,opened.data.id);
+    assert.equal(listAfterOpen[0].body,pending.data[0].body);
+    assert.equal(listAfterOpen[0].lastMessageAt,pending.data[0].lastMessageAt);
+    const serviceHistory=(await call(user+'/conversations/'+opened.data.id+'/messages',serviceOnlyToken)).data;
+    assert.deepEqual(serviceHistory.map(r=>r.id),['notification:'+serviceOnly.id]);
+    assert.equal((await call(user+'/conversations/'+opened.data.id+'/messages',b)).code,403);
+    console.log('PASS real service-only history is in list before and after opening, same original fact, no fake dialog or foreign history');
     const systemNotice=await notifications.createInAppForAccount(tenantId,clients[0],{purpose:'SERVICE',type:'booking.reminder',title:'Reminder',body:'Actual service event'});
     const mergedHistory=(await call(user+'/conversations/'+id+'/messages',a)).data;
     assert.equal(mergedHistory.filter(row=>row.id==='notification:'+systemNotice.id&&row.direction==='system').length,1);
     assert.equal(mergedHistory.filter(row=>row.id===emailSent.id&&row.channel==='EMAIL').length,1);
     assert.ok(!mergedHistory.some(row=>row.id===emailUnknown.id||row.id===emailFailed.id||row.id==='notification:chat:'+reply.data.id));
+    const unifiedList=(await call(user+'/conversations',a)).data.find(row=>row.id===id);
+    assert.equal(unifiedList.lastMessageAt,mergedHistory.at(-1).createdAt);
+    assert.equal(unifiedList.body,mergedHistory.at(-1).body);
     const emailSearch=await call(user+'/search?conversationId='+encodeURIComponent(id)+'&q=Email%20from',a);
     assert.deepEqual(emailSearch.data.map(row=>row.id),[emailSent.id]);
     assert.equal((await call(user+'/conversations/'+id+'/messages',b)).code,403);

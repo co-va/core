@@ -29,9 +29,9 @@ export class AccountMessengerController {
 
   @UseGuards(AccountGuard)
   @Get(':tenantId/messenger/conversations')
-  async conversations(@Param('tenantId') tenantId: string, @Req() request: AccountRequest) {
+  async conversations(@Param('tenantId') tenantId: string, @Req() request: AccountRequest, @Query('includeHistorySummary') includeHistorySummary = '') {
     const identity = await this.identity(tenantId, request.accountAuth!.accountId);
-    return this.messenger.conversations(tenantId, 'person', identity);
+    return this.messenger.conversations(tenantId, 'person', identity, includeHistorySummary === 'true');
   }
 
   // Opening a new direct dialog is explicit; listing contacts never writes.
