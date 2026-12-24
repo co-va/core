@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {performance} from 'node:perf_hooks';
 
 test('User and Professional share one direct conversation and exact read receipts', {skip:process.env.MESSENGER_TEST!=='isolated-postgres'}, async()=>{
   const url=new URL(process.env.DATABASE_URL);
@@ -420,8 +423,40 @@ test('User and Professional share one direct conversation and exact read receipt
       .split(/^(?=CREATE OR REPLACE FUNCTION|WITH proven AS|DO \$\$|WITH ranked AS|DROP INDEX|CREATE UNIQUE INDEX)/m)
       .filter(x=>/^(CREATE OR REPLACE FUNCTION|WITH proven AS|DO \$\$|WITH ranked AS|DROP INDEX|CREATE UNIQUE INDEX)/.test(x));
     assert.equal(statements.length,7);
-    const migrate=()=>db.$transaction(async tx=>{for(const sql of statements)await tx.$executeRawUnsafe(sql);});
-    await migrate();await migrate();
+    // Exercise the same pending migration command as the deployment startup,
+    // with an isolated, populated, representative Professional history.
+    // The local database guard at the beginning of this test is mandatory.
+    const scaleToken=await seed('M013',true),scaleOwner=clients.at(-1),scalePhone=phones.M013.slice(1);
+    await db.account.update({where:{id:scaleOwner},data:{createdAt:associationAt}});
+    await db.accountTenantLink.update({where:{accountId_tenantId:{accountId:scaleOwner,tenantId}},data:{createdAt:associationAt}});
+    await db.accountContact.create({data:{accountId:scaleOwner,type:'PHONE',value:scalePhone,isPrimary:true}});
+    await db.person.createMany({data:Array.from({length:400},(_,i)=>({tenantId,key:'scale-'+i,data:{key:'scale-'+i,name:'Fixture '+i,phones:[],accounts:[]}}))});
+    for(let i=0;i<5;i++)await db.$executeRaw`UPDATE "Person" SET data=jsonb_set(data,'{fixtureVersion}',to_jsonb(${i}::int)) WHERE "tenantId"=${tenantId} AND key LIKE 'scale-%'`;
+    await db.$executeRaw`UPDATE "BusinessHistoryEvent" SET "recordedAt"=${associationAt}
+      WHERE "tenantId"=${tenantId} AND "entityType"='person' AND "entityId"='M013' AND "eventType"='insert'`;
+    const scalePrefix=randomUUID()+'-';
+    await db.$executeRaw`INSERT INTO "CommunicationMessage" (id,"tenantId","personPhone","uei","direction","kind","purpose","channel","body","status","recipientResolved","createdAt")
+       SELECT ${scalePrefix}||s::text,${tenantId},${scalePhone},'OLD-SCALE','inbound','message','DIRECT','IN_APP','Historical volume fixture','sent',TRUE,${legacyAt}::timestamptz AT TIME ZONE 'UTC'
+       FROM generate_series(1,1500) s`;
+    const auditVolume=(await db.$queryRaw`SELECT COUNT(*)::int n FROM "BusinessHistoryEvent" WHERE "tenantId"=${tenantId} AND "entityType"='person'`)[0].n;
+    assert.ok(auditVolume>=2400,'Actual Professional history trigger populated the scale fixture');
+    const removedMigration=await db.$executeRaw`DELETE FROM "_prisma_migrations"
+      WHERE migration_name='20261224120000_direct_account_pair' AND finished_at IS NOT NULL AND rolled_back_at IS NULL`;
+    assert.equal(removedMigration,1,'Isolated candidate migration was applied once before building the legacy fixture');
+    const startMigration=performance.now();
+    const cliOutput=execFileSync('npx',['--no-install','prisma','migrate','deploy'],{
+      cwd:fileURLToPath(new URL('../server/',import.meta.url)),env:process.env,encoding:'utf8',timeout:45000
+    });
+    const elapsed=performance.now()-startMigration;
+    assert.match(cliOutput,/20261224120000_direct_account_pair/);
+    assert.ok(elapsed<45000,`Populated startup migration time: ${elapsed} ms`);
+    const scaleRepaired=(await db.$queryRaw`SELECT COUNT(*)::int n,COUNT(DISTINCT "conversationId")::int dialogs
+      FROM "CommunicationMessage" WHERE "tenantId"=${tenantId} AND id LIKE ${scalePrefix+'%'} AND "accountId"=${scaleOwner} AND "conversationId" IS NOT NULL`)[0];
+    assert.deepEqual(scaleRepaired,{n:1500,dialogs:1});
+    const scaleList=await call(user+'/conversations',scaleToken);assert.equal(scaleList.code,200);assert.equal(scaleList.data.length,1);
+    console.log(`PASS actual startup Prisma deploy: 1500 legacy messages, ${auditVolume} Person history events, one exact Account conversation, ${Math.round(elapsed)} ms on isolated PostgreSQL`);
+    const migrate=()=>db.$transaction(async tx=>{for(const sql of statements)await tx.$executeRawUnsafe(sql);},{timeout:45000});
+    await migrate();
     const kList=(await call(user+'/conversations',legacyToken)).data;
     assert.equal(kList.length,1);
     assert.deepEqual(await db.$queryRaw`SELECT id,body,"createdAt",status FROM "CommunicationMessage" WHERE id IN (${legacyMessage},${existingOld.id}) ORDER BY id`,oldSnapshot);
