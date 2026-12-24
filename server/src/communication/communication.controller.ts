@@ -199,14 +199,16 @@ export class CommunicationController {
 
   @UseGuards(JwtAuthGuard)
   @Get('chat/thread')
-  chatThread(
+  async chatThread(
     @Req() request: OwnerRequest,
     @Query('phone') phone = '',
     @Query('uei') uei = '',
     @Query('externalThreadId') externalThreadId = '',
     @Query('limit') limit = '300',
   ) {
-    return this.history.listThread(request.auth!.tenantId, { phone, uei, externalThreadId }, Number(limit));
+    const tenantId=request.auth!.tenantId;
+    const accountId=externalThreadId?'':await this.communications.resolveDirectAccount(tenantId,phone,uei).catch(()=> '');
+    return this.history.listThread(tenantId, {phone,uei,externalThreadId,accountId},Number(limit));
   }
 
   @UseGuards(JwtAuthGuard)

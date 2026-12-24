@@ -443,6 +443,17 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.equal(directed.code,201,JSON.stringify(directed.data));
     assert.equal(directed.data.conversationId,lOpen.data.id);
     assert.equal((await call(user+'/conversations/'+kList[0].id+'/messages',conflictToken)).code,403);
+    const masterList=await call('/communications/chat/threads',prof);
+    assert.equal(masterList.code,200);
+    assert.equal(masterList.data.filter(row=>row.threadKey==='account:'+legacyOwner).length,1);
+    assert.equal(masterList.data.filter(row=>row.threadKey==='account:'+conflictOwner).length,1);
+    const masterK=await call('/communications/chat/thread?phone='+encodeURIComponent(phones.K011),prof);
+    assert.equal(masterK.code,200);
+    assert.ok(masterK.data.some(row=>row.id===legacyMessage));
+    assert.ok(!masterK.data.some(row=>row.id===directed.data.id||row.id===conflictMessage));
+    const masterL=await call('/communications/chat/thread?phone='+encodeURIComponent(phones.L012),prof);
+    assert.ok(masterL.data.some(row=>row.id===directed.data.id));
+    assert.ok(!masterL.data.some(row=>row.id===legacyMessage));
     console.log('PASS historical exact Account ownership from recorded Person association, conflicting old history isolated, one direct conversation per Account despite UEI changes and linked master cards');
     console.log('PASS real isolated PostgreSQL/HTTP: User creates and sends, Professional reads and replies, User reads, same conversation, unauthorised contacts denied');
   } finally{

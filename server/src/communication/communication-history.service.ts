@@ -2,6 +2,7 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
 import { markLegacyThreadRead } from './messenger-read';
+import { notificationAccountOwner } from '../notification/notification-account-owner';
 
 type CommunicationHistoryRow = {
   id: string; tenantId: string; personPhone: string; uei: string; direction: string; kind: string; purpose: string | null; channel: string; body: string;
@@ -42,10 +43,11 @@ export class CommunicationHistoryService {
         AND "status"='processing' AND "createdAt"<CURRENT_TIMESTAMP-INTERVAL '2 minutes'`;
   }
 
-  async listThread(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown }, limit = 300) {
+  async listThread(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; accountId?:string }, limit = 300) {
     const personPhone = canonicalPhone(input?.phone);
     const uei = text(input?.uei);
     const externalThreadId = text(input?.externalThreadId);
+    const accountId = externalThreadId?'':text(input?.accountId);
     if (!personPhone && !uei && !externalThreadId) throw new BadRequestException('Не указан диалог');
     const safeLimit = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 300)));
     await this.expireUnconfirmedExternal(tenantId);
@@ -64,8 +66,10 @@ export class CommunicationHistoryService {
         FROM "CommunicationMessage" m
         WHERE m."tenantId" = ${tenantId}
           AND (
-            (${personPhone} <> '' AND m."channel"<>'TELEGRAM' AND m."personPhone" = ${personPhone} AND (${uei}='' OR m."uei" IN ('',${uei})))
-            OR (${personPhone} = '' AND ${uei} <> '' AND m."channel"<>'TELEGRAM' AND m."uei" = ${uei})
+            (${accountId}<>'' AND m."accountId"=${accountId} AND m."recipientResolved" AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH','EMAIL'))
+            OR ((${accountId}='' OR m."accountId" IS NULL OR NOT m."recipientResolved" OR m."purpose"<>'DIRECT' OR m."channel" NOT IN ('IN_APP','PUSH','EMAIL'))
+              AND ((${personPhone} <> '' AND m."channel"<>'TELEGRAM' AND m."personPhone" = ${personPhone} AND (${uei}='' OR m."uei" IN ('',${uei})))
+                OR (${personPhone} = '' AND ${uei} <> '' AND m."channel"<>'TELEGRAM' AND m."uei" = ${uei})))
             OR (${personPhone} = '' AND ${uei} = '' AND ${externalThreadId} <> '' AND m."channel" = 'TELEGRAM' AND m."externalThreadId" = ${externalThreadId})
           )
         UNION ALL
@@ -75,9 +79,14 @@ export class CommunicationHistoryService {
           '[]'::jsonb AS "attachments", '' AS "externalMessageId", '' AS "externalThreadId", d."status", n."createdAt", d."sentAt",
           d."deliveredAt", d."readAt", d."failedAt", d."error", '' AS "display"
         FROM "Notification" n
-        INNER JOIN "NotificationDelivery" d ON d."notificationId" = n."id" AND d."tenantId" = n."tenantId" AND d."channel" = 'IN_APP'
+        JOIN LATERAL (SELECT d.* FROM "NotificationDelivery" d WHERE d."notificationId"=n.id AND d."tenantId"=n."tenantId"
+          AND d."channel"='IN_APP' AND d."failedAt" IS NULL AND d."status"<>'failed'
+          ORDER BY d."createdAt" DESC,d.id DESC LIMIT 1) d ON TRUE
         WHERE n."tenantId" = ${tenantId}
-          AND ((${personPhone} <> '' AND n."personPhone" = ${personPhone} AND (${uei}='' OR n."uei" IN ('',${uei}))) OR (${personPhone} = '' AND ${uei} <> '' AND n."uei" = ${uei}))
+          AND ((${accountId}<>'' AND ${notificationAccountOwner('n')}=${accountId})
+            OR ((${accountId}='' OR ${notificationAccountOwner('n')} IS NULL)
+              AND ((${personPhone} <> '' AND n."personPhone" = ${personPhone} AND (${uei}='' OR n."uei" IN ('',${uei})))
+                OR (${personPhone} = '' AND ${uei} <> '' AND n."uei" = ${uei}))))
       )
       SELECT * FROM history ORDER BY "createdAt" DESC, "id" DESC LIMIT ${safeLimit}
     `;
@@ -101,20 +110,24 @@ export class CommunicationHistoryService {
               AND ci."channel" = 'TELEGRAM'
               AND ci."externalUserId" = m."externalThreadId"
             LIMIT 1
-          ), '') AS "display"
+          ), '') AS "display",
+          CASE WHEN m."recipientResolved" AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH','EMAIL') THEN m."accountId" ELSE NULL END AS "chatOwner"
         FROM "CommunicationMessage" m WHERE m."tenantId" = ${tenantId}
         UNION ALL
         SELECT ('notification:' || n."id") AS "id", n."tenantId", n."personPhone", n."uei", 'system' AS "direction",
           'notification' AS "kind", n."purpose" AS "purpose", 'IN_APP' AS "channel",
           CASE WHEN n."body" = '' THEN n."title" ELSE n."title" || E'\n' || n."body" END AS "body",
           '[]'::jsonb AS "attachments", '' AS "externalMessageId", '' AS "externalThreadId", d."status", n."createdAt", d."sentAt",
-          d."deliveredAt", d."readAt", d."failedAt", d."error", '' AS "display"
+          d."deliveredAt", d."readAt", d."failedAt", d."error", '' AS "display",${notificationAccountOwner('n')} AS "chatOwner"
         FROM "Notification" n
-        INNER JOIN "NotificationDelivery" d ON d."notificationId" = n."id" AND d."tenantId" = n."tenantId" AND d."channel" = 'IN_APP'
+        JOIN LATERAL (SELECT d.* FROM "NotificationDelivery" d WHERE d."notificationId"=n.id AND d."tenantId"=n."tenantId"
+          AND d."channel"='IN_APP' AND d."failedAt" IS NULL AND d."status"<>'failed'
+          ORDER BY d."createdAt" DESC,d.id DESC LIMIT 1) d ON TRUE
         WHERE n."tenantId" = ${tenantId}
       ), classified AS (
         SELECT *,CASE
           WHEN "channel"='TELEGRAM' AND "externalThreadId"<>'' THEN 'telegram:' || "externalThreadId"
+          WHEN "chatOwner" IS NOT NULL THEN 'account:' || "chatOwner"
           WHEN "uei"<>'' AND "uei"<>'0000' THEN 'uei:' || "uei"
           WHEN "personPhone"<>'' THEN 'phone:' || "personPhone"
           ELSE NULL END AS "threadKey"
@@ -125,10 +138,16 @@ export class CommunicationHistoryService {
         FROM classified WHERE "threadKey" IS NOT NULL
         ORDER BY "threadKey","createdAt" DESC,"id" DESC
       )
-      SELECT * FROM latest ORDER BY "createdAt" DESC, "id" DESC LIMIT ${safeLimit}
+      SELECT l.*,a.phone AS "currentPhone"
+      FROM latest l LEFT JOIN "Account" a ON a.id=l."chatOwner" AND COALESCE(a."profileData"->>'deletedAt','')=''
+      ORDER BY l."createdAt" DESC,l.id DESC LIMIT ${safeLimit}
     `;
     // Telegram threads are technical peer identities, not phone or UEI cards.
-    return rows.map(row=>row.channel==='TELEGRAM'&&row.externalThreadId?{...row,personPhone:'',uei:''}:row);
+    return rows.map(row=>{
+      const {chatOwner,currentPhone,...visible}=row as CommunicationHistoryRow & {chatOwner?:string;currentPhone?:string};
+      return row.channel==='TELEGRAM'&&row.externalThreadId?{...visible,personPhone:'',uei:''}:
+        chatOwner&&currentPhone?{...visible,personPhone:canonicalPhone(currentPhone),uei:''}:visible;
+    });
   }
 
   async getPreferences(tenantId: string, input: { phone?: unknown; uei?: unknown }) {

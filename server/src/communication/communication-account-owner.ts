@@ -28,7 +28,7 @@ function text(value:unknown){return String(value??'').trim();}
 function objectValue(value:unknown):Record<string,unknown>{return value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{};}
 function canonicalPhone(value:unknown){const digits=text(value).replace(/\D/g,'');if(digits.length===10)return '7'+digits;if(digits.length===11&&digits.startsWith('8'))return '7'+digits.slice(1);return digits;}
 export async function resolveDirectAccount(prisma:PrismaService,businessState:BusinessStateService,tenantId:string,phoneValue:unknown,ueiValue:unknown) {
-    const phone=canonicalPhone(phoneValue),uei=text(ueiValue);
+    const phone=canonicalPhone(phoneValue),uei=text(ueiValue)==='0000'?'':text(ueiValue);
     const ids=await businessState.accountIdsForIdentity(tenantId,uei?'':phone,uei);
     if(ids.length) {
       const active=await prisma.account.findMany({where:{id:{in:ids}}});
@@ -47,7 +47,8 @@ export async function resolveDirectAccount(prisma:PrismaService,businessState:Bu
         }
         throw new BadRequestException('Связь клиента с диалогом изменена');
       }
-      if(valid.length===1 && canonicalPhone(valid[0].phone)===phone)return valid[0].id;
+      const matched=valid.filter(row=>canonicalPhone(row.phone)===phone);
+      if(matched.length===1)return matched[0].id;
       throw new BadRequestException('Контакт связан с другим аккаунтом или неоднозначен');
     }
     if(uei||!phone)return '';
