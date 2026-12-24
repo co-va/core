@@ -42,7 +42,8 @@ export async function resolveDirectAccount(prisma:PrismaService,businessState:Bu
         if(exact.length) {
           const matched=valid.filter(row=>exact.includes(row.id)&&canonicalPhone(row.phone)===phone);
           if(matched.length===1)return matched[0].id;
-          if(exact.length===1)return exact[0];
+          if(!phone&&exact.length===1)return exact[0];
+          if(phone&&matched.length===0)throw new BadRequestException('Номер не соответствует выбранному аккаунту контакта');
           throw new BadRequestException('Выберите конкретный аккаунт контакта');
         }
         throw new BadRequestException('Связь клиента с диалогом изменена');
