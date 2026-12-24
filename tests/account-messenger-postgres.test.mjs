@@ -467,13 +467,17 @@ test('User and Professional share one direct conversation and exact read receipt
     // Professional may link records under a common UEI. Two technical Accounts are
     // still separate private chat participants, and changing UEI cannot split a chat.
     const shared=await db.ueiState.findUnique({where:{tenantId}});
-    await db.ueiState.update({where:{tenantId},data:{data:{...shared.data,relations:{...shared.data.relations,'person:K011':'SHARED','person:L012':'SHARED'},entities:{...shared.data.entities,SHARED:{owner:{type:'person',id:'K011'},members:['person:K011','person:L012']}}}}});
+    await db.ueiState.update({where:{tenantId},data:{data:{...shared.data,relations:{...shared.data.relations,'person:K011':'SHARED','person:L012':'SHARED','person:M013':'EXACT-M013'},entities:{...shared.data.entities,SHARED:{owner:{type:'person',id:'K011'},members:['person:K011','person:L012']},'EXACT-M013':{owner:{type:'person',id:'M013'},members:['person:M013']}}}}});
     assert.equal((await call(user+'/direct',legacyToken,'POST',{})).data.id,kList[0].id);
     assert.equal((await call(user+'/conversations/'+kList[0].id+'/messages',conflictToken)).code,403);
     const lOpen=await call(user+'/direct',conflictToken,'POST',{});assert.equal(lOpen.code,201);assert.notEqual(lOpen.data.id,kList[0].id);
     assert.deepEqual((await call(user+'/conversations/'+lOpen.data.id+'/messages',conflictToken)).data,[]);
     const refused=await call('/communications/chat/messages',prof,'POST',{channel:'PUSH',uei:'SHARED',body:'Must not choose an arbitrary Account'});
     assert.equal(refused.code,400);
+    const wrongCount=(await db.$queryRaw`SELECT COUNT(*)::int n FROM "CommunicationMessage" WHERE "tenantId"=${tenantId}`)[0].n;
+    const mismatched=await call('/communications/chat/messages',prof,'POST',{channel:'PUSH',phone:phones.L012,uei:'EXACT-M013',body:'Must not redirect mismatched phone'});
+    assert.equal(mismatched.code,400);
+    assert.equal((await db.$queryRaw`SELECT COUNT(*)::int n FROM "CommunicationMessage" WHERE "tenantId"=${tenantId}`)[0].n,wrongCount);
     const directed=await call('/communications/chat/messages',prof,'POST',{channel:'PUSH',phone:phones.L012,uei:'SHARED',body:'Exact technical Account'});
     assert.equal(directed.code,201,JSON.stringify(directed.data));
     assert.equal(directed.data.conversationId,lOpen.data.id);
