@@ -6,6 +6,7 @@ import { PrismaService } from '../prisma.service';
 import { AccountGuard } from '../account/account.guard';
 import { AccountContactsService } from './account-contacts.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
+import { BusinessStateService } from '../business-state/business-state.service';
 
 type AccountRequest = Request & { accountAuth?: { accountId: string; tenantId: string } };
 
@@ -14,13 +15,16 @@ export class AccountMessengerController {
   constructor(
     private readonly contacts: AccountContactsService,
     private readonly access: SaasAccessService,
+    private readonly business: BusinessStateService,
     private readonly messenger: MessengerCoreService,
     private readonly prisma: PrismaService,
   ) {}
 
   private async identity(tenantId: string, accountId: string) {
     await this.access.assertRealOperationsAllowed(tenantId);
-    return this.contacts.messengerIdentity(accountId, tenantId);
+    const contact = await this.contacts.messengerIdentity(accountId, tenantId);
+    const identity = await this.business.bookingIdentityForAccount(tenantId, contact.accountId);
+    return { ...contact, uei: identity.uei };
   }
 
   @UseGuards(AccountGuard)

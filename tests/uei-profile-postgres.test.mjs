@@ -12,7 +12,9 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
   const PrismaService=service('prisma.service','PrismaService');
   const AccountRuntimeController=service('account/account-runtime.controller','AccountRuntimeController');
   const AccountGuard=service('account/account.guard','AccountGuard');
-  const AccountMessengerController=service('online-booking/account-messenger.controller','AccountMessengerController');
+  const AccountMessengerController=service('account-contacts/account-messenger.controller','AccountMessengerController');
+  const AccountContactsService=service('account-contacts/account-contacts.service','AccountContactsService');
+  const SaasAccessService=service('saas-access/saas-access.service','SaasAccessService');
   const OnlineBookingController=service('online-booking/online-booking.controller','OnlineBookingController');
   const OnlineAccountGuard=service('online-booking/account.guard','AccountGuard');
   const CommunicationService=service('communication/communication.service','CommunicationService');
@@ -43,7 +45,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     ['email-verification/email-verification.service','EmailVerificationService'],['notification/web-push.service','WebPushService'],
     ['history/history.service','HistoryService'],['event/event.service','EventService'],['note/note.service','NoteService'],
     ['notification/notification-event.service','NotificationEventService'],['profile/profile.service','ProfileService'],
-    ['saas-access/saas-access.service','SaasAccessService'],['time/time.service','TimeService'],
+    ['time/time.service','TimeService'],
     ['tenant-document-archive/consent-policy.service','ConsentPolicyService'],
   ];
   class FixtureApp {}
@@ -51,6 +53,8 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     JwtAuthGuard,AccountGuard,OnlineAccountGuard,{provide:CommunicationService,useValue:communications},{provide:MessengerCoreService,useValue:messenger},
     {provide:PersonIdentityService,useValue:identity},{provide:NotificationService,useValue:{}},{provide:PrismaService,useValue:db},{provide:BusinessStateService,useValue:business},
     {provide:OnlineBookingService,useValue:online},{provide:AccountDocumentService,useValue:documents},
+    {provide:AccountContactsService,useValue:new AccountContactsService(db,{accountConsentState:async()=>({consents:[]})},{},{},{})},
+    {provide:SaasAccessService,useValue:{assertRealOperationsAllowed:async()=>{}}},
     ...stubs.map(([file,name])=>({provide:service(file,name),useValue:{}})),
   ]})(FixtureApp);
   const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false,bodyParser:false});
@@ -283,10 +287,9 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     tenants.push(chatTenant.id);const chatTid=chatTenant.id;
     await db.person.create({data:{tenantId:chatTid,key:'old-chat-owner',data:{key:'old-chat-owner',id:'A001',
       name:'Old chat owner',accounts:[accountId],phones:[oldPhone],discountPercent:17,visits:3}}});
-    const route='/online-booking/'+chatTid+'/account/messenger/conversations';
-    const ownConversationResponse=await fetch(base+route,{headers});assert.equal(ownConversationResponse.status,200,await (ownConversationResponse.ok?Promise.resolve(''):ownConversationResponse.clone().text()));
-    const aConversations=await ownConversationResponse.json();assert.equal(aConversations.length,1);
-    const aConversation=aConversations[0].id;
+    const route='/account/contacts/'+chatTid+'/messenger/conversations';
+    // Existing Professional message predates the new User contact chat.
+    const aConversation=(await messenger.ensureDirect(chatTid,{accountId,phone:oldPhone})).id;
     const aMessage=await messenger.sendToConversation(chatTid,aConversation,'professional',{}, {body:'Private exact original account message'});
     // Replay the actual upgrade DML on populated synthetic pre-upgrade rows.
     // These are distinct from the subsequent profile-change pin fixture.
@@ -358,10 +361,18 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     assert.ok(audited.items.some(row=>row.id==='n:'+ambiguousLegacy));
     // Old Person still carries its professional contact history. New holder
     // must not be added to that Person, acquire its pricing, or see its thread.
+    await db.profile.create({data:{tenantId:chatTid,platformAccountId:platform.id,name:'Chat fixture',phones:[],emails:[],telegrams:[],customProfessions:[]}});
+    assert.equal((await fetch(base+route,{headers:otherHeaders})).status,404,'Unlinked account cannot create or list a contact chat');
+    // Simulate an explicit legitimate interaction via the existing first
+    // access identity binder, rather than a side effect of GET chat list.
+    await online.accountTenantContactContext(chatTid,otherId);
+    await db.accountTenantLink.createMany({data:[{tenantId:chatTid,accountId},{tenantId:chatTid,accountId:otherId}]});
+    const newB=await fetch(base+'/account/contacts/'+chatTid+'/messenger/direct',{headers:otherHeaders,method:'POST'});
+    assert.equal(newB.status,201,await (newB.ok?Promise.resolve(''):newB.clone().text()));
+    const bConversation=(await newB.json()).id;assert.notEqual(bConversation,aConversation);
     const otherConversations=await fetch(base+route,{headers:otherHeaders});
     assert.equal(otherConversations.status,200,await (otherConversations.ok?Promise.resolve(''):otherConversations.clone().text()));
-    const bRows=await otherConversations.json();assert.equal(bRows.length,1);
-    const bConversation=bRows[0].id;assert.notEqual(bConversation,aConversation);
+    assert.deepEqual((await otherConversations.json()).map(row=>row.id),[bConversation]);
     assert.deepEqual((await db.person.findUnique({where:{tenantId_key:{tenantId:chatTid,key:'old-chat-owner'}}})).data.accounts,[accountId]);
     const bIdentity=await business.bookingIdentityForAccount(chatTid,otherId);
     assert.equal(bIdentity.matchedPerson.key,'account-'+otherId);
@@ -374,7 +385,6 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     const oldChatRows=await db.$queryRaw`SELECT m.id FROM "CommunicationMessage" m JOIN "AccountContact" c
       ON c."accountId"=${otherId} AND c."type"='PHONE' AND c."value"=m."personPhone" WHERE m."tenantId"=${chatTid}`;
     assert.ok(oldChatRows.some(row=>row.id===aMessage.id));
-    await db.accountTenantLink.createMany({data:[{tenantId:chatTid,accountId},{tenantId:chatTid,accountId:otherId}]});
     const audit=async id=>(await db.$queryRaw`SELECT "status","deliveredAt","readAt","body","deletedAt" FROM "CommunicationMessage" WHERE id=${id}`)[0];
     const beforeForeign=await audit(aMessage.id),priorCount=(await db.$queryRaw`SELECT COUNT(*)::int count FROM "CommunicationMessage" WHERE "tenantId"=${chatTid}`)[0].count;
     const beforeNotices=directNotices.length;
@@ -382,7 +392,7 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     assert.equal((await request(otherHeaders,route+'/'+aConversation+'/messages')).status,403);
     assert.equal((await request(otherHeaders,route+'/'+aConversation+'/messages','POST',{body:'Unauthorized foreign write'})).status,403);
     assert.equal((await request(otherHeaders,route+'/'+aConversation+'/read','POST',{})).status,403);
-    const messageRoute='/online-booking/'+chatTid+'/account/messenger/messages/';
+    const messageRoute='/account/contacts/'+chatTid+'/messenger/messages/';
     assert.equal((await request(otherHeaders,messageRoute+aMessage.id,'PUT',{body:'Foreign edit'})).status,403);
     assert.equal((await request(otherHeaders,messageRoute+aMessage.id,'DELETE')).status,403);
     assert.equal((await request(otherHeaders,messageRoute+aMessage.id+'/reactions','POST',{emoji:'👍'})).status,403);
@@ -438,9 +448,11 @@ test('authenticated UEI writes preserve concurrent links and User profile data s
     const sharedUEI='EXACT-SHARED';
     await db.ueiState.create({data:{tenantId:sharedTid,data:{entities:{[sharedUEI]:{uei:sharedUEI,owner:{type:'person',id:'shared-A'},
       members:['person:shared-A','person:shared-B']}},relations:{'person:shared-A':sharedUEI,'person:shared-B':sharedUEI},revoked:[]}}});
-    const sharedRoute='/online-booking/'+sharedTid+'/account/messenger/conversations';
-    const sharedA=await request(headers,sharedRoute);assert.equal(sharedA.status,200);
-    const sharedId=(await sharedA.json())[0].id;
+    await db.profile.create({data:{tenantId:sharedTid,platformAccountId:platform.id,name:'Shared fixture',phones:[],emails:[],telegrams:[],customProfessions:[]}});
+    await db.accountTenantLink.createMany({data:[{tenantId:sharedTid,accountId},{tenantId:sharedTid,accountId:otherId}]});
+    const sharedRoute='/account/contacts/'+sharedTid+'/messenger/conversations';
+    const sharedA=await request(headers,'/account/contacts/'+sharedTid+'/messenger/direct','POST',{});assert.equal(sharedA.status,201);
+    const sharedId=(await sharedA.json()).id;
     const sharedB=await request(otherHeaders,sharedRoute);assert.equal(sharedB.status,200);
     assert.deepEqual((await sharedB.json()).map(row=>row.id),[sharedId]);
     const sharedNotice=await messenger.sendToConversation(sharedTid,sharedId,'professional',{}, {body:'Explicit shared member notice'});

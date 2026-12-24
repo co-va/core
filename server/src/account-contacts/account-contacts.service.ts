@@ -495,8 +495,8 @@ export class AccountContactsService {
   // The chat has the same contact authorization as the User contact card.
   // Read only: looking at a list must not bind an account or create a person.
   async messengerIdentity(accountId: string, tenantId: string) {
-    const { account, person } = await this.contactContext(accountId, tenantId);
-    return { accountId: account.id, phone: account.phone, uei: text(objectValue(person).uei) };
+    const { account } = await this.contactContext(accountId, tenantId);
+    return { accountId: account.id, phone: account.phone };
   }
 
   private async visibleDepositSummaries(tenantId: string, personKey: string) {

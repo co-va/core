@@ -8,7 +8,8 @@ assert.match(source,/@Get\(':tenantId\/messenger\/conversations'\)/);
 assert.match(source,/@Post\(':tenantId\/messenger\/direct'\)/);
 const list=source.slice(source.indexOf('async conversations('),source.indexOf('async direct('));
 assert.doesNotMatch(list,/ensureDirect\(/,'Listing must not create a conversation');
-assert.match(source,/return this\.contacts\.messengerIdentity\(accountId, tenantId\)/);
+assert.match(source,/await this\.contacts\.messengerIdentity\(accountId, tenantId\)/);
+assert.match(source,/await this\.business\.bookingIdentityForAccount\(tenantId, contact\.accountId\)/);
 assert.match(source,/await this\.access\.assertRealOperationsAllowed\(tenantId\)/);
 assert.match(read('server/src/account-contacts/account-contacts.service.ts'),/async messengerIdentity[\s\S]*?await this\.contactContext\(accountId, tenantId\)/);
 assert.match(read('server/src/account-contacts/account-contacts.module.ts'),/controllers: \[AccountContactsController, AccountMessengerController\]/);
@@ -31,7 +32,7 @@ if (process.env.CORE_CHAT_SOURCE_ONLY !== '1') {
     ensureDirect:async(t,identity)=>{calls.push(['create',t,identity.accountId]);return {id:'dialog-a',type:'DIRECT',tenantId:t};},
     sendToConversation:async(t,d,actor,identity,body)=>{calls.push(['send',t,d,actor,identity.accountId,body.body]);return {id:'message-a'};}
   };
-  const controller=new AccountMessengerController(contacts,access,messenger,{});
+  const controller=new AccountMessengerController(contacts,access,{bookingIdentityForAccount:async()=>({uei:'0018'})},messenger,{});
   assert.deepEqual(await controller.conversations('tenant-a',request),[]);
   assert.equal(calls.filter(call=>call[0]==='create').length,0);
   assert.deepEqual(await controller.direct('tenant-a',request),{id:'dialog-a',type:'DIRECT',tenantId:'tenant-a'});
