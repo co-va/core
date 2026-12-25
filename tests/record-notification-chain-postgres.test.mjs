@@ -53,7 +53,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
        ['online-booking/person-identity.service','PersonIdentityService']].map(([p,n])=>({provide:get(p,n),useValue:{}}))
  ]})(App);
  const api=await NestFactory.create(App,{logger:false,abortOnError:false});
- let tenant,platform;const clients=[],readinessBefore=[];
+ let tenant,platform;const clients=[],readinessBefore=[],createdCapabilities=[];
  try{
   await api.listen(0,'127.0.0.1');const jwt=api.get(JwtService),base=await api.getUrl();
   tenant=await db.tenant.create({data:{name:'Record notification chain '+randomUUID()}});
@@ -201,7 +201,8 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   // causation when an account payment and refund are delivered.
   // This real isolated tenant has an explicit grant to the optional tools.
   for(const [key,readiness] of [['loyalty.deposit.access','cabinet.loyalty.deposit'],['loyalty.personal_account.access','cabinet.loyalty.personal-account']]){
-    const capability=await db.capability.findUniqueOrThrow({where:{key}});
+    let capability=await db.capability.findUnique({where:{key}});
+    if(!capability){capability=await db.capability.create({data:{key,groupKey:'loyalty',name:key,valueType:'BOOLEAN'}});createdCapabilities.push(capability.id);}
     await db.tenantCapabilityOverride.create({data:{tenantId,capabilityId:capability.id,enabled:true}});
     const prior=(await db.$queryRaw`SELECT "status","updatedAt" FROM "AdminToolReadiness" WHERE "key"=${readiness}`)[0];
     readinessBefore.push({key:readiness,prior});
@@ -277,6 +278,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
     else await db.$executeRaw`DELETE FROM "AdminToolReadiness" WHERE "key"=${key}`;
   }
   if(tenant)await db.tenant.delete({where:{id:tenant.id}});
+  for(const id of createdCapabilities)await db.capability.delete({where:{id}});
   if(platform)await db.platformAccount.delete({where:{id:platform.id}});
   for(const id of clients)await db.account.delete({where:{id}});
   await api.close();await db.$disconnect();

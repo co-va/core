@@ -15,6 +15,7 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
   const {NotificationDeliveryLogService} = req('./dist/notification/notification-delivery-log.service.js');
   const {NotificationController} = req('./dist/notification/notification.controller.js');
   const {NotificationEventService} = req('./dist/notification/notification-event.service.js');
+  const {SaasAccessService} = req('./dist/saas-access/saas-access.service.js');
   const {ProfessionalServiceNoticeService} = req('./dist/notification/professional-service-notice.service.js');
   const {JwtAuthGuard} = req('./dist/auth/jwt-auth.guard.js');
   const {Module} = req('@nestjs/common');
@@ -23,7 +24,7 @@ test('authenticated Professional table returns tenant-scoped delivery facts over
   class FixtureApp {}
   Module({
     imports:[JwtModule.register({secret:randomUUID()})], controllers:[NotificationController],
-    providers:[PrismaService, JwtAuthGuard, NotificationDeliveryLogService,
+    providers:[PrismaService, JwtAuthGuard, NotificationDeliveryLogService, SaasAccessService,
       {provide:NotificationEventService,useValue:{}},{provide:ProfessionalServiceNoticeService,useValue:{}}],
   })(FixtureApp);
   const api = await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
