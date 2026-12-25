@@ -27,7 +27,7 @@ function picture(file){
 }
 function bubble(row){
   const outgoing=row.direction==='outbound',status=row.status==='read'?'Прочитано':row.status==='sent'?'Отправлено':row.status==='failed'?'Не отправлено':row.status==='unknown'?'Результат не подтверждён':'Отправляется';
-  return '<div class="support-bubble '+(outgoing?'is-outgoing':'is-incoming')+'" data-support-message="'+h(row.id)+'">'+(row.channel==='EMAIL'?'<small>Email</small>':'')
+  return '<div class="support-bubble '+(row.direction==='system'?'is-system':outgoing?'is-outgoing':'is-incoming')+'" data-support-message="'+h(row.id)+'">'+(row.channel==='EMAIL'?'<small>Email</small>':'')
     + (Array.isArray(row.attachments)?row.attachments.map(picture).join(''):'')
     + '<span>'+h(row.body||'')+'</span><small>'+h(timestamp(row.createdAt))+(outgoing?' · '+status:'')+'</small></div>';
 }
