@@ -74,13 +74,13 @@ export class PlatformSupportService{
   async summary(subject:Subject){
     const thread=await this.thread(subject),where=this.noticeWhere(subject);
     const [last,native,notice,noticeUnread]=await Promise.all([
-      thread?this.prisma.platformSupportMessage.findFirst({where:{threadId:thread.id,...visibleClient},orderBy:[{createdAt:'desc'},{id:'desc'}]}):null,
+      thread?this.prisma.platformSupportMessage.findFirst({where:{threadId:thread.id,...visibleClient},select:{body:true,createdAt:true},orderBy:[{createdAt:'desc'},{id:'desc'}]}):null,
       this.nativeUnread(thread?.id,'outbound'),
       where?this.prisma.platformNotice.findFirst({where,orderBy:[{createdAt:'desc'},{id:'desc'}]}):null,
       where?this.prisma.platformNotice.count({where:{...where,readAt:null}}):0,
     ]);
     const newest=notice&&(!last||notice.createdAt>last.createdAt)?{body:noticeBody(notice),createdAt:notice.createdAt}:last;
-    return {id:'support',title:'Поддержка',body:newest?.body||(last&&Array.isArray(last.attachments)&&last.attachments.length?'Вложение':''),lastMessageAt:newest?.createdAt||null,unreadCount:native+noticeUnread};
+    return {id:'support',title:'Поддержка',body:newest?(newest.body||'Вложение'):'',lastMessageAt:newest?.createdAt||null,unreadCount:native+noticeUnread};
   }
   async messages(subject:Subject,limit:unknown,q:unknown){
     const thread=await this.thread(subject),where=this.noticeWhere(subject),query=searchOf(q),take=limitOf(limit);
@@ -163,14 +163,14 @@ export class PlatformSupportService{
   }
   async adminList(){
     const threads=await this.prisma.platformSupportThread.findMany({include:{account:{select:{name:true,surname:true,email:true,profileData:true}},membership:{include:{account:{select:{email:true}},tenant:{select:{name:true,profiles:{select:{platformAccountId:true,name:true,surname:true}}}}}},
-      messages:{orderBy:[{createdAt:'desc'},{id:'desc'}],take:1},_count:{select:{messages:{where:{direction:'inbound',...unreadNative}}}}},
+      messages:{select:{body:true,createdAt:true,channel:true},orderBy:[{createdAt:'desc'},{id:'desc'}],take:1},_count:{select:{messages:{where:{direction:'inbound',...unreadNative}}}}},
       orderBy:[{updatedAt:'desc'},{id:'desc'}]});
     return threads.filter(t=>t.messages.length&&(!t.account||!text((t.account.profileData as Record<string,unknown>)?.deletedAt))).map(t=>{
       const last=t.messages[0],profile=t.membership?.tenant.profiles.find(p=>p.platformAccountId===t.membership?.platformAccountId);
       const name=t.account?[t.account.name,t.account.surname].filter(Boolean).join(' '):[profile?.name,profile?.surname].filter(Boolean).join(' ')||t.membership?.tenant.name;
       return {id:t.id,title:name||t.account?.email||t.membership?.account.email||'Контакт',role:t.account?'USER':'PROFESSIONAL',
         name:name||'',email:t.account?.email||t.membership?.account.email||'',tenantName:t.membership?.tenant.name||'',
-        body:last.body||(Array.isArray(last.attachments)&&last.attachments.length?'Вложение':''),lastMessageAt:last.createdAt,unreadCount:t._count.messages,channel:last.channel};
+        body:last.body||'Вложение',lastMessageAt:last.createdAt,unreadCount:t._count.messages,channel:last.channel};
     });
   }
   async adminMessages(id:string,limit:unknown,q:unknown){
