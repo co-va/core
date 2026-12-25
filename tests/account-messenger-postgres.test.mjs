@@ -26,9 +26,11 @@ test('User and Professional share one direct conversation and exact read receipt
   const SaasAccessService=service('saas-access/saas-access.service','SaasAccessService');
   const db=new PrismaService();
   const access=new SaasAccessService(db);
-  const notices=[];
+  const notices=[],professionalPushes=[];
+  const PlatformNoticeService=service('platform-notice/platform-notice.service','PlatformNoticeService');
+  const platformNotices=new PlatformNoticeService(db,{send:async(id,payload)=>{professionalPushes.push([id,payload]);return {sent:1,failed:0};}});
   const business=new BusinessStateService(db,{},{});
-  const communications=new CommunicationService(db,business, {pushToTenantOwner:async(t,p)=>{notices.push([t,p]);return {sent:1,failed:0};}});
+  const communications=new CommunicationService(db,business, {pushToTenantOwner:async(t,p)=>{notices.push([t,p]);return platformNotices.pushToTenantOwner(t,p);}});
   const NotificationService=service('notification/notification.service','NotificationService');
   const NotificationDeliveryLogService=service('notification/notification-delivery-log.service','NotificationDeliveryLogService');
   const pushed=[];
@@ -59,6 +61,9 @@ test('User and Professional share one direct conversation and exact read receipt
     await db.tenantAccess.create({data:{tenantId,status:'ACTIVE',commercialMode:'LIVE'}});
     platform=await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
     await db.profile.create({data:{tenantId,platformAccountId:platform.id,name:'Fixture',phones:[],emails:[],telegrams:[],customProfessions:[]}});
+    await db.membership.create({data:{tenantId,platformAccountId:platform.id,role:'OWNER'}});
+    await platformNotices.createForTenantOwner(tenantId,{type:'booking.created',title:'Fixture booking'});
+    assert.equal(professionalPushes.at(-1)[1].badgeCount,1);
     const phones={};
     const seed=async(key,link)=>{
       const phone='+799'+String(parseInt(randomUUID().slice(0,8),16)%100000000).padStart(8,'0');
@@ -89,10 +94,16 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.equal((await rows()).length,1);
     const sent=await call(user+'/conversations/'+id+'/messages',a,'POST',{body:'Fixture from User'});
     assert.equal(sent.code,201,JSON.stringify(sent.data));assert.equal(sent.data.conversationId,id);
+    assert.equal(professionalPushes.at(-1)[0],platform.id);
+    assert.equal(professionalPushes.at(-1)[1].badgeCount,2,'One unread direct message in addition to the service notice');
+    assert.equal(await db.platformNotice.count({where:{tenantId,platformAccountId:platform.id}}),1,'No duplicated chat notice');
     assert.equal((await call(user+'/conversations/'+id+'/messages',b)).code,403);
     assert.deepEqual((await call(user+'/conversations',b)).data,[]);
     const fromUser=await call(pro+'/conversations/'+id+'/messages',prof);
     assert.equal(fromUser.code,200);assert.equal(fromUser.data[0].body,'Fixture from User');assert.ok(fromUser.data[0].readAt);
+    await platformNotices.pushToTenantOwner(tenantId,{type:'FIXTURE_CHECK',title:'Fixture'});
+    assert.equal(professionalPushes.at(-1)[1].badgeCount,1,'Reading chat clears its unread count, preserves service notice');
+    console.log('PASS actual Professional push badge counts original unread chat message once, retains service badge and clears only after read');
     const reply=await call(pro+'/conversations/'+id+'/messages',prof,'POST',{body:'Fixture from Professional'});
     assert.equal(reply.code,201,JSON.stringify(reply.data));
     const noticeId='chat:'+reply.data.id;
