@@ -13,7 +13,7 @@ try{
     const page=await browser.newPage({viewport,serviceWorkers:'block'}),errors=[],requests=[],reads=[];
     const now=new Date().toISOString();
     const messages={u:[{id:'u-one',conversationId:'u',direction:'inbound',kind:'message',body:'Нужна помощь',attachments:[],createdAt:now,status:'sent',readAt:null}],
-      p:[{id:'p-one',conversationId:'p',direction:'inbound',kind:'message',body:'Профессиональный вопрос',attachments:[],createdAt:now,status:'sent',readAt:null}]};
+      p:[{id:'notice:tech',conversationId:'p',direction:'system',kind:'notification',body:'Изменились права',attachments:[],createdAt:now,status:'sent',readAt:null},{id:'p-one',conversationId:'p',direction:'inbound',kind:'message',body:'Профессиональный вопрос',attachments:[],createdAt:now,status:'sent',readAt:null}]};
     const contactRows=()=>Object.entries(messages).map(([id,rows])=>({id,role:id==='u'?'USER':'PROFESSIONAL',title:id==='u'?'Анна':'Александр',
       email:id+'@example.invalid',body:rows.at(-1).body,lastMessageAt:rows.at(-1).createdAt,channel:rows.at(-1).channel||'IN_APP',unreadCount:rows.filter(m=>m.direction==='inbound'&&!m.readAt).length}));
     await page.addInitScript(()=>localStorage.setItem('book.auth.token','support-admin-fixture'));
@@ -71,12 +71,14 @@ try{
     await screen.locator('[data-support-filter]').click();await screen.getByRole('button',{name:'Все аккаунты',exact:true}).click();
     await screen.locator('[data-thread="p"]').click();
     await screen.getByText('Профессиональный вопрос',{exact:true}).waitFor();
+    await screen.locator('.support-bubble.is-system').getByText('Изменились права',{exact:true}).waitFor();
     await screen.locator('[data-channel="EMAIL"]').click();
     assert.equal(await screen.locator('[data-channel="EMAIL"]').getAttribute('aria-pressed'),'true');
     await screen.locator('[data-support-form] textarea').fill('Технический ответ');
     await screen.getByRole('button',{name:'Отправить'}).click();
     await screen.getByText('Технический ответ',{exact:true}).waitFor();
     assert.equal(requests.length,2);assert.equal(requests[1].id,'p');assert.equal(requests[1].channel,'EMAIL');
+    assert.ok(!reads.some(r=>r.messageIds.includes('notice:tech')),'Admin never acknowledges a Professional system notice');
     assert.deepEqual(errors,[]);
     await page.close();
   }
