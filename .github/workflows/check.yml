@@ -895,21 +895,21 @@ jobs:
           expect_status "user.va-tools.ru" "/?booking=smoke" "404"
           expect_redirect "app.va-tools.ru" "/" "https://prof.va-tools.ru/"
           expect_redirect "app.va-tools.ru" "/?booking=smoke" "https://prof.va-tools.ru/booking?booking=smoke"
-          expect_redirect "va-app-temp-volokovykh.msk1.amvera.tech" "/" "https://prof.va-tools.ru/"
-          expect_status "va-app-volokovykh.msk1.amvera.tech" "/" "302"
-          expect_status "va-app-volokovykh.msk1.amvera.tech" "/health" "200"
+          expect_redirect "va-app-temp-volokovykh.msk1.amvera.dev" "/" "https://prof.va-tools.ru/"
+          expect_status "va-app-volokovykh.msk1.amvera.dev" "/" "302"
+          expect_status "va-app-volokovykh.msk1.amvera.dev" "/health" "200"
           # Presence is the sole authenticated telemetry write from read-only
           # Admin preview. No token: it must reach the JWT guard and return 401,
           # not be intercepted as a 405. Business modifications remain 405.
           preview_presence_code=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -X POST -H 'Host: va-app-volokovykh.msk1.amvera.tech' \
+            -X POST -H 'Host: va-app-volokovykh.msk1.amvera.dev' \
             "http://localhost:3000/auth/presence")
           if [ "$preview_presence_code" != "401" ]; then
             echo "Preview presence: expected 401 from JWT guard, got $preview_presence_code"
             exit 1
           fi
           preview_mutation_code=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -X PUT -H 'Host: va-app-volokovykh.msk1.amvera.tech' \
+            -X PUT -H 'Host: va-app-volokovykh.msk1.amvera.dev' \
             -H 'Content-Type: application/json' -d '{}' \
             "http://localhost:3000/saas-admin/tenants/unreal/access")
           if [ "$preview_mutation_code" != "405" ]; then
@@ -917,7 +917,7 @@ jobs:
             exit 1
           fi
           preview_invite_code=$(curl -sS -o /dev/null -w '%{http_code}' \
-            -X POST -H 'Host: va-app-volokovykh.msk1.amvera.tech' \
+            -X POST -H 'Host: va-app-volokovykh.msk1.amvera.dev' \
             -H 'Content-Type: application/json' -d '{}' \
             "http://localhost:3000/saas-admin/invitations/link")
           if [ "$preview_invite_code" != "401" ]; then

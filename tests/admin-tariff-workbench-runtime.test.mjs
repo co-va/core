@@ -7,7 +7,7 @@ import { runInNewContext } from 'node:vm';
 const source = readFileSync(new URL('../admin/tariff-workbench.js', import.meta.url), 'utf8')
   .replace('export function renderTariffWorkbench(', 'function renderTariffWorkbench(');
 const renderTariffWorkbench = runInNewContext(source + '\nrenderTariffWorkbench;', {
-  location: { hostname: 'va-app-volokovykh.msk1.amvera.tech' },
+  location: { hostname: 'va-app-volokovykh.msk1.amvera.dev' },
   console,
 });
 

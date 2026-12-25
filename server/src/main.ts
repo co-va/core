@@ -12,8 +12,8 @@ const PROF_HOST = 'prof.va-tools.ru';
 const USER_HOST = 'user.va-tools.ru';
 const LANDING_HOST = 'va-tools.ru';
 const LANDING_WWW_HOST = 'www.va-tools.ru';
-const TEMP_APP_HOST = 'va-app-temp-volokovykh.msk1.amvera.tech';
-const TEMP_USER_PREVIEW_ORIGIN = 'https://user-volokovykh.msk1.amvera.tech';
+const TEMP_APP_HOST = 'va-app-temp-volokovykh.msk1.amvera.dev';
+const TEMP_USER_PREVIEW_ORIGIN = 'https://user-volokovykh.msk1.amvera.dev';
 
 function normalizeOrigin(value: string) {
   try {

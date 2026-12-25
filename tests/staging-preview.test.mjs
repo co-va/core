@@ -5,7 +5,7 @@ import { resolveStagingPreviewFile, stagingPreviewMiddleware, STAGING_PREVIEW_HO
 const gateway = readFileSync(new URL('../server/src/staging-preview.ts', import.meta.url), 'utf8');
 const server = readFileSync(new URL('../server/src/main.ts', import.meta.url), 'utf8');
 
-assert.equal(STAGING_PREVIEW_HOST, 'va-app-volokovykh.msk1.amvera.tech');
+assert.equal(STAGING_PREVIEW_HOST, 'va-app-volokovykh.msk1.amvera.dev');
 assert.equal(resolveStagingPreviewFile('/admin/'), 'admin/index.html');
 assert.equal(resolveStagingPreviewFile('/admin/admin.js'), 'admin/admin.js');
 assert.equal(resolveStagingPreviewFile('/ui/v2/v2.css'), 'ui/v2/v2.css');
@@ -27,6 +27,8 @@ assert.match(gateway, /request\.path === '\/saas-admin\/document-registry\/sync'
 assert.match(gateway, /status\(405\)/, 'Preview writes must be refused');
 assert.match(gateway, /Cache-Control', 'no-store, no-cache, must-revalidate'/);
 assert.match(server, /app\.use\(stagingPreviewMiddleware\)/);
+assert.ok(server.includes("const TEMP_USER_PREVIEW_ORIGIN = 'https://user-volokovykh.msk1.amvera.dev';"), 'Core CORS must use the exact new User preview origin');
+assert.ok(server.includes("const TEMP_APP_HOST = 'va-app-temp-volokovykh.msk1.amvera.dev';"), 'Old Professional redirect must move to the new host');
 assert.doesNotMatch(gateway, /https:\/\/prof\.va-tools\.ru/);
 
  
