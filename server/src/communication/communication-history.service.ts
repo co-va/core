@@ -43,14 +43,15 @@ export class CommunicationHistoryService {
         AND "status"='processing' AND "createdAt"<CURRENT_TIMESTAMP-INTERVAL '2 minutes'`;
   }
 
-  async listThread(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; accountId?:string }, limit = 300) {
+  async listThread(tenantId: string, input: { phone?: unknown; uei?: unknown; externalThreadId?: unknown; accountId?:string; q?:unknown }, limit = 300) {
     const personPhone = canonicalPhone(input?.phone);
     const uei = text(input?.uei);
     const externalThreadId = text(input?.externalThreadId);
     const accountId = externalThreadId?'':text(input?.accountId);
+    const query = text(input?.q);
     if (!personPhone && !uei && !externalThreadId) throw new BadRequestException('Не указан диалог');
     const safeLimit = Math.max(1, Math.min(1000, Math.floor(Number(limit) || 300)));
-    await this.expireUnconfirmedExternal(tenantId);
+    if (!query) await this.expireUnconfirmedExternal(tenantId);
     const rows=await this.prisma.$queryRaw<CommunicationHistoryRow[]>`
       WITH history AS (
         SELECT m."id", m."tenantId", m."personPhone", m."uei", m."direction", m."kind", m."purpose", m."channel", CASE WHEN m."deletedAt" IS NOT NULL THEN 'Сообщение удалено' ELSE m."body" END AS "body", CASE WHEN m."deletedAt" IS NOT NULL THEN '[]'::jsonb ELSE m."attachments" END AS "attachments",
@@ -65,6 +66,7 @@ export class CommunicationHistoryService {
           ), '') AS "display"
         FROM "CommunicationMessage" m
         WHERE m."tenantId" = ${tenantId}
+          AND (${query} = '' OR m."deletedAt" IS NULL)
           AND (
             (${accountId}<>'' AND m."accountId"=${accountId} AND m."recipientResolved" AND m."purpose"='DIRECT' AND m."channel" IN ('IN_APP','PUSH','EMAIL'))
             OR ((${accountId}='' OR m."accountId" IS NULL OR NOT m."recipientResolved" OR m."purpose"<>'DIRECT' OR m."channel" NOT IN ('IN_APP','PUSH','EMAIL'))
@@ -88,8 +90,11 @@ export class CommunicationHistoryService {
               AND ((${personPhone} <> '' AND n."personPhone" = ${personPhone} AND (${uei}='' OR n."uei" IN ('',${uei})))
                 OR (${personPhone} = '' AND ${uei} <> '' AND n."uei" = ${uei}))))
       )
-      SELECT * FROM history ORDER BY "createdAt" DESC, "id" DESC LIMIT ${safeLimit}
+      SELECT * FROM history
+      WHERE ${query} = '' OR strpos(lower("body"), lower(${query})) > 0
+      ORDER BY "createdAt" DESC, "id" DESC LIMIT ${safeLimit}
     `;
+    if (query) return rows.reverse();
     const ids=rows.filter(row=>row.direction==='inbound'&&row.purpose==='DIRECT'&&['IN_APP','PUSH','TELEGRAM'].includes(row.channel)).map(row=>row.id);
     const read=await markLegacyThreadRead(this.prisma,tenantId,ids);
     const updated=new Map(read.map(row=>[row.id,row]));
