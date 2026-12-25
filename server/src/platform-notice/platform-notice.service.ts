@@ -19,13 +19,21 @@ export class PlatformNoticeService {
     private readonly push: ProfessionalPushService,
   ) {}
 
-  private async unreadCount(platformAccountId: string, tenantId: string) {
+  private async unreadCount(platformAccountId: string, tenantId: string, includeChat = false) {
     const rows = await this.prisma.$queryRaw<Array<{ count: bigint | number | string }>>`
-      SELECT COUNT(*)::int AS "count"
-      FROM "PlatformNotice"
-      WHERE "platformAccountId" = ${platformAccountId}
-        AND (${tenantId} = '' OR "tenantId" = ${tenantId})
-        AND "readAt" IS NULL
+      SELECT (
+        (SELECT COUNT(*) FROM "PlatformNotice" WHERE "platformAccountId" = ${platformAccountId}
+          AND (${tenantId} = '' OR "tenantId" = ${tenantId}) AND "readAt" IS NULL)
+        + CASE WHEN ${includeChat} THEN (
+          SELECT COUNT(*) FROM "CommunicationMessage" m JOIN "MessengerConversation" c
+            ON c.id=m."conversationId" AND c."tenantId"=m."tenantId"
+          WHERE m."tenantId"=${tenantId} AND m."direction"='inbound' AND m."purpose"='DIRECT'
+            AND m."channel" IN ('IN_APP','PUSH') AND m."readAt" IS NULL AND m."deletedAt" IS NULL
+            AND m."failedAt" IS NULL AND m."status"<>'failed'
+            AND (c."type"<>'DIRECT' OR (c."accountId" IS NOT NULL AND c."recipientResolved"
+              AND m."accountId"=c."accountId" AND m."recipientResolved"))
+        ) ELSE 0 END
+      )::int AS "count"
     `;
     const count = Number(rows[0]?.count || 0);
     return Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
@@ -86,7 +94,7 @@ export class PlatformNoticeService {
         metadata: json({ url: '/', ...sourceMetadata }),
       },
     });
-    const badgeCount = await this.unreadCount(membership.platformAccountId, tenantId);
+    const badgeCount = await this.unreadCount(membership.platformAccountId, tenantId, true);
     await this.push.send(membership.platformAccountId, {
       id: notice.id,
       title: notice.title,
@@ -116,7 +124,7 @@ export class PlatformNoticeService {
       title: input.title,
       body: input.body || '',
       type: input.type,
-      badgeCount: await this.unreadCount(membership.platformAccountId, tenantId),
+      badgeCount: await this.unreadCount(membership.platformAccountId, tenantId, true),
       url: text(metadata.url) || '/',
     });
   }
