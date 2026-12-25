@@ -1,0 +1,1005 @@
+name: Verify platform support context
+
+on:
+  push:
+    branches: [verify/platform-support-context]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Enforce branch policy
+        shell: bash
+        run: |
+          branch_name="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            branch_name="${GITHUB_BASE_REF}"
+          fi
+          if [ "${branch_name}" != "verify/platform-support-context" ]; then
+            echo "Only main and staging branches are allowed"
+            exit 1
+          fi
+      - name: Require recorded operational evidence for release
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node tests/release-evidence.test.mjs
+          node scripts/check-release-evidence.mjs "$BASE_SHA" "$HEAD_SHA" core
+      - name: Verify generated Admin preview
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ! git diff --quiet "$BASE_SHA...$HEAD_SHA" -- admin/ ui/ css/ core/auth.js core/environment.js scripts/build-admin-preview.mjs; then
+            npm install --no-save --package-lock=false esbuild@0.25.12
+            node scripts/build-admin-preview.mjs
+            git diff --exit-code -- admin/index.html
+          fi
+      - name: Fetch the paired Professional warehouse runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/professional-warehouse-fixture"
+          sha="da88dfebaf8716d613e3b2350fb3a72ddf763158"
+          git init -q "$fixture"
+          git -C "$fixture" remote add origin https://github.com/co-va/professional.git
+          git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
+          git -C "$fixture" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$fixture" rev-parse HEAD)" = "$sha"
+          npm install --prefix "$fixture" --no-audit --no-fund
+          echo "PROFESSIONAL_WAREHOUSE_ROOT=$fixture" >> "$GITHUB_ENV"
+      - name: Syntax and architecture checks
+        run: npm run check
+      - name: Package platform assets only
+        run: node scripts/build-pages.mjs
+      - name: Validate staging compose
+        run: docker compose -f docker-compose.staging.yml config >/dev/null
+      - name: Install server dependencies
+        run: npm install --prefix server
+      - name: Generate Prisma client
+        run: npm run prisma:generate --prefix server
+      - name: Build server
+        run: npm run build --prefix server
+      - name: Domain regression tests
+        run: npm test
+      - name: Verify independent purchase-order counterparty assignment
+        run: node tests/inventory-order-counterparty-assignment.test.mjs
+      - name: Verify independent Inventory criteria runtime
+        run: node tests/inventory-criteria-runtime.test.mjs
+      - name: Verify stock classification recovery
+        run: node tests/inventory-criteria-recovery.test.mjs
+      - name: Verify supplier pricelist import runtime
+        run: node tests/inventory-counterparty-runtime.test.mjs
+      - name: Verify nested Inventory classifications
+        run: node tests/inventory-classification-runtime.test.mjs
+      - name: Verify desired stock per storage location
+        run: node tests/inventory-location-targets-runtime.test.mjs
+      - name: Verify physical inventory transfers and positive stock
+        run: node tests/inventory-storage-quantity-runtime.test.mjs
+      - name: Verify historical receipt supplier projection
+        run: node tests/inventory-receipt-supplier-runtime.test.mjs
+      - name: Verify new tariff terms, campaigns and immutable order quotes
+        run: node tests/commercial-tariff-draft.test.mjs
+
+  # Historical migration/recovery checks are intentionally manual-only.
+  profile-migration-upgrade:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install server dependencies
+        run: npm install --prefix server
+      - name: Start isolated database
+        run: |
+          docker compose -f docker-compose.staging.yml up -d db
+          for attempt in $(seq 1 30); do
+            if docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f docker-compose.staging.yml logs db
+          exit 1
+      - name: Apply pre-PROFILE migration chain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/profile-migrations
+          mv server/prisma/migrations/20260919183000_tenant_invitation_naming /tmp/profile-migrations/
+          mv server/prisma/migrations/20260919184000_owner_membership_role /tmp/profile-migrations/
+          mv server/prisma/migrations/20260919185000_platform_account_naming /tmp/profile-migrations/
+          mv server/prisma/migrations/20260921190000_first_run_scenario /tmp/profile-migrations/
+          mv server/prisma/migrations/20260921193000_platform_profile_controls /tmp/profile-migrations/
+          mv server/prisma/migrations/20260921194000_platform_notices /tmp/profile-migrations/
+          mv server/prisma/migrations/20260921195000_commercial_mode_compat /tmp/profile-migrations/
+          mv server/prisma/migrations/20260922043000_detach_immutable_legal_events /tmp/profile-migrations/
+          mv server/prisma/migrations/20260922075500_prelaunch_hard_delete_clean_start /tmp/profile-migrations/
+          mv server/prisma/migrations/20260922081000_purge_non_owner_profiles /tmp/profile-migrations/
+          mv server/prisma/migrations/20260922094500_purge_unapproved_legacy_live /tmp/profile-migrations/
+          mv server/prisma/migrations/20260922173000_platform_push_subscription /tmp/profile-migrations/
+          mv server/prisma/migrations/20260922213000_demo_starts_at_profile_open /tmp/profile-migrations/
+          mv server/prisma/migrations/20260930143000_remove_first_run_runtime /tmp/profile-migrations/
+          (
+            cd server
+            DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate deploy
+          )
+      - name: Seed representative pre-PROFILE rows
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging <<'SQL'
+          INSERT INTO "Tenant" ("id","name","updatedAt")
+          VALUES ('upgrade-tenant','Upgrade Tenant',CURRENT_TIMESTAMP);
+
+          INSERT INTO "User" ("id","email","passwordHash","onboardingStep","workspaceUnlocked","updatedAt")
+          VALUES ('upgrade-user','upgrade@example.invalid','hash',3,true,CURRENT_TIMESTAMP);
+
+          INSERT INTO "Membership" ("id","tenantId","userId","role")
+          VALUES ('upgrade-membership','upgrade-tenant','upgrade-user','OWNER');
+
+          INSERT INTO "WorkspaceState" ("id","tenantId","userId","data","revision","updatedAt")
+          VALUES ('upgrade-workspace','upgrade-tenant','upgrade-user','{"kept":true}'::jsonb,7,CURRENT_TIMESTAMP);
+
+          INSERT INTO "Profile" (
+            "id","tenantId","userId","name","phones","telegrams","emails","customProfessions","updatedAt"
+          )
+          VALUES (
+            'upgrade-profile','upgrade-tenant','upgrade-user','Upgrade Profile',
+            '[]'::jsonb,'[]'::jsonb,'["upgrade@example.invalid"]'::jsonb,'[]'::jsonb,CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO "PlatformAdmin" ("id","userId","updatedAt")
+          VALUES ('upgrade-admin','upgrade-user',CURRENT_TIMESTAMP);
+
+          INSERT INTO "MasterInvitation" (
+            "id","tenantId","createdByAdminId","email","name","tokenHash","status","expiresAt","updatedAt"
+          )
+          VALUES (
+            'upgrade-invitation','upgrade-tenant','upgrade-admin','invite@example.invalid','Invite',
+            'upgrade-token-hash','PENDING',CURRENT_TIMESTAMP + INTERVAL '7 days',CURRENT_TIMESTAMP
+          );
+          SQL
+      - name: Apply PROFILE migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv /tmp/profile-migrations/20260919183000_tenant_invitation_naming server/prisma/migrations/
+          mv /tmp/profile-migrations/20260919184000_owner_membership_role server/prisma/migrations/
+          mv /tmp/profile-migrations/20260919185000_platform_account_naming server/prisma/migrations/
+          mv /tmp/profile-migrations/20260921190000_first_run_scenario server/prisma/migrations/
+          mv /tmp/profile-migrations/20260921193000_platform_profile_controls server/prisma/migrations/
+          mv /tmp/profile-migrations/20260921194000_platform_notices server/prisma/migrations/
+          mv /tmp/profile-migrations/20260921195000_commercial_mode_compat server/prisma/migrations/
+          mv /tmp/profile-migrations/20260922043000_detach_immutable_legal_events server/prisma/migrations/
+          mv /tmp/profile-migrations/20260922075500_prelaunch_hard_delete_clean_start server/prisma/migrations/
+          (
+            cd server
+            DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate deploy
+          )
+      - name: Verify PROFILE migration preserves rows and names
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging -v ON_ERROR_STOP=1 <<'SQL'
+          DO $profile_check$
+          BEGIN
+            IF (SELECT COUNT(*) FROM "PlatformAccount" WHERE "id" = 'upgrade-user') <> 1 THEN
+              RAISE EXCEPTION 'PlatformAccount row was not preserved';
+            END IF;
+            IF (SELECT COUNT(*) FROM "Membership" WHERE "id" = 'upgrade-membership' AND "platformAccountId" = 'upgrade-user' AND "role"::text = 'OWNER') <> 1 THEN
+              RAISE EXCEPTION 'Membership row was not preserved';
+            END IF;
+            IF (SELECT COUNT(*) FROM "WorkspaceState" WHERE "id" = 'upgrade-workspace' AND "platformAccountId" = 'upgrade-user' AND "revision" = 7) <> 1 THEN
+              RAISE EXCEPTION 'WorkspaceState row was not preserved';
+            END IF;
+            IF (SELECT COUNT(*) FROM "Profile" WHERE "id" = 'upgrade-profile' AND "platformAccountId" = 'upgrade-user' AND "name" = 'Upgrade Profile') <> 1 THEN
+              RAISE EXCEPTION 'Profile row was not preserved';
+            END IF;
+            IF (SELECT COUNT(*) FROM "PlatformAdmin" WHERE "id" = 'upgrade-admin' AND "platformAccountId" = 'upgrade-user') <> 1 THEN
+              RAISE EXCEPTION 'PlatformAdmin row was not preserved';
+            END IF;
+            IF (SELECT COUNT(*) FROM "TenantInvitation" WHERE "id" = 'upgrade-invitation' AND "tenantId" = 'upgrade-tenant') <> 1 THEN
+              RAISE EXCEPTION 'TenantInvitation row was not preserved';
+            END IF;
+            IF to_regclass('"User"') IS NOT NULL THEN
+              RAISE EXCEPTION 'Retired account table still exists';
+            END IF;
+            IF to_regclass('"MasterInvitation"') IS NOT NULL THEN
+              RAISE EXCEPTION 'Retired invitation table still exists';
+            END IF;
+            IF EXISTS (
+              SELECT 1
+              FROM pg_enum e
+              JOIN pg_type t ON t.oid = e.enumtypid
+              WHERE t.typname = 'MembershipRole' AND e.enumlabel <> 'OWNER'
+            ) THEN
+              RAISE EXCEPTION 'Inactive MembershipRole value still exists';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_name = 'PlatformConsentEvent' AND column_name = 'platformAccountId'
+            ) THEN
+              RAISE EXCEPTION 'PlatformConsentEvent account column was not renamed';
+            END IF;
+          END
+          $profile_check$;
+          SQL
+      - name: Verify ACTIVE LIVE test tenant hard delete
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd server
+            npx prisma generate
+            DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' node scripts/check-prelaunch-hard-delete.mjs
+          )
+      - name: Seed OWNER, dirty LIVE, DEMO and approved LIVE purge fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO "TenantAccess" (
+            "tenantId","planId","status","isOwnerBook","commercialMode","createdAt","updatedAt"
+          )
+          VALUES (
+            'upgrade-tenant',NULL,'ACTIVE',true,'LIVE',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+          )
+          ON CONFLICT ("tenantId") DO UPDATE SET
+            "isOwnerBook" = true,
+            "status" = 'ACTIVE',
+            "commercialMode" = 'LIVE',
+            "updatedAt" = CURRENT_TIMESTAMP;
+
+          INSERT INTO "Tenant" ("id","name","updatedAt")
+          VALUES
+            ('incoming-profile-tenant','Incoming DEMO Profile',CURRENT_TIMESTAMP),
+            ('dirty-live-tenant','Dirty Automatic LIVE Profile',CURRENT_TIMESTAMP),
+            ('approved-live-tenant','Approved LIVE Profile',CURRENT_TIMESTAMP);
+
+          INSERT INTO "PlatformAccount" (
+            "id","email","passwordHash","updatedAt"
+          )
+          VALUES
+            ('incoming-profile-account','incoming-profile@example.invalid','hash',CURRENT_TIMESTAMP),
+            ('dirty-live-account','dirty-live@example.invalid','hash',CURRENT_TIMESTAMP),
+            ('approved-live-account','approved-live@example.invalid','hash',CURRENT_TIMESTAMP);
+
+          INSERT INTO "Membership" ("id","tenantId","platformAccountId","role")
+          VALUES
+            ('incoming-profile-membership','incoming-profile-tenant','incoming-profile-account','OWNER'),
+            ('dirty-live-membership','dirty-live-tenant','dirty-live-account','OWNER'),
+            ('approved-live-membership','approved-live-tenant','approved-live-account','OWNER');
+
+          INSERT INTO "TenantAccess" (
+            "tenantId","planId","status","isOwnerBook","commercialMode",
+            "liveRequestedAt","liveRequestedByPlatformAccountId",
+            "liveApprovedAt","liveApprovedByAdminId","createdAt","updatedAt"
+          )
+          VALUES
+            ('incoming-profile-tenant',NULL,'ACTIVE',false,'DEMO',NULL,NULL,NULL,NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+            ('dirty-live-tenant',NULL,'ACTIVE',false,'LIVE',NULL,NULL,NULL,NULL,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP),
+            ('approved-live-tenant',NULL,'ACTIVE',false,'LIVE',
+             CURRENT_TIMESTAMP,'approved-live-account',CURRENT_TIMESTAMP,'upgrade-admin',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+
+          INSERT INTO "Profile" (
+            "id","tenantId","platformAccountId","name","phones","telegrams","emails","customProfessions","updatedAt"
+          )
+          VALUES
+            (
+              'incoming-profile-profile','incoming-profile-tenant','incoming-profile-account','Incoming Profile',
+              '[]'::jsonb,'[]'::jsonb,'["incoming-profile@example.invalid"]'::jsonb,'[]'::jsonb,CURRENT_TIMESTAMP
+            ),
+            (
+              'dirty-live-profile','dirty-live-tenant','dirty-live-account','Dirty LIVE Profile',
+              '[]'::jsonb,'[]'::jsonb,'["dirty-live@example.invalid"]'::jsonb,'[]'::jsonb,CURRENT_TIMESTAMP
+            ),
+            (
+              'approved-live-profile','approved-live-tenant','approved-live-account','Approved LIVE Profile',
+              '[]'::jsonb,'[]'::jsonb,'["approved-live@example.invalid"]'::jsonb,'[]'::jsonb,CURRENT_TIMESTAMP
+            );
+
+          INSERT INTO "WorkspaceState" (
+            "id","tenantId","platformAccountId","data","revision","updatedAt"
+          )
+          VALUES
+            (
+              'incoming-profile-workspace','incoming-profile-tenant','incoming-profile-account',
+              '{"incoming":true}'::jsonb,1,CURRENT_TIMESTAMP
+            ),
+            (
+              'dirty-live-workspace','dirty-live-tenant','dirty-live-account',
+              '{"dirtyLive":true}'::jsonb,1,CURRENT_TIMESTAMP
+            ),
+            (
+              'approved-live-workspace','approved-live-tenant','approved-live-account',
+              '{"approvedLive":true}'::jsonb,1,CURRENT_TIMESTAMP
+            );
+
+          INSERT INTO "PlatformActivityEvent" (
+            "id","tenantId","platformAccountId","eventType","metadata","occurredAt","createdAt"
+          )
+          VALUES
+            (
+              'dirty-live-legacy-event','dirty-live-tenant','dirty-live-account',
+              'COMMERCIAL_MODE_CHANGED','{"commercialMode":"LIVE"}'::jsonb,CURRENT_TIMESTAMP - INTERVAL '2 minutes',CURRENT_TIMESTAMP - INTERVAL '2 minutes'
+            ),
+            (
+              'approved-live-request','approved-live-tenant','approved-live-account',
+              'LIVE_REQUESTED','{}'::jsonb,CURRENT_TIMESTAMP - INTERVAL '1 minute',CURRENT_TIMESTAMP - INTERVAL '1 minute'
+            ),
+            (
+              'approved-live-event','approved-live-tenant','approved-live-account',
+              'LIVE_APPROVED_BY_ADMIN','{"platformAdminId":"upgrade-admin"}'::jsonb,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+            );
+          SQL
+      - name: Apply incoming profile clean-start purge
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv /tmp/profile-migrations/20260922081000_purge_non_owner_profiles server/prisma/migrations/
+          mv /tmp/profile-migrations/20260922094500_purge_unapproved_legacy_live server/prisma/migrations/
+          mv /tmp/profile-migrations/20260922173000_platform_push_subscription server/prisma/migrations/
+          mv /tmp/profile-migrations/20260922213000_demo_starts_at_profile_open server/prisma/migrations/
+          mv /tmp/profile-migrations/20260930143000_remove_first_run_runtime server/prisma/migrations/
+          (
+            cd server
+            DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate deploy
+          )
+      - name: Verify OWNER and approved LIVE preserved, unapproved profiles removed
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging -v ON_ERROR_STOP=1 <<'SQL'
+          DO $profile_purge$
+          BEGIN
+            IF (SELECT COUNT(*) FROM "Tenant" WHERE "id" = 'upgrade-tenant') <> 1 THEN
+              RAISE EXCEPTION 'OWNER Tenant was removed';
+            END IF;
+            IF (SELECT COUNT(*) FROM "PlatformAccount" WHERE "id" = 'upgrade-user') <> 1 THEN
+              RAISE EXCEPTION 'OWNER PlatformAccount was removed';
+            END IF;
+            IF (SELECT COUNT(*) FROM "Profile" WHERE "id" = 'upgrade-profile') <> 1 THEN
+              RAISE EXCEPTION 'OWNER Profile was removed';
+            END IF;
+            IF (SELECT COUNT(*) FROM "WorkspaceState" WHERE "id" = 'upgrade-workspace') <> 1 THEN
+              RAISE EXCEPTION 'OWNER WorkspaceState was removed';
+            END IF;
+            IF (SELECT COUNT(*) FROM "TenantAccess" WHERE "tenantId" = 'upgrade-tenant' AND "isOwnerBook" = true) <> 1 THEN
+              RAISE EXCEPTION 'OWNER TenantAccess was not preserved';
+            END IF;
+
+            IF (SELECT COUNT(*) FROM "Tenant" WHERE "id" IN ('incoming-profile-tenant','dirty-live-tenant')) <> 0 THEN
+              RAISE EXCEPTION 'Unapproved test Tenant remains';
+            END IF;
+            IF (SELECT COUNT(*) FROM "PlatformAccount" WHERE "id" IN ('incoming-profile-account','dirty-live-account')) <> 0 THEN
+              RAISE EXCEPTION 'Unapproved test PlatformAccount remains';
+            END IF;
+            IF (SELECT COUNT(*) FROM "Profile" WHERE "id" IN ('incoming-profile-profile','dirty-live-profile')) <> 0 THEN
+              RAISE EXCEPTION 'Unapproved test Profile remains';
+            END IF;
+            IF (SELECT COUNT(*) FROM "WorkspaceState" WHERE "id" IN ('incoming-profile-workspace','dirty-live-workspace')) <> 0 THEN
+              RAISE EXCEPTION 'Unapproved test WorkspaceState remains';
+            END IF;
+
+            IF (SELECT COUNT(*) FROM "Tenant" WHERE "id" = 'approved-live-tenant') <> 1 THEN
+              RAISE EXCEPTION 'Approved LIVE Tenant was removed';
+            END IF;
+            IF (SELECT COUNT(*) FROM "PlatformAccount" WHERE "id" = 'approved-live-account') <> 1 THEN
+              RAISE EXCEPTION 'Approved LIVE PlatformAccount was removed';
+            END IF;
+            IF (SELECT COUNT(*) FROM "Profile" WHERE "id" = 'approved-live-profile') <> 1 THEN
+              RAISE EXCEPTION 'Approved LIVE Profile was removed';
+            END IF;
+            IF (SELECT COUNT(*) FROM "WorkspaceState" WHERE "id" = 'approved-live-workspace') <> 1 THEN
+              RAISE EXCEPTION 'Approved LIVE WorkspaceState was removed';
+            END IF;
+            IF (
+              SELECT COUNT(*)
+              FROM "TenantAccess"
+              WHERE "tenantId" = 'approved-live-tenant'
+                AND "isOwnerBook" = false
+                AND "commercialMode" = 'LIVE'
+                AND "liveRequestedAt" IS NOT NULL
+                AND "liveRequestedByPlatformAccountId" = 'approved-live-account'
+                AND "liveApprovedAt" IS NOT NULL
+                AND "liveApprovedByAdminId" = 'upgrade-admin'
+            ) <> 1 THEN
+              RAISE EXCEPTION 'Approved LIVE proof was not preserved';
+            END IF;
+
+            IF (SELECT COUNT(*) FROM "TenantAccess" WHERE "isOwnerBook" = false) <> 1 THEN
+              RAISE EXCEPTION 'Unexpected non-owner profiles remain after purge';
+            END IF;
+
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_trigger WHERE tgname = 'PlatformConsentEvent_append_only' AND NOT tgisinternal
+            ) THEN
+              RAISE EXCEPTION 'PlatformConsentEvent append-only protection is missing';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_trigger WHERE tgname = 'PlatformActivityEvent_append_only' AND NOT tgisinternal
+            ) THEN
+              RAISE EXCEPTION 'PlatformActivityEvent append-only protection is missing';
+            END IF;
+          END
+          $profile_purge$;
+          SQL
+      - name: Stop isolated database
+        if: always()
+        run: docker compose -f docker-compose.staging.yml down -v
+
+  global-account-clean-reset:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install server dependencies
+        run: npm install --prefix server
+      - name: Generate Prisma client
+        run: npm run prisma:generate --prefix server
+      - name: Start isolated database
+        run: |
+          docker compose -f docker-compose.staging.yml up -d db
+          for attempt in $(seq 1 30); do
+            if docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f docker-compose.staging.yml logs db
+          exit 1
+      - name: Apply pre-global Account migration chain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/global-account-migrations
+          mv server/prisma/migrations/20260921130000_global_account_identity /tmp/global-account-migrations/
+          mv server/prisma/migrations/20260921143000_account_terms /tmp/global-account-migrations/
+          mv server/prisma/migrations/20260925170000_global_account_tenant_link /tmp/global-account-migrations/
+          (
+            cd server
+            DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate deploy
+          )
+      - name: Seed test end-person values and preserved data
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO "Tenant" ("id","name","updatedAt")
+          VALUES
+            ('reset-tenant-a','Reset Tenant A',CURRENT_TIMESTAMP),
+            ('reset-tenant-b','Reset Tenant B',CURRENT_TIMESTAMP);
+
+          INSERT INTO "Account" (
+            "id","tenantId","email","passwordHash","name","surname","phone","telegramId",
+            "profileData","discountPercent","visits","totalSpent","lastVisit","programs","createdAt","updatedAt"
+          )
+          VALUES
+            (
+              'reset-account-a','reset-tenant-a','same@example.invalid','hash-a','A','','+79990000001','7770001',
+              '{}'::jsonb,0,0,0,'','[]'::jsonb,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+            ),
+            (
+              'reset-account-b','reset-tenant-b','same@example.invalid','hash-b','B','','+79990000001','7770001',
+              '{}'::jsonb,0,0,0,'','[]'::jsonb,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+            );
+
+          INSERT INTO "BookingRequest" (
+            "id","tenantId","accountId","workplaceKey","date","from","to","procedures","updatedAt"
+          )
+          VALUES (
+            'reset-request','reset-tenant-a','reset-account-a','reset-workplace',
+            '2026-09-21','10:00','11:00','[]'::jsonb,CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO "Person" (
+            "id","tenantId","key","position","data","updatedAt"
+          )
+          VALUES (
+            'reset-person-row','reset-tenant-a','reset-person',0,
+            '{"key":"reset-person","name":"Keep Person","phones":["+79990000001"],"emails":["same@example.invalid"],"accounts":["reset-account-a"],"tags":["keep-me"]}'::jsonb,
+            CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO "UeiState" ("id","tenantId","data","updatedAt")
+          VALUES (
+            'reset-uei-row','reset-tenant-a',
+            '{"entities":{"uei-reset":{"members":["person:reset-person"],"owner":{"type":"person","id":"reset-person"}}},"relations":{"person:reset-person":"uei-reset"}}'::jsonb,
+            CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO "TenantDocumentArchive" ("id","tenantId","data","updatedAt")
+          VALUES (
+            'reset-doc-row','reset-tenant-a',
+            '{"documents":[{"id":"keep-document","title":"Keep document","version":1}]}'::jsonb,
+            CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO "TenantConsentEvent" (
+            "id","tenantId","subjectType","subjectKey","contactType","contactValue",
+            "documentId","documentVersion","status","acceptedAt","revokedAt","source",
+            "occurredAt","createdAt"
+          )
+          VALUES (
+            'reset-consent','reset-tenant-a','ACCOUNT','reset-account-a','','',
+            'pdn-consent',1,'accepted',CURRENT_TIMESTAMP,NULL,'test',
+            CURRENT_TIMESTAMP,CURRENT_TIMESTAMP
+          );
+
+          INSERT INTO "_prisma_migrations" (
+            "id","checksum","finished_at","migration_name","logs","rolled_back_at","started_at","applied_steps_count"
+          )
+          VALUES (
+            '11111111-1111-4111-8111-111111111111',
+            'simulated-checksum',
+            NULL,
+            '20260921130000_global_account_identity',
+            'simulated production P3009 state',
+            NULL,
+            CURRENT_TIMESTAMP,
+            0
+          );
+          SQL
+      - name: Run guarded test Account reset
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd server
+          set +e
+          DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' node scripts/reset-test-account-before-global-migration.mjs
+          reset_status=$?
+          set -e
+          if [ "$reset_status" -ne 42 ]; then
+            echo "Expected reset preflight exit 42, got $reset_status"
+            exit 1
+          fi
+          DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate resolve --rolled-back 20260921130000_global_account_identity
+      - name: Verify only test Account values were cleared
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging -v ON_ERROR_STOP=1 <<'SQL'
+          DO $reset_check$
+          BEGIN
+            IF (SELECT COUNT(*) FROM "Account") <> 0 THEN
+              RAISE EXCEPTION 'Test Account rows remain';
+            END IF;
+            IF (SELECT COUNT(*) FROM "BookingRequest") <> 0 THEN
+              RAISE EXCEPTION 'Test BookingRequest rows remain';
+            END IF;
+            IF (SELECT COUNT(*) FROM "TenantConsentEvent" WHERE "subjectType" IN ('ACCOUNT','BOOKING_ACCOUNT','CONTACT_POINT')) <> 0 THEN
+              RAISE EXCEPTION 'Test end-person consent rows remain';
+            END IF;
+            IF (SELECT COUNT(*) FROM "Person" WHERE "id" = 'reset-person-row') <> 1 THEN
+              RAISE EXCEPTION 'Person was deleted';
+            END IF;
+            IF (SELECT "data"->>'name' FROM "Person" WHERE "id" = 'reset-person-row') <> 'Keep Person' THEN
+              RAISE EXCEPTION 'Person data was changed';
+            END IF;
+            IF (SELECT "data"->'phones' FROM "Person" WHERE "id" = 'reset-person-row') <> '["+79990000001"]'::jsonb THEN
+              RAISE EXCEPTION 'Person contacts were changed';
+            END IF;
+            IF (SELECT "data"->'tags' FROM "Person" WHERE "id" = 'reset-person-row') <> '["keep-me"]'::jsonb THEN
+              RAISE EXCEPTION 'Person business data was changed';
+            END IF;
+            IF (SELECT "data"->'accounts' FROM "Person" WHERE "id" = 'reset-person-row') <> '[]'::jsonb THEN
+              RAISE EXCEPTION 'Stale Person Account links remain';
+            END IF;
+            IF (SELECT COUNT(*) FROM "UeiState" WHERE "id" = 'reset-uei-row') <> 1 THEN
+              RAISE EXCEPTION 'UEI was deleted';
+            END IF;
+            IF (SELECT COUNT(*) FROM "TenantDocumentArchive" WHERE "id" = 'reset-doc-row') <> 1 THEN
+              RAISE EXCEPTION 'Document archive was deleted';
+            END IF;
+            IF (SELECT "data"->'documents'->0->>'id' FROM "TenantDocumentArchive" WHERE "id" = 'reset-doc-row') <> 'keep-document' THEN
+              RAISE EXCEPTION 'Document content was changed';
+            END IF;
+          END
+          $reset_check$;
+          SQL
+      - name: Restore and apply global Account migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv /tmp/global-account-migrations/20260921130000_global_account_identity server/prisma/migrations/
+          mv /tmp/global-account-migrations/20260921143000_account_terms server/prisma/migrations/
+          mv /tmp/global-account-migrations/20260925170000_global_account_tenant_link server/prisma/migrations/
+          (
+            cd server
+            DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate deploy
+          )
+      - name: Verify clean global Account model
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging -v ON_ERROR_STOP=1 <<'SQL'
+          DO $global_check$
+          BEGIN
+            IF EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'Account' AND column_name = 'tenantId'
+            ) THEN
+              RAISE EXCEPTION 'Old tenantId remains on Account';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public' AND table_name = 'Account' AND column_name = 'createdViaTenantId'
+            ) THEN
+              RAISE EXCEPTION 'Global Account provenance column missing';
+            END IF;
+            IF to_regclass('"AccountContact"') IS NULL THEN
+              RAISE EXCEPTION 'Global AccountContact table missing';
+            END IF;
+            IF (SELECT COUNT(*) FROM "Account") <> 0 OR (SELECT COUNT(*) FROM "AccountContact") <> 0 THEN
+              RAISE EXCEPTION 'Global Account model must start clean';
+            END IF;
+            IF (SELECT COUNT(*) FROM "Person" WHERE "id" = 'reset-person-row') <> 1 THEN
+              RAISE EXCEPTION 'Person was lost after global migration';
+            END IF;
+            IF (SELECT COUNT(*) FROM "UeiState" WHERE "id" = 'reset-uei-row') <> 1 THEN
+              RAISE EXCEPTION 'UEI was lost after global migration';
+            END IF;
+            IF (SELECT COUNT(*) FROM "TenantDocumentArchive" WHERE "id" = 'reset-doc-row') <> 1 THEN
+              RAISE EXCEPTION 'Document archive was lost after global migration';
+            END IF;
+          END
+          $global_check$;
+          SQL
+      - name: Stop isolated database
+        if: always()
+        run: docker compose -f docker-compose.staging.yml down -v
+
+  prelaunch-failed-migration-recovery:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install server dependencies
+        run: npm install --prefix server
+      - name: Generate Prisma client
+        run: npm run prisma:generate --prefix server
+      - name: Start isolated database
+        run: |
+          docker compose -f docker-compose.staging.yml up -d db
+          for attempt in $(seq 1 30); do
+            if docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -f docker-compose.staging.yml logs db
+          exit 1
+      - name: Apply chain before failed 07:55
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/prelaunch-recovery-migrations
+          mv server/prisma/migrations/20260922075500_prelaunch_hard_delete_clean_start /tmp/prelaunch-recovery-migrations/
+          mv server/prisma/migrations/20260922081000_purge_non_owner_profiles /tmp/prelaunch-recovery-migrations/
+          mv server/prisma/migrations/20260922094500_purge_unapproved_legacy_live /tmp/prelaunch-recovery-migrations/
+          (
+            cd server
+            DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate deploy
+          )
+      - name: Simulate production P3009 row
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO "_prisma_migrations" (
+            "id","checksum","finished_at","migration_name","logs","rolled_back_at","started_at","applied_steps_count"
+          )
+          VALUES (
+            '22222222-2222-4222-8222-222222222222',
+            'simulated-failed-prelaunch-checksum',
+            NULL,
+            '20260922075500_prelaunch_hard_delete_clean_start',
+            NULL,
+            NULL,
+            CURRENT_TIMESTAMP,
+            0
+          );
+          SQL
+      - name: Verify guarded recovery and resolve failed 07:55
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd server
+          set +e
+          DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' node scripts/recover-failed-prelaunch-migration.mjs
+          recovery_status=$?
+          set -e
+          if [ "$recovery_status" -ne 42 ]; then
+            echo "Expected guarded recovery exit 42, got $recovery_status"
+            exit 1
+          fi
+          DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate resolve --rolled-back 20260922075500_prelaunch_hard_delete_clean_start
+      - name: Restore and retry corrected migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv /tmp/prelaunch-recovery-migrations/20260922075500_prelaunch_hard_delete_clean_start server/prisma/migrations/
+          mv /tmp/prelaunch-recovery-migrations/20260922081000_purge_non_owner_profiles server/prisma/migrations/
+          mv /tmp/prelaunch-recovery-migrations/20260922094500_purge_unapproved_legacy_live server/prisma/migrations/
+          (
+            cd server
+            DATABASE_URL='postgresql://book:book_staging_local@localhost:54329/book_staging?schema=public' npx prisma migrate deploy
+          )
+      - name: Verify recovered migration state
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.staging.yml exec -T db psql -U book -d book_staging -v ON_ERROR_STOP=1 <<'SQL'
+          DO $recovery_check$
+          BEGIN
+            IF (
+              SELECT COUNT(*)
+              FROM "_prisma_migrations"
+              WHERE "id" = '22222222-2222-4222-8222-222222222222'
+                AND "rolled_back_at" IS NOT NULL
+            ) <> 1 THEN
+              RAISE EXCEPTION 'Failed 07:55 row was not marked rolled back';
+            END IF;
+
+            IF (
+              SELECT COUNT(*)
+              FROM "_prisma_migrations"
+              WHERE "migration_name" = '20260922075500_prelaunch_hard_delete_clean_start'
+                AND "finished_at" IS NOT NULL
+                AND "rolled_back_at" IS NULL
+            ) <> 1 THEN
+              RAISE EXCEPTION 'Corrected 07:55 was not applied successfully';
+            END IF;
+
+            IF NOT EXISTS (
+              SELECT 1 FROM information_schema.columns
+              WHERE table_schema = 'public'
+                AND table_name = 'TenantAccess'
+                AND column_name = 'liveApprovedAt'
+            ) THEN
+              RAISE EXCEPTION 'LIVE approval schema was not applied';
+            END IF;
+
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_trigger
+              WHERE tgname = 'PlatformConsentEvent_append_only'
+                AND NOT tgisinternal
+            ) THEN
+              RAISE EXCEPTION 'PlatformConsentEvent append-only protection is missing';
+            END IF;
+
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_trigger
+              WHERE tgname = 'PlatformActivityEvent_append_only'
+                AND NOT tgisinternal
+            ) THEN
+              RAISE EXCEPTION 'PlatformActivityEvent append-only protection is missing';
+            END IF;
+
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conname = 'WorkspaceState_tenantId_fkey'
+            ) THEN
+              RAISE EXCEPTION 'WorkspaceState tenant FK missing after recovery';
+            END IF;
+
+            IF EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conname IN (
+                'PlatformConsentEvent_tenantId_fkey',
+                'PlatformConsentEvent_platformAccountId_fkey'
+              )
+            ) THEN
+              RAISE EXCEPTION 'Unsafe PlatformConsentEvent cascade FK returned';
+            END IF;
+          END
+          $recovery_check$;
+          SQL
+      - name: Stop isolated database
+        if: always()
+        run: docker compose -f docker-compose.staging.yml down -v
+
+  staging-smoke:
+    if: github.ref == 'refs/heads/verify/platform-support-context'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Build Core platform/backend image
+        run: docker compose -f docker-compose.staging.yml build backend
+      - name: Start isolated PostgreSQL and backend
+        run: |
+          docker compose -f docker-compose.staging.yml up -d db backend
+      - name: Wait for Core health
+        shell: bash
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://localhost:3000/health >/dev/null 2>&1; then exit 0; fi
+            sleep 2
+          done
+          docker compose -f docker-compose.staging.yml logs db backend
+          exit 1
+      - name: Verify platform-only domain boundaries and API
+        shell: bash
+        run: |
+          set -euo pipefail
+          expect_status() {
+            local host="$1" path="$2" expected="$3" status
+            status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $host" "http://localhost:3000$path")
+            if [ "$status" != "$expected" ]; then
+              echo "$host$path: expected HTTP $expected, got $status"
+              exit 1
+            fi
+          }
+          expect_redirect() {
+            local host="$1" path="$2" expected="$3" destination
+            destination=$(curl -sS -o /dev/null -w '%{http_code}|%{redirect_url}' -H "Host: $host" "http://localhost:3000$path")
+            if [ "$destination" != "302|$expected" ]; then
+              echo "$host$path: expected 302 to $expected; got $destination"
+              exit 1
+            fi
+          }
+          expect_status "api.va-tools.ru" "/health" "200"
+          expect_status "admin.va-tools.ru" "/admin/" "200"
+          expect_status "admin.va-tools.ru" "/admin/admin.js" "200"
+          expect_status "admin.va-tools.ru" "/admin/reset-password.html" "200"
+          expect_status "admin.va-tools.ru" "/core/auth.js" "200"
+          expect_status "admin.va-tools.ru" "/core/password-reset-page.js" "200"
+          expect_status "admin.va-tools.ru" "/ui/documents/index.js" "200"
+          expect_status "admin.va-tools.ru" "/ui/ui.js" "404"
+          expect_status "admin.va-tools.ru" "/core.js" "404"
+          expect_status "va-tools.ru" "/" "200"
+          expect_status "va-tools.ru" "/ui/lists/list-entry.css" "200"
+          expect_status "va-tools.ru" "/booking.html" "404"
+          expect_status "user.va-tools.ru" "/" "404"
+          expect_status "user.va-tools.ru" "/?booking=smoke" "404"
+          expect_redirect "app.va-tools.ru" "/" "https://prof.va-tools.ru/"
+          expect_redirect "app.va-tools.ru" "/?booking=smoke" "https://prof.va-tools.ru/booking?booking=smoke"
+          expect_redirect "va-app-temp-volokovykh.msk1.amvera.dev" "/" "https://prof.va-tools.ru/"
+          expect_status "va-app-volokovykh.msk1.amvera.dev" "/" "302"
+          expect_status "va-app-volokovykh.msk1.amvera.dev" "/health" "200"
+          # Presence is the sole authenticated telemetry write from read-only
+          # Admin preview. No token: it must reach the JWT guard and return 401,
+          # not be intercepted as a 405. Business modifications remain 405.
+          preview_presence_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -X POST -H 'Host: va-app-volokovykh.msk1.amvera.dev' \
+            "http://localhost:3000/auth/presence")
+          if [ "$preview_presence_code" != "401" ]; then
+            echo "Preview presence: expected 401 from JWT guard, got $preview_presence_code"
+            exit 1
+          fi
+          preview_mutation_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -X PUT -H 'Host: va-app-volokovykh.msk1.amvera.dev' \
+            -H 'Content-Type: application/json' -d '{}' \
+            "http://localhost:3000/saas-admin/tenants/unreal/access")
+          if [ "$preview_mutation_code" != "405" ]; then
+            echo "Preview access mutation: expected 405, got $preview_mutation_code"
+            exit 1
+          fi
+          preview_invite_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -X POST -H 'Host: va-app-volokovykh.msk1.amvera.dev' \
+            -H 'Content-Type: application/json' -d '{}' \
+            "http://localhost:3000/saas-admin/invitations/link")
+          if [ "$preview_invite_code" != "401" ]; then
+            echo "Preview registration link: expected 401 from JwtAuthGuard, got $preview_invite_code"
+            exit 1
+          fi
+          echo "Platform-only API, Admin, landing, redirects, scoped presence and invitation, User isolation: PASS"
+      - name: Prepare the same Professional warehouse candidate for PostgreSQL regressions
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify warehouse ranks and persisted pricing with the paired Professional and real PostgreSQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/professional-db-smoke"
+          sha="da88dfebaf8716d613e3b2350fb3a72ddf763158"
+          git init -q "$fixture"
+          git -C "$fixture" remote add origin https://github.com/co-va/professional.git
+          git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
+          git -C "$fixture" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$fixture" rev-parse HEAD)" = "$sha"
+          npm install --prefix "$fixture" --no-audit --no-fund
+          npm install --prefix server --no-audit --no-fund
+          npm run prisma:generate --prefix server
+          npm run build --prefix server
+          docker compose -f docker-compose.staging.yml stop backend
+          export PROFESSIONAL_WAREHOUSE_ROOT="$fixture"
+          export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
+          failures=0
+          run_case() {
+            echo "::group::Actual linked scenario: $*"
+            "$@" || failures=$((failures+1))
+            echo "::endgroup::"
+          }
+          run_case env NOTIFICATION_DELIVERY_TEST=isolated-postgres node --test tests/notification-delivery-log-postgres.test.mjs
+          run_case env BOOKING_QUOTE_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/account-contact-record-quote-postgres.test.mjs
+          run_case env RECORD_NOTIFICATION_CHAIN_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/record-notification-chain-postgres.test.mjs
+          run_case env MESSENGER_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/account-messenger-postgres.test.mjs
+          run_case env RECORD_DELETE_CHAIN_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/record-delete-chain-postgres.test.mjs
+          run_case node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-inventory-positions.mjs
+          run_case node server/scripts/check-inventory-unit-cost.mjs
+          run_case node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-data-transfer.mjs
+          run_case node --import ./tests/warehouse-db-smoke-bootstrap.mjs server/scripts/check-deposit-excel.mjs
+          run_case env ADMIN_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/admin-runtime-postgres.test.mjs
+          run_case env CALENDAR_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/account-calendar-postgres.test.mjs
+          run_case env TELEGRAM_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/external-notification-claim-postgres.test.mjs
+          run_case env UEI_PROFILE_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/uei-profile-postgres.test.mjs
+          run_case env PURCHASE_RUNTIME_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/purchase-idempotency-postgres.test.mjs
+          run_case env PASSWORD_RECOVERY_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/password-recovery-postgres.test.mjs
+          run_case node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/deposit-assignment-storage.test.mjs
+          docker compose -f docker-compose.staging.yml up -d backend
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://localhost:3000/health >/dev/null 2>&1; then test "$failures" -eq 0; exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Verify durable owner service Email with PostgreSQL and fake Postbox
+        run: docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-service-email-outbox.mjs
+      - name: Verify owner-scoped History with PostgreSQL
+        run: docker compose -f docker-compose.staging.yml exec -T backend node scripts/check-history.mjs
+      - name: Stop isolated Core environment
+        if: always()
+        run: docker compose -f docker-compose.staging.yml down -v
+
+  admin-support-browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build exact generated Admin
+        run: |
+          npm install --no-save --package-lock=false esbuild@0.25.12 playwright@1.56.1
+          node scripts/build-admin-preview.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: platform-support-admin-generated
+          path: admin/index.html
+      - name: Browser support verification
+        run: |
+          npx playwright install chromium
+          node tests/admin-support-browser.test.mjs
+      - name: Export exact generated bytes to private run
+        if: always()
+        run: |
+          gzip -n -c admin/index.html | base64 -w 2048 | sed 's/^/ADMIN_BUILD:/'
