@@ -110,10 +110,12 @@ export class PlatformSupportService{
     const {body,attachments,clientMessageId}=input;
     const existing=async()=>clientMessageId?this.prisma.platformSupportMessage.findUnique({where:{threadId_direction_clientMessageId:{threadId:thread.id,direction,clientMessageId}}}):null;
     let original=await existing();
-    const same=(row:PlatformSupportMessage)=>row.body===body&&row.channel===channel
-      &&Array.isArray(row.attachments)&&row.attachments.length===attachments.length&&attachments.every((a,i)=>{
-        const stored=row.attachments[i] as Record<string,unknown>;return stored&&stored.name===a.name&&stored.type===a.type&&stored.size===a.size&&stored.dataUrl===a.dataUrl;
+    const same=(row:PlatformSupportMessage)=>{
+      const storedAttachments=row.attachments;
+      return row.body===body&&row.channel===channel&&Array.isArray(storedAttachments)&&storedAttachments.length===attachments.length&&attachments.every((a,i)=>{
+        const stored=storedAttachments[i] as Record<string,unknown>;return stored&&stored.name===a.name&&stored.type===a.type&&stored.size===a.size&&stored.dataUrl===a.dataUrl;
       });
+    };
     if(original){
       if(!same(original))throw new BadRequestException('Идентификатор уже использован для другого сообщения');
       return {row:original,created:false};
