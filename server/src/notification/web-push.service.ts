@@ -1,3 +1,4 @@
+import {supportUnreadForAccount} from '../platform-support/support-scope';
 import {communicationCanRead} from '../communication/communication-account-owner';
 import { notificationAccountOwner, notificationSourceGone } from './notification-account-owner';
 import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery, skipExternalDelivery, releaseUnsentExternalClaim } from './notification-delivery-claim';
@@ -181,6 +182,7 @@ export class WebPushService {
             AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
             AND d."readAt" IS NULL
         )
+        + ${supportUnreadForAccount(accountId)}
       )::int AS "count"
     `;
     const count = Number(rows[0]?.count || 0);
@@ -199,6 +201,28 @@ export class WebPushService {
   private async removeEndpoint(endpoint: string, accountId:string, keys:{p256dh:string;auth:string}) {
     await this.prisma.$executeRaw`DELETE FROM "WebPushSubscription" WHERE "endpoint"=${endpoint}
       AND "accountId"=${accountId} AND "p256dh"=${keys.p256dh} AND "auth"=${keys.auth}`;
+  }
+
+  async dispatchSupportMessage(accountId:string,message:{id:string;title:string;body:string;type:string;url:string}) {
+    if(!this.vapid().enabled)return {sent:0,failed:0};
+    this.configureSender();
+    const rows=await this.prisma.$queryRaw<Array<{endpoint:string;p256dh:string;auth:string}>>`
+      SELECT endpoint,p256dh,auth FROM "WebPushSubscription" WHERE "accountId"=${accountId}
+    `;
+    const payload=JSON.stringify({notificationId:message.id,title:message.title,body:message.body,type:message.type,
+      tag:message.id,url:message.url,badgeCount:await this.globalUnreadCount(accountId)});
+    let sent=0,failed=0;
+    for(const row of rows){
+      // Check the endpoint still belongs to this exact Account before sending.
+      const current=await this.prisma.$queryRaw<Array<{endpoint:string}>>`
+        SELECT endpoint FROM "WebPushSubscription" WHERE "accountId"=${accountId} AND endpoint=${row.endpoint}
+          AND p256dh=${row.p256dh} AND auth=${row.auth}
+      `;
+      if(!current.length)continue;
+      try{await webpush.sendNotification({endpoint:row.endpoint,keys:{p256dh:row.p256dh,auth:row.auth}},payload,{TTL:86400,urgency:'high',timeout:10000});sent++;}
+      catch(error){failed++;if([404,410].includes(Number((error as {statusCode?:unknown})?.statusCode)))await this.removeEndpoint(row.endpoint,accountId,row);}
+    }
+    return {sent,failed};
   }
 
   async dispatchPersonalReminder(accountId: string, reminder: {
