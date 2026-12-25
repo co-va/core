@@ -595,9 +595,13 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.equal((await call(adminSupport+'/'+clientRow.id+'/read',adminToken,'POST',{messageIds:[]})).data.unreadCount,1);
     assert.equal((await call(adminSupport+'/'+clientRow.id+'/read',adminToken,'POST',{messageIds:[profRequest.data.id]})).data.unreadCount,1);
     assert.equal((await call(adminSupport+'/'+clientRow.id+'/read',adminToken,'POST',{messageIds:[submission.data.id]})).data.unreadCount,0);
-    const replyOne=await call(adminSupport+'/'+clientRow.id+'/messages',adminToken,'POST',{body:'Ответ поддержки 1',clientMessageId:'support-reply-1'});
-    const replyTwo=await call(adminSupport+'/'+clientRow.id+'/messages',adminToken,'POST',{body:'Ответ поддержки 2',clientMessageId:'support-reply-2'});
-    assert.equal(replyOne.code,201,JSON.stringify(replyOne.data));assert.equal(replyTwo.code,201);
+    const supportPdfBytes=Buffer.from('%PDF-1.4\n%%EOF\n');
+    const supportPdf={name:'Документ.pdf',type:'application/pdf',size:supportPdfBytes.length,dataUrl:'data:application/pdf;base64,'+supportPdfBytes.toString('base64')};
+    const screenHeader=Buffer.from('00000014667479706d703432000000006d703432','hex');
+    const screenVideo={name:'Запись.mp4',type:'video/mp4',size:screenHeader.length,dataUrl:'data:video/mp4;base64,'+screenHeader.toString('base64')};
+    const replyOne=await call(adminSupport+'/'+clientRow.id+'/messages',adminToken,'POST',{body:'Ответ поддержки 1',attachments:[supportPdf],clientMessageId:'support-reply-1'});
+    const replyTwo=await call(adminSupport+'/'+clientRow.id+'/messages',adminToken,'POST',{body:'Ответ поддержки 2',attachments:[screenVideo],clientMessageId:'support-reply-2'});
+    assert.equal(replyOne.code,201,JSON.stringify(replyOne.data));assert.equal(replyTwo.code,201);assert.deepEqual(replyOne.data.attachments,[supportPdf]);assert.deepEqual(replyTwo.data.attachments,[screenVideo]);
     assert.ok(supportPush.filter(([kind,id])=>kind==='user'&&id===clients[2]).length===2);
     assert.equal((await call(userSupport,b)).data.unreadCount,0);assert.deepEqual((await call(userSupport+'/messages',b)).data,[]);
     await call(userSupport+'/read',b,'POST',{messageIds:[replyOne.data.id]});
@@ -618,6 +622,9 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.deepEqual((await call(adminSupport+'/'+clientRow.id+'/channels',adminToken)).data.channels,['IN_APP']);
     assert.equal((await call(adminSupport+'/'+clientRow.id+'/messages',adminToken,'POST',{body:'No external',channel:'EMAIL'})).code,400);
     await db.$executeRaw`UPDATE "PlatformAccount" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE id=${platform.id}`;
+    await db.platformNotificationPreference.upsert({where:{tenantId_platformAccountId:{tenantId,platformAccountId:platform.id}},create:{tenantId,platformAccountId:platform.id,emailEnabled:false},update:{emailEnabled:false}});
+    assert.deepEqual((await call(adminSupport+'/'+profRow.id+'/channels',adminToken)).data.channels,['IN_APP']);
+    await db.platformNotificationPreference.update({where:{tenantId_platformAccountId:{tenantId,platformAccountId:platform.id}},data:{emailEnabled:true}});
     assert.deepEqual((await call(adminSupport+'/'+profRow.id+'/channels',adminToken)).data.channels,['IN_APP','EMAIL']);
     const mail=await call(adminSupport+'/'+profRow.id+'/messages',adminToken,'POST',{body:'Технический ответ',channel:'EMAIL',clientMessageId:'support-email'});
     assert.equal(mail.code,201,JSON.stringify(mail.data));assert.equal(mail.data.status,'sent');assert.equal(mail.data.channel,'EMAIL');
