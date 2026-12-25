@@ -514,16 +514,20 @@ test('User and Professional share one direct conversation and exact read receipt
     const recentPage=await call(threadPath({phone:phones.M013}),prof);
     assert.equal(recentPage.code,200);assert.equal(recentPage.data.length,300);
     assert.ok(!recentPage.data.some(row=>row.id===oldSearchId),'The old original is beyond the recent page');
+    // Normal thread opening acknowledges unread messages; reset only the
+    // isolated historical fixture so the read-only search is independently tested.
+    await db.$executeRaw`UPDATE "CommunicationMessage" SET "readAt"=NULL,"deliveredAt"=NULL,status='sent' WHERE id=${oldSearchId}`;
     const foreignTenant=await db.tenant.create({data:{name:'Search isolation '+randomUUID()}});
     try{
       await db.$executeRaw`INSERT INTO "CommunicationMessage" (id,"tenantId","personPhone","uei","accountId","direction","kind","purpose","channel","body","status","recipientResolved","createdAt")
         VALUES (${randomUUID()},${foreignTenant.id},${scalePhone},'OLD-SCALE',${scaleOwner},'inbound','message','DIRECT','IN_APP','Давний поиск 100%_','sent',TRUE,CURRENT_TIMESTAMP)`;
-      const beforeSearchReceipt=(await db.$queryRaw`SELECT "readAt",status FROM "CommunicationMessage" WHERE id=${oldSearchId}`)[0];
+      const beforeSearchReceipt=(await db.$queryRaw`SELECT "readAt","deliveredAt",status FROM "CommunicationMessage" WHERE id=${oldSearchId}`)[0];
+      assert.deepEqual(beforeSearchReceipt,{readAt:null,deliveredAt:null,status:'sent'});
       const oldSearch=await call(threadPath({phone:phones.M013,limit:'1',q:'  ДАВНИЙ поиск 100%_  '}),prof);
       assert.equal(oldSearch.code,200,JSON.stringify(oldSearch.data));
       assert.equal(oldSearch.data.query,'ДАВНИЙ поиск 100%_');
       assert.deepEqual(oldSearch.data.messages.map(row=>row.id),[oldSearchId],'Search before the limit, literal wildcard characters, exact tenant, no deleted content');
-      assert.deepEqual((await db.$queryRaw`SELECT "readAt",status FROM "CommunicationMessage" WHERE id=${oldSearchId}`)[0],beforeSearchReceipt,'Searching does not change the stored receipt');
+      assert.deepEqual((await db.$queryRaw`SELECT "readAt","deliveredAt",status FROM "CommunicationMessage" WHERE id=${oldSearchId}`)[0],beforeSearchReceipt,'Searching does not change the stored receipt');
     }finally{
       await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${foreignTenant.id}`;
       await db.tenant.delete({where:{id:foreignTenant.id}});
@@ -532,6 +536,7 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.deepEqual(scopedSearch.data.messages.map(row=>row.id),[legacyMessage]);
     assert.deepEqual((await call(threadPath({phone:phones.L012,uei:'SHARED',q:'historical account'}),prof)).data.messages,[]);
     assert.equal((await call(threadPath({uei:'SHARED',q:'historical account'}),prof)).code,400,'Ambiguous code never searches both accounts');
+    assert.equal((await call(threadPath({uei:'0000',q:'historical account'}),prof)).code,400,'Universal unassigned code is not a contact identity');
     const emailThreadSearch=await call(threadPath({phone:phones.A001,uei:'A001',externalThreadId:emailA,q:'EMAIL FROM'}),prof);
     assert.deepEqual(emailThreadSearch.data.messages.map(row=>row.id),[emailSent.id]);
     const systemThreadSearch=await call(threadPath({phone:phones.A001,uei:'A001',q:'actual service event'}),prof);
