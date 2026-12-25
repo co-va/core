@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
+import { SaasAccessModule } from '../saas-access/saas-access.module';
 import { ProfessionalPushModule } from '../push/professional-push.module';
 import { TransactionalEmailModule } from '../transactional-email/transactional-email.module';
 import { TenantDocumentArchiveModule } from '../tenant-document-archive/tenant-document-archive.module';
@@ -16,7 +17,7 @@ import { NotificationDelayedEventWorker } from './notification-delayed-event.wor
 import { PersonalReminderService } from './personal-reminder.service';
 
 @Module({
-  imports: [AuthModule, ProfessionalPushModule, TenantDocumentArchiveModule, TransactionalEmailModule],
+  imports: [AuthModule, SaasAccessModule, ProfessionalPushModule, TenantDocumentArchiveModule, TransactionalEmailModule],
   controllers: [NotificationController],
   providers: [
     NotificationService,

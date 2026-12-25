@@ -148,6 +148,23 @@ export const NOTIFICATION_EVENT_CATALOG: readonly NotificationEventDefinition[] 
 
 export const NOTIFICATION_EVENT_TYPES = Object.freeze(NOTIFICATION_EVENT_CATALOG.map((event) => event.type));
 
+// Optional capability-bound configurations must follow the same resolved
+// tool rights as Professional. Base booking/payment/consent events remain
+// available for existing service workflows; no fictional loan event is added.
+const OPTIONAL_NOTIFICATION_CAPABILITIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  'loyalty.changed': ['loyalty.deposit.access', 'loyalty.certificate.access', 'loyalty.subscription.access', 'loyalty.referral.access', 'loyalty.bonus.access'],
+  'personal-account.changed': ['loyalty.personal_account.access'],
+  'investment.participation': ['finance.investment.self.access', 'finance.investment.raise.access', 'finance.investment.external.access'],
+});
+
+export function notificationCatalogForCapabilities(capabilities: readonly { key: string; enabled: boolean | null }[]) {
+  const enabled = new Set(capabilities.filter(item => item.enabled === true).map(item => item.key));
+  return NOTIFICATION_EVENT_CATALOG.filter(event => {
+    const requiredAny = OPTIONAL_NOTIFICATION_CAPABILITIES[event.type];
+    return !requiredAny || requiredAny.some(key => enabled.has(key));
+  });
+}
+
 export function notificationEventDefinition(eventType: string) {
   return NOTIFICATION_EVENT_CATALOG.find((event) => event.type === eventType) || null;
 }

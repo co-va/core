@@ -51,7 +51,7 @@ export class NotificationEventService {
     private readonly deliveryLog: NotificationDeliveryLogService,
   ) {}
 
-  async listPolicies(tenantId: string) {
+  async listPolicies(tenantId: string, eventTypes: readonly string[] = NOTIFICATION_EVENT_TYPES) {
     const [policies, enabledRows] = await Promise.all([
       this.notifications.listRoutingPolicies(tenantId),
       this.prisma.$queryRaw<EnabledRow[]>`
@@ -63,7 +63,7 @@ export class NotificationEventService {
     ]);
     const byType = new Map((Array.isArray(policies) ? policies : []).map((policy: any) => [text(policy?.eventType), policy]));
     const enabledByType = new Map(enabledRows.map((row) => [row.eventType, Boolean(row.enabled)]));
-    return NOTIFICATION_EVENT_TYPES.map((eventType) => ({
+    return eventTypes.map((eventType) => ({
       ...(byType.get(eventType) || { eventType }),
       enabled: enabledByType.get(eventType) === true,
     }));
@@ -125,9 +125,9 @@ export class NotificationEventService {
     return this.getPolicy(tenantId, type);
   }
 
-  async setAllEnabled(tenantId: string, enabledValue: unknown) {
+  async setAllEnabled(tenantId: string, enabledValue: unknown, eventTypes: readonly string[] = NOTIFICATION_EVENT_TYPES) {
     const enabled = Boolean(enabledValue);
-    for (const definition of NOTIFICATION_EVENT_CATALOG) {
+    for (const definition of NOTIFICATION_EVENT_CATALOG.filter(item => eventTypes.includes(item.type))) {
       const id = randomUUID();
       const channelsJson = JSON.stringify(['PUSH']);
       await this.prisma.$executeRaw`
@@ -141,7 +141,7 @@ export class NotificationEventService {
         SET "enabled" = EXCLUDED."enabled", "updatedAt" = CURRENT_TIMESTAMP
       `;
     }
-    return this.listPolicies(tenantId);
+    return this.listPolicies(tenantId, eventTypes);
   }
 
   private async eventPolicy(tenantId: string, typeValue: unknown) {

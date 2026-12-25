@@ -16,15 +16,15 @@ async function source(name, exported, globals = {}) {
     .replace(/^export /gm, '');
   return runInNewContext(stripTypeScriptTypes(ts, {mode:'transform'}) + '\n' + exported, {
     createHash, randomUUID, Error, Date,
-    BadRequestException: Error, NotFoundException: Error,
+    BadRequestException: Error, NotFoundException: Error, ForbiddenException: Error,
     Logger: class {},
     ...globals,
   });
 }
 
-const catalog = await source('notification-events.ts', '({ NOTIFICATION_EVENT_CATALOG, NOTIFICATION_EVENT_TYPES, notificationEventDefinition })');
+const catalog = await source('notification-events.ts', '({ NOTIFICATION_EVENT_CATALOG, NOTIFICATION_EVENT_TYPES, notificationEventDefinition, notificationCatalogForCapabilities })');
 const delay = await source('transactional-notification-delay.ts','transactionalDelayMinutes');
-const Controller = await source('notification.controller.ts', 'NotificationController');
+const Controller = await source('notification.controller.ts', 'NotificationController', catalog);
 const Service = await source('notification-event.service.ts','NotificationEventService', catalog);
 const Worker = await source('notification-delayed-event.worker.ts', 'NotificationDelayedEventWorker');
 
@@ -69,7 +69,7 @@ test('routing GET/PUT, delayed client and owner, tenant relationship, dedup and 
     return {id:input.delayedNotificationId || 'immediate-owner'};
   }};
   const srv = new Service(adapter,n,owner);
-  const api = new Controller(srv,owner);
+  const api = new Controller(srv,owner,undefined,{resolveTenantAccess:async()=>({capabilities:[]})});
   assert.equal((await api.routingPolicy(ownerReq,eventType)).delayMinutes,0);
   assert.equal((await srv.createEventForPerson(tenantId,{accountId:'user-a'},booking)).notification.id,'immediate');
   assert.equal(sent.length,1);
@@ -132,4 +132,38 @@ test('worker does not claim future jobs, one replica processes a due job, journa
   await Promise.all([first.scan(due),second.scan(due)]);
   assert.equal(deliveries,1);
   assert.deepEqual(outcomes,[['PROCESSED','job',null]]);
+});
+
+test('optional paid tools scope notification catalog, reads and writes to resolved rights', async () => {
+  let capabilities=[];
+  const persisted=new Map(catalog.NOTIFICATION_EVENT_TYPES.map(type=>[type,false]));
+  const service={
+    catalog:()=>catalog.NOTIFICATION_EVENT_CATALOG,
+    listPolicies:async(_tenant,types)=>types.map(eventType=>({eventType,enabled:persisted.get(eventType)})),
+    getPolicy:async(_tenant,eventType)=>({eventType,enabled:persisted.get(eventType)}),
+    savePolicy:async(_tenant,eventType,input)=>{persisted.set(eventType,input.enabled);return {eventType,enabled:input.enabled};},
+    setAllEnabled:async(_tenant,enabled,types)=>{for(const type of types)persisted.set(type,enabled);return service.listPolicies(_tenant,types);},
+  };
+  const api=new Controller(service,{},undefined,{resolveTenantAccess:async tenant=>{assert.equal(tenant,tenantId);return {capabilities};}});
+  const types=async()=>Array.from(await api.catalog(ownerReq),event=>event.type);
+  for(const type of ['loyalty.changed','personal-account.changed','investment.participation']){
+    assert.ok(!(await types()).includes(type));
+    await assert.rejects(()=>api.routingPolicy(ownerReq,type),/Нет доступа/);
+    await assert.rejects(()=>api.saveRouting(ownerReq,type,{enabled:true}),/Нет доступа/);
+  }
+  assert.ok((await types()).includes('booking.created'));
+  capabilities=[{key:'finance.special.access',enabled:true}];
+  assert.ok(!(await types()).includes('investment.participation'),'Loan access does not imply investment access');
+  capabilities=[{key:'finance.investment.raise.access',enabled:true},{key:'loyalty.deposit.access',enabled:true},{key:'loyalty.personal_account.access',enabled:false}];
+  assert.ok((await types()).includes('investment.participation'));
+  assert.ok((await types()).includes('loyalty.changed'));
+  assert.ok(!(await types()).includes('personal-account.changed'));
+  await api.saveRouting(ownerReq,'investment.participation',{enabled:true});
+  capabilities=[{key:'finance.investment.raise.access',enabled:false}];
+  assert.ok(!(await types()).includes('investment.participation'));
+  assert.ok(!(await api.routing(ownerReq)).some(row=>row.eventType==='investment.participation'));
+  await api.setAllRouting(ownerReq,{enabled:false});
+  assert.equal(persisted.get('investment.participation'),true,'Bulk cannot change inaccessible saved rules');
+  capabilities=[{key:'finance.investment.raise.access',enabled:true}];
+  assert.equal((await api.routingPolicy(ownerReq,'investment.participation')).enabled,true);
 });
