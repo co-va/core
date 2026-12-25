@@ -46,7 +46,7 @@ function validated(input:Incoming){
 function message(row:PlatformSupportMessage,admin=false){
   return {id:row.id,conversationId:admin?row.threadId:'support',direction:row.direction,channel:row.channel,
     kind:'message',body:row.body,attachments:row.attachments,createdAt:row.createdAt,readAt:row.readAt,
-    deliveredAt:row.readAt,status:row.status};
+    deliveredAt:row.readAt,status:row.status==='processing'&&Date.now()-row.createdAt.getTime()>120000?'unknown':row.status};
 }
 const noticeBody=(row:{title:string;body:string})=>[row.title,row.body].filter(Boolean).join('\n');
 
@@ -79,7 +79,7 @@ export class PlatformSupportService{
       where?this.prisma.platformNotice.count({where:{...where,readAt:null}}):0,
     ]);
     const newest=notice&&(!last||notice.createdAt>last.createdAt)?{body:noticeBody(notice),createdAt:notice.createdAt}:last;
-    return {id:'support',title:'Поддержка',body:newest?.body||'',lastMessageAt:newest?.createdAt||null,unreadCount:native+noticeUnread};
+    return {id:'support',title:'Поддержка',body:newest?.body||(last&&Array.isArray(last.attachments)&&last.attachments.length?'Изображение':''),lastMessageAt:newest?.createdAt||null,unreadCount:native+noticeUnread};
   }
   async messages(subject:Subject,limit:unknown,q:unknown){
     const thread=await this.thread(subject),where=this.noticeWhere(subject),query=searchOf(q),take=limitOf(limit);
@@ -111,7 +111,9 @@ export class PlatformSupportService{
     const existing=async()=>clientMessageId?this.prisma.platformSupportMessage.findUnique({where:{threadId_direction_clientMessageId:{threadId:thread.id,direction,clientMessageId}}}):null;
     let original=await existing();
     const same=(row:PlatformSupportMessage)=>row.body===body&&row.channel===channel
-      &&JSON.stringify(row.attachments)===JSON.stringify(attachments);
+      &&Array.isArray(row.attachments)&&row.attachments.length===attachments.length&&attachments.every((a,i)=>{
+        const stored=row.attachments[i] as Record<string,unknown>;return stored&&stored.name===a.name&&stored.type===a.type&&stored.size===a.size&&stored.dataUrl===a.dataUrl;
+      });
     if(original){
       if(!same(original))throw new BadRequestException('Идентификатор уже использован для другого сообщения');
       return {row:original,created:false};
@@ -136,7 +138,10 @@ export class PlatformSupportService{
     if(input?.channel&&text(input.channel)!=='IN_APP')throw new BadRequestException('Поддержка принимает сообщения только в чате');
     const payload=validated(input||{});
     const key=this.key(subject);
-    const thread=await this.prisma.platformSupportThread.upsert({where:key,create:key,update:{}});
+    let thread:PlatformSupportThread;
+    try{thread=await this.prisma.platformSupportThread.upsert({where:key,create:key,update:{}});}
+    catch(error){if(!(error instanceof Prisma.PrismaClientKnownRequestError)||error.code!=='P2002')throw error;
+      thread=await this.prisma.platformSupportThread.findUniqueOrThrow({where:key});}
     const {row,created}=await this.persist(thread,'inbound','IN_APP',payload);
     if(created){
       const admins=await this.prisma.platformAdmin.findMany({select:{platformAccountId:true}});
@@ -148,20 +153,21 @@ export class PlatformSupportService{
   }
 
   private async adminThread(id:string){
-    const thread=await this.prisma.platformSupportThread.findUnique({where:{id},include:{account:true,membership:{include:{account:true,tenant:true}}}});
+    const thread=await this.prisma.platformSupportThread.findUnique({where:{id},include:{account:{select:{profileData:true}},membership:true}});
     if(!thread||thread.account&&text((thread.account.profileData as Record<string,unknown>)?.deletedAt)||!thread.account&&!thread.membership)
       throw new NotFoundException('Диалог не найден');
     return thread;
   }
   async adminList(){
-    const threads=await this.prisma.platformSupportThread.findMany({include:{account:true,membership:{include:{account:true,tenant:true}},
+    const threads=await this.prisma.platformSupportThread.findMany({include:{account:{select:{name:true,surname:true,email:true,profileData:true}},membership:{include:{account:{select:{email:true}},tenant:{select:{name:true,profiles:{select:{platformAccountId:true,name:true,surname:true}}}}}},
       messages:{orderBy:[{createdAt:'desc'},{id:'desc'}],take:1},_count:{select:{messages:{where:{direction:'inbound',...unreadNative}}}}},
       orderBy:[{updatedAt:'desc'},{id:'desc'}]});
     return threads.filter(t=>t.messages.length&&(!t.account||!text((t.account.profileData as Record<string,unknown>)?.deletedAt))).map(t=>{
-      const last=t.messages[0],name=t.account?[t.account.name,t.account.surname].filter(Boolean).join(' '):t.membership?.tenant.name;
+      const last=t.messages[0],profile=t.membership?.tenant.profiles.find(p=>p.platformAccountId===t.membership?.platformAccountId);
+      const name=t.account?[t.account.name,t.account.surname].filter(Boolean).join(' '):[profile?.name,profile?.surname].filter(Boolean).join(' ')||t.membership?.tenant.name;
       return {id:t.id,title:name||t.account?.email||t.membership?.account.email||'Контакт',role:t.account?'USER':'PROFESSIONAL',
         name:name||'',email:t.account?.email||t.membership?.account.email||'',tenantName:t.membership?.tenant.name||'',
-        body:last.body,lastMessageAt:last.createdAt,unreadCount:t._count.messages,channel:last.channel};
+        body:last.body||(Array.isArray(last.attachments)&&last.attachments.length?'Изображение':''),lastMessageAt:last.createdAt,unreadCount:t._count.messages,channel:last.channel};
     });
   }
   async adminMessages(id:string,limit:unknown,q:unknown){
