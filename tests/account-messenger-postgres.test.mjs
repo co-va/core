@@ -43,15 +43,26 @@ test('User and Professional share one direct conversation and exact read receipt
   const historyService=new CommunicationHistoryService(db);
   const dispatch=new CommunicationDispatchService(communications,historyService,messenger,{},{isAvailable:async()=>false},access);
   const contacts=new AccountContactsService(db,{accountConsentState:async()=>({consents:[]})},{},{},{});
+  const PlatformSupportService=service('platform-support/platform-support.service','PlatformSupportService');
+  const AccountSupportController=service('platform-support/platform-support.controller','AccountSupportController');
+  const ProfessionalSupportController=service('platform-support/platform-support.controller','ProfessionalSupportController');
+  const AdminSupportController=service('platform-support/platform-support.controller','AdminSupportController');
+  const PlatformAdminGuard=service('saas-admin/platform-admin.guard','PlatformAdminGuard');
+  const AccountUnreadService=service('account-unread/account-unread.service','AccountUnreadService');
+  const WebPushService=service('notification/web-push.service','WebPushService');
+  const supportMail=[],supportPush=[];
+  const support=new PlatformSupportService(db,{send:async(id,p)=>{supportPush.push(['admin',id,p]);return {sent:1,failed:0};}},
+    {dispatchSupportMessage:async(id,p)=>{supportPush.push(['user',id,p]);return {sent:1,failed:0};}},
+    {configurationStatus:()=>({configured:true}),send:async input=>{supportMail.push(input);return {messageId:'support-fixture-mail'};}},platformNotices);
   const {Module}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core'),{JwtModule,JwtService}=req('@nestjs/jwt');
   class FixtureApp {}
-  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountMessengerController,CommunicationController,ProfessionalMessengerController],providers:[
-    AccountGuard,JwtAuthGuard,{provide:PrismaService,useValue:db},{provide:AccountContactsService,useValue:contacts},
+  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[AccountMessengerController,CommunicationController,ProfessionalMessengerController,AccountSupportController,ProfessionalSupportController,AdminSupportController],providers:[
+    AccountGuard,JwtAuthGuard,PlatformAdminGuard,{provide:PlatformSupportService,useValue:support},{provide:PrismaService,useValue:db},{provide:AccountContactsService,useValue:contacts},
     {provide:SaasAccessService,useValue:access},{provide:BusinessStateService,useValue:business},{provide:CommunicationDispatchService,useValue:dispatch},{provide:MessengerCoreService,useValue:messenger},{provide:CommunicationService,useValue:communications},{provide:CommunicationHistoryService,useValue:historyService},
     ...[['telegram-bot.service','TelegramBotService'],['professional-email.service','ProfessionalEmailService'],['communication-broadcast.service','CommunicationBroadcastService']].map(([file,name])=>({provide:service('communication/'+file,name),useValue:{}})),
   ]})(FixtureApp);
   const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
-  let tenant,platform;
+  let tenant,platform,supportAdmin;
   const clients=[];
   try {
     await api.listen(0,'127.0.0.1');
@@ -548,9 +559,80 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.ok(Array.isArray((await call(threadPath({phone:phones.M013,limit:'1',q:' '}),prof)).data),'Existing blank-query protocol is unchanged');
     console.log('PASS Professional search: original old text before recent limit, literal case-insensitive match, exact tenant/account/peer, native/email/Telegram/system, read-only and deleted content hidden');
     console.log('PASS real isolated PostgreSQL/HTTP: User creates and sends, Professional reads and replies, User reads, same conversation, unauthorised contacts denied');
+    // Support is an official platform dialogue, not a fabricated professional,
+    // tenant or contact. Use the same real auth guards and a fake external transport.
+    supportAdmin=await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
+    await db.platformAdmin.create({data:{platformAccountId:supportAdmin.id}});
+    const adminToken=await jwt.signAsync({sub:supportAdmin.id,tenantId,role:'OWNER'});
+    const userSupport='/account/support',profSupport='/platform-support',adminSupport='/saas-admin/support';
+    const originalTenants=await db.tenant.count(),originalPeople=await db.person.count({where:{tenantId}});
+    assert.deepEqual((await call(userSupport,stranger)).data,{id:'support',title:'Поддержка',body:'',lastMessageAt:null,unreadCount:0});
+    assert.equal(await db.platformSupportThread.count({where:{accountId:clients[2]}}),0);
+    assert.deepEqual((await call(userSupport+'/messages',stranger)).data,[]);
+    assert.equal((await call(profSupport,stranger)).code,401);
+    assert.equal((await call(adminSupport,prof)).code,403);
+    const forgedProf=await jwt.signAsync({sub:platform.id,tenantId:'foreign-tenant',role:'OWNER'});
+    assert.equal((await call(profSupport,forgedProf)).code,403);
+    const pngData='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a/lwAAAAASUVORK5CYII=';
+    const screenshot={name:'Экран.png',type:'image/png',size:Buffer.from(pngData,'base64').length,dataUrl:'data:image/png;base64,'+pngData};
+    const requestBody={body:'Нужна помощь',attachments:[screenshot],clientMessageId:'same-support-request'};
+    const [submission,retry]=await Promise.all([call(userSupport+'/messages',stranger,'POST',requestBody),call(userSupport+'/messages',stranger,'POST',requestBody)]);
+    assert.equal(submission.code,201,JSON.stringify(submission.data));assert.equal(retry.code,201,JSON.stringify(retry.data));assert.equal(submission.data.id,retry.data.id);
+    assert.equal(submission.data.conversationId,'support');assert.deepEqual(submission.data.attachments,[screenshot]);
+    assert.equal(supportPush.filter(([kind,id])=>kind==='admin'&&id===supportAdmin.id).length,1,'One persisted message, one admin alert, no duplicate retry');
+    assert.equal((await call(userSupport+'/messages',stranger,'POST',{...requestBody,body:'Другой текст'})).code,400);
+    assert.equal((await call(userSupport+'/messages',stranger,'POST',{attachments:[{...screenshot,dataUrl:'data:image/png;base64,PGgxPkhlbGxvPC9oMT4='}]})).code,400);
+    await db.tenantAccess.update({where:{tenantId},data:{status:'SUSPENDED'}});
+    const profRequest=await call(profSupport+'/messages',prof,'POST',{body:'Поддержка профессионала',clientMessageId:'prof-request'});
+    assert.equal(profRequest.code,201,JSON.stringify(profRequest.data));
+    assert.equal(await db.tenant.count(),originalTenants);assert.equal(await db.person.count({where:{tenantId}}),originalPeople);
+    const adminRows=(await call(adminSupport,adminToken)).data;
+    assert.equal(adminRows.length,2);
+    const clientRow=adminRows.find(row=>row.role==='USER'),profRow=adminRows.find(row=>row.role==='PROFESSIONAL');
+    assert.equal(clientRow.unreadCount,1);assert.equal(profRow.unreadCount,1);
+    const fromClient=await call(adminSupport+'/'+clientRow.id+'/messages',adminToken);
+    assert.deepEqual(fromClient.data.map(row=>row.id),[submission.data.id]);assert.equal(fromClient.data[0].readAt,null);
+    assert.equal((await call(adminSupport+'/'+clientRow.id+'/read',adminToken,'POST',{messageIds:[]})).data.unreadCount,1);
+    assert.equal((await call(adminSupport+'/'+clientRow.id+'/read',adminToken,'POST',{messageIds:[profRequest.data.id]})).data.unreadCount,1);
+    assert.equal((await call(adminSupport+'/'+clientRow.id+'/read',adminToken,'POST',{messageIds:[submission.data.id]})).data.unreadCount,0);
+    const replyOne=await call(adminSupport+'/'+clientRow.id+'/messages',adminToken,'POST',{body:'Ответ поддержки 1',clientMessageId:'support-reply-1'});
+    const replyTwo=await call(adminSupport+'/'+clientRow.id+'/messages',adminToken,'POST',{body:'Ответ поддержки 2',clientMessageId:'support-reply-2'});
+    assert.equal(replyOne.code,201,JSON.stringify(replyOne.data));assert.equal(replyTwo.code,201);
+    assert.ok(supportPush.filter(([kind,id])=>kind==='user'&&id===clients[2]).length===2);
+    assert.equal((await call(userSupport,b)).data.unreadCount,0);assert.deepEqual((await call(userSupport+'/messages',b)).data,[]);
+    await call(userSupport+'/read',b,'POST',{messageIds:[replyOne.data.id]});
+    assert.equal((await call(userSupport,stranger)).data.unreadCount,2);
+    assert.deepEqual(await new AccountUnreadService(db).summary(clients[2]),{total:2,byTenant:[],supportUnreadCount:2});
+    assert.equal(await new WebPushService(db).globalUnreadCount(clients[2]),2);
+    assert.equal((await call(userSupport+'/read',stranger,'POST',{messageIds:[replyOne.data.id]})).data.unreadCount,1,'Only messages actually shown are acknowledged');
+    const originalNotice=await platformNotices.createForTenantOwner(tenantId,{type:'CAPABILITY_CHANGED',title:'Изменились права'});
+    const profReply=await call(adminSupport+'/'+profRow.id+'/messages',adminToken,'POST',{body:'Ответ профессионалу'});
+    assert.equal(profReply.code,201);
+    const profHistory=(await call(profSupport+'/messages',prof)).data;
+    assert.ok(profHistory.some(row=>row.id==='notice:'+originalNotice.id&&row.direction==='system'));
+    assert.equal(profHistory.filter(row=>row.id==='notice:'+originalNotice.id).length,1);
+    assert.equal((await call(profSupport,prof)).data.unreadCount,2);
+    assert.equal((await call(profSupport+'/read',prof,'POST',{messageIds:['notice:'+originalNotice.id]})).data.unreadCount,1);
+    assert.ok((await db.platformNotice.findUnique({where:{id:originalNotice.id}})).readAt);
+    assert.equal((await call(profSupport+'/read',prof,'POST',{messageIds:[profReply.data.id]})).data.unreadCount,0);
+    assert.deepEqual((await call(adminSupport+'/'+clientRow.id+'/channels',adminToken)).data.channels,['IN_APP']);
+    assert.equal((await call(adminSupport+'/'+clientRow.id+'/messages',adminToken,'POST',{body:'No external',channel:'EMAIL'})).code,400);
+    await db.$executeRaw`UPDATE "PlatformAccount" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE id=${platform.id}`;
+    assert.deepEqual((await call(adminSupport+'/'+profRow.id+'/channels',adminToken)).data.channels,['IN_APP','EMAIL']);
+    const mail=await call(adminSupport+'/'+profRow.id+'/messages',adminToken,'POST',{body:'Технический ответ',channel:'EMAIL',clientMessageId:'support-email'});
+    assert.equal(mail.code,201,JSON.stringify(mail.data));assert.equal(mail.data.status,'sent');assert.equal(mail.data.channel,'EMAIL');
+    assert.equal(supportMail.length,1);assert.equal(supportMail[0].to,platform.email);assert.equal((await call(profSupport,prof)).data.unreadCount,0);
+    assert.equal((await call(adminSupport+'/'+profRow.id+'/messages',adminToken,'POST',{body:'Технический ответ',channel:'EMAIL',clientMessageId:'support-email'})).data.id,mail.data.id);
+    assert.equal(supportMail.length,1);
+    assert.equal((await call(adminSupport+'/'+profRow.id+'/messages',adminToken,'POST',{body:'Telegram',channel:'TELEGRAM'})).code,400);
+    const supportSearch=(await call(userSupport+'/messages?q='+encodeURIComponent('ответ поддержки 1'),stranger)).data;
+    assert.deepEqual(supportSearch.map(row=>row.id),[replyOne.data.id]);assert.equal((await call(userSupport,stranger)).data.unreadCount,1);
+    console.log('PASS actual platform support HTTP/PostgreSQL: User without tenant, exact Professional membership while suspended, admin-only list/reply, screenshot validation, idempotency, exact unread/observed reads, original technical notice, truthful configured administrative email, push recipients and search');
+
   } finally{
     if(tenant){await db.$executeRaw`DELETE FROM "NotificationDelivery" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "Notification" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "MessengerConversation" WHERE "tenantId"=${tenant.id}`;await db.tenant.delete({where:{id:tenant.id}});}
     if(clients.length)await db.account.deleteMany({where:{id:{in:clients}}});
+    if(supportAdmin)await db.platformAccount.delete({where:{id:supportAdmin.id}});
     if(platform)await db.platformAccount.delete({where:{id:platform.id}});
     await api.close();
   }
