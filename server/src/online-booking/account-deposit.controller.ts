@@ -1,6 +1,7 @@
 import { Controller, Get, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { BusinessStateService } from '../business-state/business-state.service';
+import { clientDepositReceiptHistory } from '../loyalty/client-payment-receipt';
 import { DepositService } from '../loyalty/deposit.service';
 import { PrismaService } from '../prisma.service';
 import { AccountGuard } from './account.guard';
@@ -52,7 +53,7 @@ export class AccountDepositController {
           const program = programs.get(String(deposit.programId || '')) || {};
           return program.showToAll !== false;
         })
-        .map((deposit: Record<string, unknown>) => ({ tenantId, ...deposit }));
+        .map((deposit: Record<string, unknown>) => ({ tenantId, ...deposit, history: clientDepositReceiptHistory(deposit.history) }));
     }));
 
     return rows.flat();
