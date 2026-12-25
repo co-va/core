@@ -202,7 +202,7 @@ export class BusinessStateController {
   async upsertRecord(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string, @Body() body: unknown) {
     const tenantId = request.auth!.tenantId;
     const existing = await this.prisma.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId } } });
-    const saved = await this.businessState.upsertRecord(tenantId, recordId, body);
+    const saved = await this.businessState.upsertRecord(tenantId, recordId, body, request.auth!.platformAccountId);
     const eventType = !existing
       ? 'booking.created'
       : scheduleChanged(existing.data, saved) ? 'booking.rescheduled' : '';

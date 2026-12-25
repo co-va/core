@@ -773,13 +773,20 @@ export class RecordService {
     return {recordId,...written.recipe};
   }
 
-  async upsertFromOwner(tenantId: string, recordId: string, body: unknown) {
+  async upsertFromOwner(tenantId: string, recordId: string, body: unknown, actorAccountId = '') {
     const source = objectValue(body);
     const incoming = clone(objectValue(source.record ?? source));
     const id = text(recordId);
     incoming.id = id;
     const existing = await this.prisma.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: id } } });
-    if (!existing) return this.create(tenantId, incoming, Number(source.position), { createHistory: false });
+    if (!existing) {
+      // Only a new record from the authenticated Professional editor receives
+      // its creator here. Updates and other booking channels keep their history.
+      if (actorAccountId && ['', 'journal', 'manual'].includes(text(incoming.source))) {
+        incoming.createdBy = { type: 'profile', platformAccountId: actorAccountId };
+      }
+      return this.create(tenantId, incoming, Number(source.position), { createHistory: false });
+    }
 
     const current = objectValue(existing.data);
     const incomingWorkplaceId = text(incoming.workplaceId);
