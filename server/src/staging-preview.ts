@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from 'express';
 
-export const STAGING_PREVIEW_HOST = 'va-app-volokovykh.msk1.amvera.tech';
+export const STAGING_PREVIEW_HOST = 'va-app-volokovykh.msk1.amvera.dev';
 
 const STAGING_RAW_BASE = 'https://raw.githubusercontent.com/co-va/core/staging';
 const PREVIEW_FETCH_TIMEOUT_MS = 8_000;

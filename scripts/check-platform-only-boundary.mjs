@@ -60,7 +60,7 @@ assert.match(main, /host === TEMP_APP_HOST \|\| host === APP_HOST/);
 assert.match(main, /app\.use\(stagingPreviewMiddleware\)/);
 assert.doesNotMatch(main, /landingPreviewPath|booking\.html|publicBookingPath/);
 const preview = readFileSync(join(root, 'server/src/staging-preview.ts'), 'utf8');
-assert.match(preview, /va-app-volokovykh\.msk1\.amvera\.tech/);
+assert.match(preview, /va-app-volokovykh\.msk1\.amvera\.dev/);
 assert.match(preview, /status\(405\)/, 'Staging browser preview must remain read-only');
 const builder = readFileSync(join(root, 'scripts/build-pages.mjs'), 'utf8');
 assert.match(builder, /platformFiles/);

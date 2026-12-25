@@ -49,12 +49,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          getent ahostsv4 va-app-volokovykh.msk1.amvera.tech | head -n 3
+          getent ahostsv4 va-app-volokovykh.msk1.amvera.dev | head -n 3
       - name: Probe backend and single-request Admin entry (no separate JS/CSS requests)
         shell: bash
         run: |
           set -euo pipefail
-          base='https://va-app-volokovykh.msk1.amvera.tech'
+          base='https://va-app-volokovykh.msk1.amvera.dev'
           for path in /health /admin/; do
             echo "== Checking ${path} =="
             code=$(curl -sSL --connect-timeout 8 --max-time 20 -D /tmp/preview-headers -o /tmp/preview-body -w '%{http_code}' "${base}${path}") || {
@@ -80,7 +80,7 @@ jobs:
           set -euo pipefail
           for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
             curl -fsSL --connect-timeout 8 --max-time 25 \
-              "https://va-app-volokovykh.msk1.amvera.tech/admin/?single-request-probe=${attempt}" \
+              "https://va-app-volokovykh.msk1.amvera.dev/admin/?single-request-probe=${attempt}" \
               -o /tmp/preview-served.html
             if grep -q 'data-preview-style' /tmp/preview-served.html; then
               echo "Current bundled staging HTML active on attempt ${attempt}"
@@ -108,7 +108,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          url='https://va-app-volokovykh.msk1.amvera.tech/admin/'
+          url='https://va-app-volokovykh.msk1.amvera.dev/admin/'
           raw='https://raw.githubusercontent.com/co-va/core/staging/admin/index.html'
           curl -fsSL --connect-timeout 8 --max-time 20 "$raw" -o /tmp/preview-expected.html
           expected=$(head -n 2 /tmp/preview-expected.html | grep -o 'content-sha256: [a-f0-9]*' | awk '{print $2}')
@@ -149,7 +149,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          host='va-app-volokovykh.msk1.amvera.tech'
+          host='va-app-volokovykh.msk1.amvera.dev'
           echo 'Compare backend latency with full Admin HTML (cold direct calls):'
           for path in health admin/; do
             for n in 1 2 3; do
@@ -189,7 +189,7 @@ jobs:
             --enable-logging=stderr --v=0 \
             --window-size=390,844 --force-device-scale-factor=1 \
             --touch-events=enabled --virtual-time-budget=18000 \
-            --dump-dom 'https://va-app-volokovykh.msk1.amvera.tech/admin/' \
+            --dump-dom 'https://va-app-volokovykh.msk1.amvera.dev/admin/' \
             >/tmp/admin-mobile-preview-dom.html 2>/tmp/admin-mobile-preview-browser.log || {
               echo 'Remote mobile render timed out or browser failed'
               tail -n 30 /tmp/admin-mobile-preview-browser.log || true
