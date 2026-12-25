@@ -582,6 +582,10 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.equal(supportPush.filter(([kind,id])=>kind==='admin'&&id===supportAdmin.id).length,1,'One persisted message, one admin alert, no duplicate retry');
     assert.equal((await call(userSupport+'/messages',stranger,'POST',{...requestBody,body:'Другой текст'})).code,400);
     assert.equal((await call(userSupport+'/messages',stranger,'POST',{attachments:[{...screenshot,dataUrl:'data:image/png;base64,PGgxPkhlbGxvPC9oMT4='}]})).code,400);
+    const earlyNotice=await platformNotices.createForTenantOwner(tenantId,{type:'ACCESS_STATUS_CHANGED',title:'Техническое уведомление до диалога'});
+    assert.equal((await call(adminSupport,adminToken)).data.length,1,'Historic platform events never create an Admin incoming thread');
+    assert.ok((await call(profSupport+'/messages',prof)).data.some(row=>row.id==='notice:'+earlyNotice.id));
+    assert.equal((await call(profSupport+'/read',prof,'POST',{messageIds:['notice:'+earlyNotice.id]})).data.unreadCount,0);
     await db.tenantAccess.update({where:{tenantId},data:{status:'SUSPENDED'}});
     const profRequest=await call(profSupport+'/messages',prof,'POST',{body:'Поддержка профессионала',clientMessageId:'prof-request'});
     assert.equal(profRequest.code,201,JSON.stringify(profRequest.data));
@@ -612,6 +616,10 @@ test('User and Professional share one direct conversation and exact read receipt
     const originalNotice=await platformNotices.createForTenantOwner(tenantId,{type:'CAPABILITY_CHANGED',title:'Изменились права'});
     const profReply=await call(adminSupport+'/'+profRow.id+'/messages',adminToken,'POST',{body:'Ответ профессионалу'});
     assert.equal(profReply.code,201);
+    const adminContext=(await call(adminSupport+'/'+profRow.id+'/messages',adminToken)).data;
+    assert.deepEqual(adminContext.filter(row=>row.direction==='system').map(row=>row.id),['notice:'+earlyNotice.id,'notice:'+originalNotice.id]);
+    await call(adminSupport+'/'+profRow.id+'/read',adminToken,'POST',{messageIds:['notice:'+originalNotice.id]});
+    assert.equal((await db.platformNotice.findUnique({where:{id:originalNotice.id}})).readAt,null,'Admin display never acknowledges on behalf of Professional');
     const profHistory=(await call(profSupport+'/messages',prof)).data;
     assert.ok(profHistory.some(row=>row.id==='notice:'+originalNotice.id&&row.direction==='system'));
     assert.equal(profHistory.filter(row=>row.id==='notice:'+originalNotice.id).length,1);
