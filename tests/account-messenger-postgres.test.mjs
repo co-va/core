@@ -505,6 +505,42 @@ test('User and Professional share one direct conversation and exact read receipt
     assert.ok(professionalL.data.some(row=>row.id===directed.data.id));
     assert.ok(!professionalL.data.some(row=>row.id===legacyMessage));
     console.log('PASS historical exact Account ownership from recorded Person association, conflicting old history isolated, one direct conversation per Account despite UEI changes and linked Professional cards');
+    // Search the original persisted history, not the most recent page.
+    const threadPath=params=>'/communications/chat/thread?'+new URLSearchParams(params);
+    const oldSearchId=scalePrefix+'1',wildcardId=scalePrefix+'2',deletedSearchId=scalePrefix+'3';
+    await db.$executeRaw`UPDATE "CommunicationMessage" SET body='Давний поиск 100%_', "createdAt"=${new Date('2010-01-01T00:00:00Z')}, "readAt"=NULL, status='sent' WHERE id=${oldSearchId}`;
+    await db.$executeRaw`UPDATE "CommunicationMessage" SET body='Давний поиск 100AB' WHERE id=${wildcardId}`;
+    await db.$executeRaw`UPDATE "CommunicationMessage" SET body='Давний поиск 100%_', "deletedAt"=CURRENT_TIMESTAMP WHERE id=${deletedSearchId}`;
+    const recentPage=await call(threadPath({phone:phones.M013}),prof);
+    assert.equal(recentPage.code,200);assert.equal(recentPage.data.length,300);
+    assert.ok(!recentPage.data.some(row=>row.id===oldSearchId),'The old original is beyond the recent page');
+    const foreignTenant=await db.tenant.create({data:{name:'Search isolation '+randomUUID()}});
+    try{
+      await db.$executeRaw`INSERT INTO "CommunicationMessage" (id,"tenantId","personPhone","uei","accountId","direction","kind","purpose","channel","body","status","recipientResolved","createdAt")
+        VALUES (${randomUUID()},${foreignTenant.id},${scalePhone},'OLD-SCALE',${scaleOwner},'inbound','message','DIRECT','IN_APP','Давний поиск 100%_','sent',TRUE,CURRENT_TIMESTAMP)`;
+      const oldSearch=await call(threadPath({phone:phones.M013,limit:'1',q:'  ДАВНИЙ поиск 100%_  '}),prof);
+      assert.equal(oldSearch.code,200,JSON.stringify(oldSearch.data));
+      assert.equal(oldSearch.data.query,'ДАВНИЙ поиск 100%_');
+      assert.deepEqual(oldSearch.data.messages.map(row=>row.id),[oldSearchId],'Search before the limit, literal wildcard characters, exact tenant, no deleted content');
+      assert.equal((await db.$queryRaw`SELECT "readAt" FROM "CommunicationMessage" WHERE id=${oldSearchId}`)[0].readAt,null,'Searching does not acknowledge the old message');
+    }finally{
+      await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${foreignTenant.id}`;
+      await db.tenant.delete({where:{id:foreignTenant.id}});
+    }
+    const scopedSearch=await call(threadPath({phone:phones.K011,q:'historical account'}),prof);
+    assert.deepEqual(scopedSearch.data.messages.map(row=>row.id),[legacyMessage]);
+    assert.deepEqual((await call(threadPath({phone:phones.L012,uei:'SHARED',q:'historical account'}),prof)).data.messages,[]);
+    assert.equal((await call(threadPath({uei:'SHARED',q:'historical account'}),prof)).code,400,'Ambiguous code never searches both accounts');
+    const emailThreadSearch=await call(threadPath({phone:phones.A001,uei:'A001',externalThreadId:emailA,q:'EMAIL FROM'}),prof);
+    assert.deepEqual(emailThreadSearch.data.messages.map(row=>row.id),[emailSent.id]);
+    const systemThreadSearch=await call(threadPath({phone:phones.A001,uei:'A001',q:'actual service event'}),prof);
+    assert.deepEqual(systemThreadSearch.data.messages.map(row=>row.id),['notification:'+systemNotice.id]);
+    const telegramThreadSearch=await call(threadPath({externalThreadId:externalB,q:'from telegram'}),prof);
+    assert.deepEqual(telegramThreadSearch.data.messages.map(row=>row.id),[extRows.find(row=>row.externalThreadId===externalB).id]);
+    assert.equal(telegramThreadSearch.data.messages[0].readAt,null,'Search is read-only for Telegram too');
+    assert.deepEqual((await call(threadPath({phone:phones.M013,q:'no such message'}),prof)).data,{query:'no such message',messages:[]});
+    assert.ok(Array.isArray((await call(threadPath({phone:phones.M013,limit:'1',q:' '}),prof)).data),'Existing blank-query protocol is unchanged');
+    console.log('PASS Professional search: original old text before recent limit, literal case-insensitive match, exact tenant/account/peer, native/email/Telegram/system, read-only and deleted content hidden');
     console.log('PASS real isolated PostgreSQL/HTTP: User creates and sends, Professional reads and replies, User reads, same conversation, unauthorised contacts denied');
   } finally{
     if(tenant){await db.$executeRaw`DELETE FROM "NotificationDelivery" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "Notification" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${tenant.id}`;await db.$executeRaw`DELETE FROM "MessengerConversation" WHERE "tenantId"=${tenant.id}`;await db.tenant.delete({where:{id:tenant.id}});}
