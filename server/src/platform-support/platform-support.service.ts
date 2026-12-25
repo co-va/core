@@ -22,25 +22,26 @@ function validated(input:Incoming){
   if(clientMessageId&&!/^[A-Za-z0-9_-]{1,128}$/.test(clientMessageId))throw new BadRequestException('Некорректный идентификатор сообщения');
   if(input.attachments!=null&&!Array.isArray(input.attachments))throw new BadRequestException('Некорректные вложения');
   const source=(input.attachments||[]) as unknown[];
-  if(source.length>3)throw new BadRequestException('Не больше трёх изображений');
-  let total=0;
+  if(source.length>3)throw new BadRequestException('Не больше трёх файлов');
   const attachments=source.map((item):Attachment=>{
     const row=item&&typeof item==='object'?item as Record<string,unknown>:{};
     const name=text(row.name).slice(0,200),type=text(row.type).toLowerCase(),dataUrl=text(row.dataUrl);
     const prefix='data:'+type+';base64,',encoded=dataUrl.slice(prefix.length);
-    if(!name||!['image/png','image/jpeg','image/webp','image/gif'].includes(type)||!dataUrl.startsWith(prefix)
-       ||encoded.length>12*1024*1024||!(/^[A-Za-z0-9+/]+={0,2}$/).test(encoded))throw new BadRequestException('Разрешены только изображения PNG, JPG, WebP и GIF');
+    if(!name||!['image/png','image/jpeg','image/webp','image/gif','application/pdf','video/mp4','video/quicktime','video/webm'].includes(type)||!dataUrl.startsWith(prefix)
+       ||encoded.length>12*1024*1024||!(/^[A-Za-z0-9+/]+={0,2}$/).test(encoded))throw new BadRequestException('Разрешены фото, PDF и видеозаписи MP4, MOV, WebM');
     const data=Buffer.from(encoded,'base64');
     const valid=type==='image/png'?data.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex')):
       type==='image/jpeg'?data.subarray(0,3).equals(Buffer.from('ffd8ff','hex')):
       type==='image/webp'?data.toString('ascii',0,4)==='RIFF'&&data.toString('ascii',8,12)==='WEBP':
-      /^(GIF87a|GIF89a)$/.test(data.toString('ascii',0,6));
-    if(!valid||data.length!==Number(row.size)||data.toString('base64')!==encoded)throw new BadRequestException('Не удалось проверить изображение');
-    total+=data.length;
+      type==='image/gif'?/^(GIF87a|GIF89a)$/.test(data.toString('ascii',0,6)):
+      type==='application/pdf'?data.toString('ascii',0,5)==='%PDF-':
+      type==='video/webm'?data.subarray(0,4).equals(Buffer.from('1a45dfa3','hex')):
+      data.toString('ascii',4,8)==='ftyp';
+    if(!valid||data.length!==Number(row.size)||data.toString('base64')!==encoded)throw new BadRequestException('Не удалось проверить файл');
+    if(data.length>8*1024*1024)throw new BadRequestException('Размер одного файла не больше 8 МБ');
     return {name,type,size:data.length,dataUrl};
   });
-  if(total>8*1024*1024)throw new BadRequestException('Общий размер вложений не больше 8 МБ');
-  if(!body&&!attachments.length)throw new BadRequestException('Введите сообщение или прикрепите изображение');
+  if(!body&&!attachments.length)throw new BadRequestException('Введите сообщение или прикрепите файл');
   return {body,attachments,clientMessageId};
 }
 function message(row:PlatformSupportMessage,admin=false){
@@ -79,7 +80,7 @@ export class PlatformSupportService{
       where?this.prisma.platformNotice.count({where:{...where,readAt:null}}):0,
     ]);
     const newest=notice&&(!last||notice.createdAt>last.createdAt)?{body:noticeBody(notice),createdAt:notice.createdAt}:last;
-    return {id:'support',title:'Поддержка',body:newest?.body||(last&&Array.isArray(last.attachments)&&last.attachments.length?'Изображение':''),lastMessageAt:newest?.createdAt||null,unreadCount:native+noticeUnread};
+    return {id:'support',title:'Поддержка',body:newest?.body||(last&&Array.isArray(last.attachments)&&last.attachments.length?'Вложение':''),lastMessageAt:newest?.createdAt||null,unreadCount:native+noticeUnread};
   }
   async messages(subject:Subject,limit:unknown,q:unknown){
     const thread=await this.thread(subject),where=this.noticeWhere(subject),query=searchOf(q),take=limitOf(limit);
@@ -149,7 +150,7 @@ export class PlatformSupportService{
       const admins=await this.prisma.platformAdmin.findMany({select:{platformAccountId:true}});
       const count=await this.prisma.platformSupportMessage.count({where:{direction:'inbound',...unreadNative}});
       await Promise.all(admins.map(admin=>this.professionalPush.send(admin.platformAccountId,{id:row.id,type:'support.message',
-        title:'Новое сообщение в поддержке',body:row.body.slice(0,160)||'Изображение',badgeCount:count,url:'/admin/?support='+encodeURIComponent(thread.id)}).catch(()=>null)));
+        title:'Новое сообщение в поддержке',body:row.body.slice(0,160)||'Вложение',badgeCount:count,url:'/admin/?support='+encodeURIComponent(thread.id)}).catch(()=>null)));
     }
     return message(row);
   }
@@ -169,7 +170,7 @@ export class PlatformSupportService{
       const name=t.account?[t.account.name,t.account.surname].filter(Boolean).join(' '):[profile?.name,profile?.surname].filter(Boolean).join(' ')||t.membership?.tenant.name;
       return {id:t.id,title:name||t.account?.email||t.membership?.account.email||'Контакт',role:t.account?'USER':'PROFESSIONAL',
         name:name||'',email:t.account?.email||t.membership?.account.email||'',tenantName:t.membership?.tenant.name||'',
-        body:last.body||(Array.isArray(last.attachments)&&last.attachments.length?'Изображение':''),lastMessageAt:last.createdAt,unreadCount:t._count.messages,channel:last.channel};
+        body:last.body||(Array.isArray(last.attachments)&&last.attachments.length?'Вложение':''),lastMessageAt:last.createdAt,unreadCount:t._count.messages,channel:last.channel};
     });
   }
   async adminMessages(id:string,limit:unknown,q:unknown){
@@ -219,7 +220,7 @@ export class PlatformSupportService{
       }catch{/* SMTP acceptance may be uncertain; never retransmit automatically. */}
       return message(await this.prisma.platformSupportMessage.update({where:{id:row.id},data:{status,externalId}}),true);
     }
-    const push={id:row.id,title:'Поддержка',body:row.body.slice(0,160)||'Изображение',type:'support.message',url:'/?support=1'};
+    const push={id:row.id,title:'Поддержка',body:row.body.slice(0,160)||'Вложение',type:'support.message',url:'/?support=1'};
     if(thread.accountId)await this.userPush.dispatchSupportMessage(thread.accountId,push).catch(()=>null);
     else if(thread.membership)await this.platformNotices.pushToSupportProfessional(thread.membership.platformAccountId,thread.membership.tenantId,push).catch(()=>null);
     return message(row,true);
