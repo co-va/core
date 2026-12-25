@@ -16,11 +16,13 @@ const roleLabel=role=>role==='USER'?'User':'Professional';
 const channelLabel=c=>c==='EMAIL'?'Email':'Чат';
 const timestamp=value=>value?new Date(value).toLocaleString('ru-RU',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
 const nativeUnread=rows=>(Array.isArray(rows)?rows:[]).reduce((sum,r)=>sum+Math.max(0,Number(r.unreadCount)||0),0);
+const allowedTypes=['image/png','image/jpeg','image/webp','image/gif','application/pdf','video/mp4','video/quicktime','video/webm'];
 const channelOptions=[['IN_APP','Чат'],['EMAIL','Email'],['TELEGRAM','Telegram']];
 
 function picture(file){
-  // Core accepts only verified image formats; guard the rendering boundary too.
-  if(!['image/png','image/jpeg','image/webp','image/gif'].includes(file?.type)||!String(file?.dataUrl||'').startsWith('data:'+file.type+';base64,'))return '';
+  if(!allowedTypes.includes(file?.type)||!String(file?.dataUrl||'').startsWith('data:'+file.type+';base64,'))return '';
+  if(file.type.startsWith('video/'))return '<video class="support-video" controls preload="metadata" src="'+h(file.dataUrl)+'"></video>';
+  if(file.type==='application/pdf')return '<a class="support-pdf" href="'+h(file.dataUrl)+'" download="'+h(file.name||'Документ.pdf')+'">'+h(file.name||'PDF')+'</a>';
   return '<a class="support-image" href="'+h(file.dataUrl)+'" target="_blank" rel="noopener"><img src="'+h(file.dataUrl)+'" alt="'+h(file.name||'Изображение')+'"></a>';
 }
 function bubble(row){
@@ -31,10 +33,10 @@ function bubble(row){
 }
 async function attachments(files){
   const list=[...files];
-  if(list.length>3||list.reduce((sum,f)=>sum+f.size,0)>8*1024*1024)throw Error('До трёх изображений, не больше 8 МБ');
+  if(list.length>3||list.some(f=>f.size>8*1024*1024))throw Error('До трёх файлов, до 8 МБ каждый');
   return Promise.all(list.map(file=>{
-    if(!['image/png','image/jpeg','image/webp','image/gif'].includes(file.type))throw Error('Разрешены PNG, JPG, WebP и GIF');
-    return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve({name:file.name,type:file.type,size:file.size,dataUrl:reader.result});reader.onerror=()=>reject(Error('Не удалось открыть изображение'));reader.readAsDataURL(file);});
+    if(!allowedTypes.includes(file.type))throw Error('Разрешены фото, PDF и видеозаписи MP4, MOV, WebM');
+    return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve({name:file.name,type:file.type,size:file.size,dataUrl:reader.result});reader.onerror=()=>reject(Error('Не удалось открыть файл'));reader.readAsDataURL(file);});
   }));
 }
 const filters={
@@ -92,7 +94,7 @@ export function renderAdminSupport(container,{request,onExit,onUnread,initialThr
       &&(criteria.period==='all'||time(r)>=before));
     visible.sort((a,b)=>criteria.sort==='name'?String(a.title).localeCompare(String(b.title),'ru'):
       criteria.sort==='oldest'?time(a)-time(b):criteria.sort==='unread'?unread(b)-unread(a)||time(b)-time(a):time(b)-time(a));
-    host.innerHTML=visible.length?visible.map(r=>'<button class="admin-support-row" data-thread="'+h(r.id)+'"><span><strong>'+h(r.title)+'</strong><small>'+h(roleLabel(r.role)+' · '+(r.body||'Изображение'))+'</small></span><span class="support-row-end"><time>'+h(timestamp(r.lastMessageAt))+'</time>'+(unread(r)?'<b class="support-unread">'+unread(r)+'</b>':'')+'</span></button>').join(''):'<p class="support-empty">Диалогов нет</p>';
+    host.innerHTML=visible.length?visible.map(r=>'<button class="admin-support-row" data-thread="'+h(r.id)+'"><span><strong>'+h(r.title)+'</strong><small>'+h(roleLabel(r.role)+' · '+(r.body||'Вложение'))+'</small></span><span class="support-row-end"><time>'+h(timestamp(r.lastMessageAt))+'</time>'+(unread(r)?'<b class="support-unread">'+unread(r)+'</b>':'')+'</span></button>').join(''):'<p class="support-empty">Диалогов нет</p>';
     host.querySelectorAll('[data-thread]').forEach(button=>button.onclick=()=>{const row=rows.find(r=>r.id===button.dataset.thread);if(row)void open(row);});
   }
   async function loadList(){
@@ -110,8 +112,8 @@ export function renderAdminSupport(container,{request,onExit,onUnread,initialThr
     root.innerHTML='<header class="admin-support-header">'+control('back','data-support-back','Назад к списку')+'<h1>'+h(row.title)+'</h1>'+control('search','data-support-find','Поиск по переписке')+'</header>'
       +'<div data-support-channels></div><div data-support-thread-search hidden><input type="search" aria-label="Поиск по переписке" placeholder="Поиск по переписке"></div>'
       +'<div class="admin-support-thread"><div class="admin-support-log" role="log" data-support-log></div><p data-support-error role="status"></p>'
-      +'<form class="admin-support-composer" data-support-form><div data-support-attachments></div><input hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple data-support-files>'
-      +control('attach','data-support-attach','Прикрепить изображение')+'<textarea name="body" rows="1" placeholder="Написать сообщение…"></textarea><button type="submit" class="ui-button support-send" aria-label="Отправить">➤</button></form></div>';
+      +'<form class="admin-support-composer" data-support-form><div data-support-attachments></div><input hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,video/mp4,video/quicktime,video/webm" multiple data-support-files>'
+      +control('attach','data-support-attach','Прикрепить файл')+'<textarea name="body" rows="1" placeholder="Написать сообщение…"></textarea><button type="submit" class="ui-button support-send" aria-label="Отправить">➤</button></form></div>';
     root.querySelector('[data-support-back]').onclick=()=>{if(sending)return;showList();void loadList();};
     const find=root.querySelector('[data-support-thread-search]'),input=find.querySelector('input');
     root.querySelector('[data-support-find]').onclick=()=>{find.hidden=!find.hidden;if(find.hidden){input.value='';threadSearch='';void loadMessages();}else input.focus();};
