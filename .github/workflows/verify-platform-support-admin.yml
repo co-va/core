@@ -1,0 +1,27 @@
+name: Verify isolated Admin support browser
+on:
+  push:
+    branches: [verify/platform-support-admin-browser]
+permissions:
+  contents: read
+jobs:
+  admin-support-browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Build exact generated Admin
+        run: |
+          npm install --no-save --package-lock=false esbuild@0.25.12 playwright@1.56.1
+          node scripts/build-admin-preview.mjs
+      - name: Browser support verification
+        run: |
+          npx playwright install chromium
+          node tests/admin-support-browser.test.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: platform-support-admin-generated
+          path: admin/index.html
