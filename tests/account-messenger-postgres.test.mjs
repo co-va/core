@@ -518,11 +518,12 @@ test('User and Professional share one direct conversation and exact read receipt
     try{
       await db.$executeRaw`INSERT INTO "CommunicationMessage" (id,"tenantId","personPhone","uei","accountId","direction","kind","purpose","channel","body","status","recipientResolved","createdAt")
         VALUES (${randomUUID()},${foreignTenant.id},${scalePhone},'OLD-SCALE',${scaleOwner},'inbound','message','DIRECT','IN_APP','Давний поиск 100%_','sent',TRUE,CURRENT_TIMESTAMP)`;
+      const beforeSearchReceipt=(await db.$queryRaw`SELECT "readAt",status FROM "CommunicationMessage" WHERE id=${oldSearchId}`)[0];
       const oldSearch=await call(threadPath({phone:phones.M013,limit:'1',q:'  ДАВНИЙ поиск 100%_  '}),prof);
       assert.equal(oldSearch.code,200,JSON.stringify(oldSearch.data));
       assert.equal(oldSearch.data.query,'ДАВНИЙ поиск 100%_');
       assert.deepEqual(oldSearch.data.messages.map(row=>row.id),[oldSearchId],'Search before the limit, literal wildcard characters, exact tenant, no deleted content');
-      assert.equal((await db.$queryRaw`SELECT "readAt" FROM "CommunicationMessage" WHERE id=${oldSearchId}`)[0].readAt,null,'Searching does not acknowledge the old message');
+      assert.deepEqual((await db.$queryRaw`SELECT "readAt",status FROM "CommunicationMessage" WHERE id=${oldSearchId}`)[0],beforeSearchReceipt,'Searching does not change the stored receipt');
     }finally{
       await db.$executeRaw`DELETE FROM "CommunicationMessage" WHERE "tenantId"=${foreignTenant.id}`;
       await db.tenant.delete({where:{id:foreignTenant.id}});
