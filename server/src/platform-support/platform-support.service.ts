@@ -50,6 +50,8 @@ function message(row:PlatformSupportMessage,admin=false){
     deliveredAt:row.readAt,status:row.status==='processing'&&Date.now()-row.createdAt.getTime()>120000?'unknown':row.status};
 }
 const noticeBody=(row:{title:string;body:string})=>[row.title,row.body].filter(Boolean).join('\n');
+const systemMessage=(row:{id:string;title:string;body:string;createdAt:Date;readAt:Date|null},conversationId:string)=>({id:'notice:'+row.id,conversationId,direction:'system',kind:'notification',channel:'IN_APP',body:noticeBody(row),attachments:[],createdAt:row.createdAt,readAt:row.readAt,deliveredAt:null,status:row.readAt?'read':'sent'});
+const chronological=<T extends {id:string;createdAt:Date}>(items:T[],take:number)=>items.sort((a,b)=>b.createdAt.getTime()-a.createdAt.getTime()||b.id.localeCompare(a.id)).slice(0,take).reverse();
 
 @Injectable()
 export class PlatformSupportService{
@@ -89,10 +91,7 @@ export class PlatformSupportService{
         orderBy:[{createdAt:'desc'},{id:'desc'}],take}):[],
       where?this.prisma.platformNotice.findMany({where:{...where,...(query?{OR:[{title:{contains:query,mode:'insensitive' as const}},{body:{contains:query,mode:'insensitive' as const}}]}:{})},orderBy:[{createdAt:'desc'},{id:'desc'}],take}):[],
     ]);
-    return [...records[0].map(row=>message(row)),...records[1].map(row=>({id:'notice:'+row.id,conversationId:'support',
-      direction:'system',kind:'notification',channel:'IN_APP',body:noticeBody(row),attachments:[],createdAt:row.createdAt,
-      readAt:row.readAt,deliveredAt:null,status:row.readAt?'read':'sent'}))]
-      .sort((a,b)=>b.createdAt.getTime()-a.createdAt.getTime()||b.id.localeCompare(a.id)).slice(0,take).reverse();
+    return chronological([...records[0].map(row=>message(row)),...records[1].map(row=>systemMessage(row,'support'))],take);
   }
   private observed(value:unknown){
     if(!Array.isArray(value)||value.length>300||value.some(id=>typeof id!=='string'||id.length>160))throw new BadRequestException('Некорректный список сообщений');
@@ -174,10 +173,13 @@ export class PlatformSupportService{
     });
   }
   async adminMessages(id:string,limit:unknown,q:unknown){
-    await this.adminThread(id);
-    const query=searchOf(q),rows=await this.prisma.platformSupportMessage.findMany({where:{threadId:id,...(query?{body:{contains:query,mode:'insensitive' as const}}:{})},
-      orderBy:[{createdAt:'desc'},{id:'desc'}],take:limitOf(limit)});
-    return rows.reverse().map(row=>message(row,true));
+    const thread=await this.adminThread(id),query=searchOf(q),take=limitOf(limit);
+    const membership=thread.membership,where=membership?this.noticeWhere({membershipId:membership.id,tenantId:membership.tenantId,platformAccountId:membership.platformAccountId}):null;
+    const [rows,notices]=await Promise.all([
+      this.prisma.platformSupportMessage.findMany({where:{threadId:id,...(query?{body:{contains:query,mode:'insensitive' as const}}:{})},orderBy:[{createdAt:'desc'},{id:'desc'}],take}),
+      where?this.prisma.platformNotice.findMany({where:{...where,...(query?{OR:[{title:{contains:query,mode:'insensitive' as const}},{body:{contains:query,mode:'insensitive' as const}}]}:{})},orderBy:[{createdAt:'desc'},{id:'desc'}],take}):[],
+    ]);
+    return chronological([...rows.map(row=>message(row,true)),...notices.map(row=>systemMessage(row,id))],take);
   }
   async adminRead(id:string,value:unknown){
     await this.adminThread(id);
