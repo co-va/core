@@ -11,11 +11,11 @@ jobs:
     timeout-minutes: 18
     env:
       CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: 4193c14c48f116ec9870ed5b7f78e0686683ed80
+      PROFESSIONAL_CANDIDATE_SHA: e58ebf41fa5305761e1b693a2d9c0e7a8f95d7e8
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8cdcfebe1f3896f6cfebef01edf1e9697066a7d9
+          ref: 196b4332695757d8b89bf9cbab91d9c0a736fe58
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -84,7 +84,7 @@ jobs:
             tests/inventory-counterparty-runtime.test.mjs
 
       - name: Verify the Professional formation screen in an isolated browser
-        if: github.ref_name == 'candidate/same-order-line-stages'
+        if: always() && steps.paired-build.outcome == 'success'
         shell: bash
         run: |
           set -euo pipefail
