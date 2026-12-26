@@ -1,4 +1,4 @@
-name: Verify expense preview assets
+name: Verify Professional email confirmation preview assets
 on:
   push:
     branches: [verify/expense-preview-20261226]
@@ -12,21 +12,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: co-va/professional
-          ref: 96a7d738a5317eca102e2964883dda4eab3610c6
-      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && node scripts/build-web.mjs
-      - name: Compare exact compiled production
+          ref: de349e7c6458cfd5fa9a3c244a7454af8c1b95f1
+      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && PROFESSIONAL_PREVIEW_BUILD=1 node scripts/build-web.mjs
+      - name: Compare exact compiled Preview
         run: |
           node --input-type=module <<'JS'
           import {readFile,readdir} from 'node:fs/promises';
-          const base='https://prof.va-tools.ru';
+          const base='https://professional-volokovykh.msk1.amvera.dev';
           async function get(path){const r=await fetch(base+'/'+path,{headers:{'Cache-Control':'no-cache'},signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error(r.status+' '+path);return Buffer.from(await r.arrayBuffer());}
           async function list(dir){const out=[];for(const e of await readdir('dist/'+dir,{withFileTypes:true})){const p=dir+'/'+e.name;if(e.isDirectory())out.push(...await list(p));else out.push(p);}return out;}
           const entry=await readFile('dist/index.html');
           let ready=false;
           for(let i=0;i<60;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,3000));}
-          if(!ready)throw Error('Production index not verified');
+          if(!ready)throw Error('Preview index not verified');
           const all=['index.html','service-worker.js',...await list('assets')];let cursor=0,bad=[];
           await Promise.all(Array.from({length:8},async()=>{while(cursor<all.length){const p=all[cursor++];let ok=false,last='';for(let j=0;j<8;j++){try{ok=(await readFile('dist/'+p)).equals(await get(p));if(ok)break;last='content mismatch';}catch(e){last=e.message;}await new Promise(r=>setTimeout(r,1500));}if(!ok)bad.push(p+': '+last);}}));
           console.log((all.length-bad.length)+'/'+all.length+' exact assets',bad);
-          if(bad.length)throw Error('Production mismatch');
+          if(bad.length)throw Error('Preview mismatch');
           JS
