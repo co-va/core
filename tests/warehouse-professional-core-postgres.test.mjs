@@ -421,6 +421,19 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     await call('POST','/stocktake/reconcile',{});
     assert.equal((await observed()).balance,9);
     console.log('PASS actual Core HTTP + database: stocktake checkpoints, backdated consumption/receipts, zero difference, lots and live reconciliation');
+    const checkpointOffer=(await call('POST','/items/audit-checkpoint/offers',{supplier:'Поставка',actualPrice:5,unitsPerOffer:1})).items.find(row=>row.itemId==='audit-checkpoint').supplierOffers[0];
+    await call('POST','/orders',{lines:[{itemId:'audit-checkpoint',packages:1,offerId:checkpointOffer.offerId}]});
+    const oldOrder=await db.inventoryPurchaseOrder.findFirst({where:{tenantId,lines:{some:{itemId:'audit-checkpoint'}}},include:{lines:true}});
+    const oldOrderPath='/orders/'+oldOrder.orderId;
+    await call('POST',oldOrderPath+'/counterparty',{counterpartyId:party});
+    await call('POST',oldOrderPath+'/pay',{walletId:'isolated-wallet',walletName:'Только тестовая проводка',paidAt:'2026-12-23T12:00:00Z'});
+    await call('POST',oldOrderPath+'/receive',{receivedAt:'2026-12-23T13:00:00Z',allocations:[{lineId:oldOrder.lines[0].id,itemId:'audit-checkpoint',storageLocationId:'primary',packages:1}]});
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);assert.equal(measured.stocktakeTotals.shortage,1);
+    const receivedOld=await db.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId:oldOrder.orderId}}});
+    await call('POST',oldOrderPath+'/cancel-payment',{receiptMovementId:receivedOld.receiptMovementId,financeOperationId:receivedOld.financeOperationId});
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);assert.equal(measured.stocktakeTotals.shortage,0);
+    console.log('PASS actual historical purchase receipt and its cancellation reconcile prior discrepancy without changing current stock');
+
 
     for(const expected of ['stock-card','stock-ranks','stock-supplier-offer','purchase-order-change','lines','supplier','pay','receipt',
         'return','lot-rebuild','warehouse-timeline','stock-targets','storage-location','transfer','inventory-criteria',
