@@ -156,7 +156,9 @@ test('verified password recovery sends one usable subject ticket and preserves a
       ...(method==='POST'?{body:JSON.stringify({email:'attacker@example.invalid',accountId:account.id})}:{})
     });
     const before=attempted.length;
-    assert.deepEqual(await (await professional('legacy-client')).json(),{state:'pending'});
+    assert.deepEqual(await (await professional('legacy-client')).json(),{state:'pending',email:unverified.email});
+    const statusList=async()=>await (await fetch(base+prefix+'email-verification',{headers:{Authorization:'Bearer '+profToken}})).json();
+    assert.deepEqual(await statusList(),{statuses:[{personKey:'legacy-client',state:'pending'}]});
     assert.deepEqual(await (await professional('unrelated-client')).json(),{state:'unavailable'});
     assert.deepEqual(await (await professional('ambiguous-client')).json(),{state:'unavailable'});
     assert.equal((await professional('legacy-client','POST',foreignToken)).status,403);
@@ -174,6 +176,7 @@ test('verified password recovery sends one usable subject ticket and preserves a
     assert.equal(attempted.length,before+1);
     await verification.confirmAccount(mail.token);
     assert.deepEqual(await (await professional('legacy-client')).json(),{state:'confirmed'});
+    assert.deepEqual(await statusList(),{statuses:[{personKey:'legacy-client',state:'confirmed'}]});
     assert.deepEqual(await (await professional('legacy-client','POST')).json(),{accepted:true,alreadyVerified:true});
     assert.equal(attempted.length,before+1);
     await accepted('ACCOUNT',unverified.email);
