@@ -1,32 +1,44 @@
-name: Verify Professional email confirmation preview assets
+name: Verify email recovery production
 on:
   push:
     branches: [verify/expense-preview-20261226]
 permissions:
   contents: read
 jobs:
-  preview:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: |
+          for i in $(seq 1 60); do
+            code=$(curl -sS --connect-timeout 5 --max-time 10 -o /tmp/core.body -w '%{http_code}' https://api.va-tools.ru/online-booking/owner/people/email-verification || true)
+            if [ "$code" = 401 ] && curl -fsS --max-time 10 https://api.va-tools.ru/health; then echo 'PASS exact new route unauthenticated 401; healthy'; exit 0; fi
+            echo "Route status: $code"
+            sleep 3
+          done
+          exit 1
+  professional:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
           repository: co-va/professional
-          ref: a84fdd4f3d652524350afad6887fa871e33be866
-      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && PROFESSIONAL_PREVIEW_BUILD=1 node scripts/build-web.mjs
-      - name: Compare exact compiled Preview
+          ref: 2e34ca1dd6a00df94052e30e79c74d44f996def6
+      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && node scripts/build-web.mjs
+      - name: Compare exact compiled production
         run: |
           node --input-type=module <<'JS'
           import {readFile,readdir} from 'node:fs/promises';
-          const base='https://professional-volokovykh.msk1.amvera.dev';
+          const base='https://prof.va-tools.ru';
           async function get(path){const r=await fetch(base+'/'+path,{headers:{'Cache-Control':'no-cache'},signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error(r.status+' '+path);return Buffer.from(await r.arrayBuffer());}
           async function list(dir){const out=[];for(const e of await readdir('dist/'+dir,{withFileTypes:true})){const p=dir+'/'+e.name;if(e.isDirectory())out.push(...await list(p));else out.push(p);}return out;}
           const entry=await readFile('dist/index.html');
           let ready=false;
           for(let i=0;i<60;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,3000));}
-          if(!ready)throw Error('Preview index not verified');
+          if(!ready)throw Error('Production index not verified');
           const all=['index.html','service-worker.js',...await list('assets')];let cursor=0,bad=[];
           await Promise.all(Array.from({length:8},async()=>{while(cursor<all.length){const p=all[cursor++];let ok=false,last='';for(let j=0;j<8;j++){try{ok=(await readFile('dist/'+p)).equals(await get(p));if(ok)break;last='content mismatch';}catch(e){last=e.message;}await new Promise(r=>setTimeout(r,1500));}if(!ok)bad.push(p+': '+last);}}));
           console.log((all.length-bad.length)+'/'+all.length+' exact assets',bad);
-          if(bad.length)throw Error('Preview mismatch');
+          if(bad.length)throw Error('Production mismatch');
           JS
