@@ -207,7 +207,7 @@ export class InventoryService {
     return this.listClassificationGroups(tenantId);
   }
 
-  async snapshot(tenantId: string) {
+  async snapshot(tenantId: string, acknowledgedMovementIds:string[] = []) {
     // Serve confirmed facts consistently. New bulk changes that are still
     // queued are not shown as if the old rate had already been recalculated.
     const [priceSnapshot, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements, stocktakeTotals] = await Promise.all([
@@ -256,6 +256,10 @@ export class InventoryService {
     ]);
 
 
+    // A just-written old document may fall outside the recent history window.
+    // Return its exact acknowledgement without limiting historical posting.
+    const missingAcknowledgements=acknowledgedMovementIds.filter(id=>!movements.some(movement=>movement.movementId===id));
+    if(missingAcknowledgements.length)movements.push(...await this.prisma.inventoryMovement.findMany({where:{tenantId,movementId:{in:missingAcknowledgements}}}));
     const [items, pendingPrices] = priceSnapshot;
     const pending = new Set(pendingPrices.map(row=>row.inventoryItemId));
 
@@ -2694,19 +2698,19 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
   async createMovement(tenantId: string, body: unknown) {
-    await this.prisma.$transaction(async (tx: Tx) => {
-      await this.createMovementInTx(tx, tenantId, objectValue(body));
-    }, { timeout: 30000 });
-    return this.snapshot(tenantId);
+    const movement=await this.prisma.$transaction(async (tx: Tx) => this.createMovementInTx(tx, tenantId, objectValue(body)), { timeout: 30000 });
+    return this.snapshot(tenantId,[movement.movementId]);
   }
 
   async createMovements(tenantId: string, bodies: unknown[]) {
     const sources = (Array.isArray(bodies) ? bodies : []).map(objectValue);
     if (!sources.length) return this.snapshot(tenantId);
-    await this.prisma.$transaction(async (tx: Tx) => {
-      for (const source of sources) await this.createMovementInTx(tx, tenantId, source);
+    const ids=await this.prisma.$transaction(async (tx: Tx) => {
+      const created:string[]=[];
+      for (const source of sources)created.push((await this.createMovementInTx(tx, tenantId, source)).movementId);
+      return created;
     }, { timeout: 30000 });
-    return this.snapshot(tenantId);
+    return this.snapshot(tenantId,ids);
   }
 
   private async correctionDocument(tx: Tx, tenantId: string, movementId: string): Promise<AnyRecord | null> {

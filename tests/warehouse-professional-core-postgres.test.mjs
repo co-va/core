@@ -416,8 +416,8 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     measured=await observed();assert.equal(measured.stocktakeTotals.observations,2);
     await move('CONSUMPTION','2026-12-26T11:00:00Z',1);
     measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);
-    const historical=await db.inventoryMovementLine.findMany({where:{tenantId,inventoryItemId:auditItem.id,movement:{kind:'ADJUSTMENT'}},include:{movement:true}});
-    assert.deepEqual(historical.sort((a,b)=>a.movement.occurredAt-b.movement.occurredAt).map(row=>[Number(row.actualQuantity),Number(row.expectedQuantity),Number(row.quantity)]),[[10,10,0],[9,8,1]]);
+    const auditHistory=await db.inventoryMovementLine.findMany({where:{tenantId,inventoryItemId:auditItem.id,movement:{kind:'ADJUSTMENT'}},include:{movement:true}});
+    assert.deepEqual(auditHistory.sort((a,b)=>a.movement.occurredAt-b.movement.occurredAt).map(row=>[Number(row.actualQuantity),Number(row.expectedQuantity),Number(row.quantity)]),[[10,10,0],[9,8,1]]);
     await call('POST','/stocktake/reconcile',{});
     assert.equal((await observed()).balance,9);
     console.log('PASS actual Core HTTP + database: stocktake checkpoints, backdated consumption/receipts, zero difference, lots and live reconciliation');
