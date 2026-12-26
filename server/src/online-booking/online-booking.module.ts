@@ -27,6 +27,7 @@ import { AccountCalendarGoogleAdapter } from './account-calendar-google.adapter'
 import { AccountCalendarService } from './account-calendar.service';
 import { AccountCalendarYandexAdapter } from './account-calendar-yandex.adapter';
 import { AccountDepositController } from './account-deposit.controller';
+import { ProfessionalAccountEmailVerificationController } from './professional-account-email-verification.controller';
 import { AccountEmailVerificationController } from './account-email-verification.controller';
 import { AccountEventController } from './account-event.controller';
 import { AccountNoteController } from './account-note.controller';
@@ -44,7 +45,7 @@ import { SaasAccessModule } from '../saas-access/saas-access.module';
 
 @Module({
   imports: [AuthModule, HistoryModule, BusinessStateModule, CommunicationModule, DocumentRegistryModule, EmailVerificationModule, EventModule, NoteModule, TenantDocumentArchiveModule, NotificationModule, ProfileModule, TimeModule, RecordModule, ProcedureModule, FinanceModule, LoyaltyModule, SaasAccessModule],
-  controllers: [AccountRuntimeController, OnlineBookingController, BookingFlowController, AccountBookingTargetsController, AccountCalendarController, AccountEmailVerificationController, AccountEventController, AccountNoteController, BookingConsentController, AccountSettingsController, AccountDepositController, AccountPersonalAccountController, AccountPushController],
+  controllers: [AccountRuntimeController, OnlineBookingController, BookingFlowController, AccountBookingTargetsController, AccountCalendarController, AccountEmailVerificationController, ProfessionalAccountEmailVerificationController, AccountEventController, AccountNoteController, BookingConsentController, AccountSettingsController, AccountDepositController, AccountPersonalAccountController, AccountPushController],
   providers: [OnlineBookingService, BookingFlowService, AccountRecordService, AccountContactRecordService, AccountCalendarService, AccountCalendarGoogleAdapter, AccountCalendarYandexAdapter, AccountGuard, CanonicalAccountGuard, BookingPdnConsentGuard, PersonIdentityService, PrismaService],
 })
 export class OnlineBookingModule {}
