@@ -12,6 +12,12 @@ test('verified password recovery sends one usable subject ticket and preserves a
   const PrismaService=service('prisma.service','PrismaService');
   const PasswordResetService=service('password-reset/password-reset.service','PasswordResetService');
   const PasswordResetController=service('password-reset/password-reset.controller','PasswordResetController');
+  const EmailVerificationService=service('email-verification/email-verification.service','EmailVerificationService');
+  const ProfessionalVerificationController=service('online-booking/professional-account-email-verification.controller','ProfessionalAccountEmailVerificationController');
+  const JwtAuthGuard=service('auth/jwt-auth.guard','JwtAuthGuard');
+  const SaasAccessService=service('saas-access/saas-access.service','SaasAccessService');
+  const {JwtService}=req('@nestjs/jwt');
+  const jwt=new JwtService({secret:'isolated-password-recovery'});
   const TransactionalEmailService=service('transactional-email/transactional-email.service','TransactionalEmailService');
   const {Module,ServiceUnavailableException,BadGatewayException}=req('@nestjs/common'),{NestFactory}=req('@nestjs/core');
   const {compare,hash}=req('bcryptjs');
@@ -30,7 +36,12 @@ test('verified password recovery sends one usable subject ticket and preserves a
   }};
   const resets=new PasswordResetService(db,fake);
   class FixtureApp {}
-  Module({controllers:[PasswordResetController],providers:[{provide:PasswordResetService,useValue:resets}]})(FixtureApp);
+  const verification=new EmailVerificationService(db,fake);
+  Module({controllers:[PasswordResetController,ProfessionalVerificationController],providers:[
+    {provide:PasswordResetService,useValue:resets},{provide:EmailVerificationService,useValue:verification},
+    {provide:JwtService,useValue:jwt},{provide:PrismaService,useValue:db},JwtAuthGuard,
+    {provide:SaasAccessService,useValue:new SaasAccessService(db)},
+  ]})(FixtureApp);
   const api=await NestFactory.create(FixtureApp,{logger:false,abortOnError:false});
   const accounts=[],platforms=[],tenants=[];
   const oldProvider=process.env.TRANSACTIONAL_EMAIL_PROVIDER,oldOrigin=process.env.FRONTEND_ORIGIN,oldAccountUrl=process.env.ACCOUNT_APP_URL;
@@ -59,6 +70,12 @@ test('verified password recovery sends one usable subject ticket and preserves a
     await db.$executeRaw`UPDATE "PlatformAccount" SET "emailVerifiedAt"=CURRENT_TIMESTAMP WHERE "id"=${platform.id}`;
     const tenant=await db.tenant.create({data:{name:'Isolated password reset'}});
     tenants.push(tenant.id);
+    await db.membership.create({data:{tenantId:tenant.id,platformAccountId:platform.id,role:'OWNER'}});
+    await db.tenantAccess.upsert({where:{tenantId:tenant.id},update:{commercialMode:'LIVE',status:'ACTIVE'},create:{tenantId:tenant.id,commercialMode:'LIVE',status:'ACTIVE'}});
+    await db.accountTenantLink.create({data:{tenantId:tenant.id,accountId:unverified.id}});
+    await db.person.create({data:{tenantId:tenant.id,key:'legacy-client',data:{accounts:[unverified.id],emails:[unverified.email]}}});
+    await db.person.create({data:{tenantId:tenant.id,key:'unrelated-client',data:{accounts:[account.id],emails:[account.email]}}});
+    await db.person.create({data:{tenantId:tenant.id,key:'ambiguous-client',data:{accounts:[account.id,unverified.id]}}});
     const profPhone=makePhone();
     await db.profile.create({data:{tenantId:tenant.id,platformAccountId:platform.id,name:'Fixture professional',
       phone:profPhone,phones:[profPhone],emails:[],telegrams:[],customProfessions:[]}});
@@ -129,6 +146,47 @@ test('verified password recovery sends one usable subject ticket and preserves a
         assert.equal((await confirm(kind,newest.token,'newer-link-password')).status,201);
       }finally{mode='success';resolveRelease();await older;}
     }
+    // The existing Professional client card can now send the original confirmation,
+    // never a password or a link to a replacement address controlled by Professional.
+    const prefix='/online-booking/owner/people/';
+    const profToken=await jwt.signAsync({sub:platform.id,tenantId:tenant.id,role:'OWNER'});
+    const foreignToken=await jwt.signAsync({sub:'unrelated-owner',tenantId:tenant.id,role:'OWNER'});
+    const professional=(person,method='GET',token=profToken)=>fetch(base+prefix+person+'/email-verification'+(method==='POST'?'/request':''),{
+      method,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      ...(method==='POST'?{body:JSON.stringify({email:'attacker@example.invalid',accountId:account.id})}:{})
+    });
+    const before=attempted.length;
+    assert.deepEqual(await (await professional('legacy-client')).json(),{state:'pending',email:unverified.email});
+    const statusList=async()=>await (await fetch(base+prefix+'email-verification',{headers:{Authorization:'Bearer '+profToken}})).json();
+    assert.deepEqual(await statusList(),{statuses:[{personKey:'legacy-client',state:'pending'}]});
+    assert.deepEqual(await (await professional('unrelated-client')).json(),{state:'unavailable'});
+    assert.deepEqual(await (await professional('ambiguous-client')).json(),{state:'unavailable'});
+    assert.equal((await professional('legacy-client','POST',foreignToken)).status,403);
+    assert.equal((await professional('unrelated-client','POST')).status,400);
+    assert.equal((await professional('ambiguous-client','POST')).status,400);
+    assert.equal(attempted.length,before);
+    const sent=await professional('legacy-client','POST');
+    assert.equal(sent.status,201);assert.deepEqual(await sent.json(),{accepted:true,sent:true,throttled:false});
+    assert.equal(attempted.length,before+1);
+    const mail=attempted.at(-1);
+    assert.equal(mail.to,unverified.email);assert.equal(mail.kind,'account');assert.equal(mail.path,'/verify-email.html');
+    assert.equal(await compare('original-password',(await db.account.findUnique({where:{id:unverified.id}})).passwordHash),true);
+    const repeated=await professional('legacy-client','POST');
+    assert.deepEqual(await repeated.json(),{accepted:true,sent:false,throttled:true});
+    assert.equal(attempted.length,before+1);
+    await verification.confirmAccount(mail.token);
+    assert.deepEqual(await (await professional('legacy-client')).json(),{state:'confirmed'});
+    assert.deepEqual(await statusList(),{statuses:[{personKey:'legacy-client',state:'confirmed'}]});
+    assert.deepEqual(await (await professional('legacy-client','POST')).json(),{accepted:true,alreadyVerified:true});
+    assert.equal(attempted.length,before+1);
+    await accepted('ACCOUNT',unverified.email);
+    const restore=attempted.at(-1);
+    assert.equal(restore.to,unverified.email);assert.equal(restore.path,'/reset-password.html');
+    assert.equal((await confirm('ACCOUNT',restore.token,'legacy-new-password')).status,201);
+    assert.equal(await compare('legacy-new-password',(await db.account.findUnique({where:{id:unverified.id}})).passwordHash),true);
+    assert.ok(await db.person.findUnique({where:{tenantId_key:{tenantId:tenant.id,key:'legacy-client'}}}));
+    assert.ok(await db.accountTenantLink.findUnique({where:{accountId_tenantId:{tenantId:tenant.id,accountId:unverified.id}}}));
+    console.log('PASS: Professional sends original address only; current relationship and membership; recipient confirmation unlocks existing account reset, no new account');
     console.log('PASS: authenticated recovery target verified, one active ticket across concurrent requests, one consume, wrong-kind/expired/replay rejection, definite prior-link restore, uncertain/newer preserved');
   } finally {
     if(oldProvider===undefined)delete process.env.TRANSACTIONAL_EMAIL_PROVIDER;else process.env.TRANSACTIONAL_EMAIL_PROVIDER=oldProvider;
