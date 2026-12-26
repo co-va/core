@@ -26,7 +26,7 @@ jobs:
           for(let i=0;i<24;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,3000));}
           if(!ready)throw Error('Live Preview index not verified');
           const all=['index.html','service-worker.js',...await list('assets')];let cursor=0,bad=[];
-          await Promise.all(Array.from({length:8},async()=>{while(cursor<all.length){const p=all[cursor++];try{if(!(await readFile('dist/'+p)).equals(await get(p)))bad.push(p);}catch(e){bad.push(p+': '+e.message);}}}));
+          await Promise.all(Array.from({length:3},async()=>{while(cursor<all.length){const p=all[cursor++];let ok=false,last='';for(let j=0;j<8;j++){try{ok=(await readFile('dist/'+p)).equals(await get(p));if(ok)break;last='content mismatch';}catch(e){last=e.message;}await new Promise(r=>setTimeout(r,1500));}if(!ok)bad.push(p+': '+last);}}));
           console.log((all.length-bad.length)+'/'+all.length+' exact assets',bad);
           if(bad.length)throw Error('Preview mismatch');
           JS
