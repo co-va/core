@@ -1,0 +1,88 @@
+name: Verify released User and Professional assets
+on:
+  push:
+    branches: ['verify/frontend-chat-release-20261226-1113']
+permissions:
+  contents: read
+jobs:
+  verify-live:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: co-va/user
+            ref: 67d3eeddd9fb43888cf96e0c73b6d12bf6290502
+            base: https://user.va-tools.ru
+          - repo: co-va/professional
+            ref: af1e2b2f04ebd82fe497dec5c5e1d765031f1a37
+            base: https://prof.va-tools.ru
+    name: Verify ${{ matrix.repo }} production
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Generate exact main production artifact
+        run: |
+          npm install --no-save --no-package-lock esbuild@0.25.12
+          node scripts/build-web.mjs
+      - name: Wait for exact live entry and verify compiled assets
+        env:
+          LIVE_BASE: ${{ matrix.base }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { readFile,readdir } from 'node:fs/promises';
+          const base=process.env.LIVE_BASE;
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          const get=async path=>{
+            const url=base+(path==='index.html'?'/':'/'+path);
+            const response=await fetch(url,{headers:{'Cache-Control':'no-cache','Pragma':'no-cache'},signal:AbortSignal.timeout(15000)});
+            if(!response.ok)throw Error('HTTP '+response.status);
+            return Buffer.from(await response.arrayBuffer());
+          };
+          const entry=await readFile('dist/index.html');
+          let ready=false;
+          for(let attempt=1;attempt<=48;attempt++){
+            try{
+              const actual=await get('index.html');
+              ready=actual.equals(entry);
+              console.log('Attempt '+attempt+': exact entry='+ready);
+              if(ready)break;
+            }catch(e){console.log('Attempt '+attempt+': '+e.message);}
+            await sleep(10000);
+          }
+          if(!ready)throw Error('Production entry not yet deployed');
+          async function list(dir){
+            const files=[];
+            for(const item of await readdir('dist/'+dir,{withFileTypes:true})){
+              const path=dir+'/'+item.name;
+              if(item.isDirectory())files.push(...await list(path));
+              else if(item.isFile())files.push(path);
+            }
+            return files;
+          }
+          const all=['index.html','service-worker.js',...await list('assets')];
+          const wanted=new Map(await Promise.all(all.map(async path=>[path,await readFile('dist/'+path)])));
+          let pending=all;
+          for(let attempt=1;attempt<=4;attempt++){
+            let i=0;const bad=[];
+            await Promise.all(Array.from({length:8},async()=>{
+              while(i<pending.length){
+                const path=pending[i++];
+                try{if(!(await get(path)).equals(wanted.get(path)))throw Error('different bytes');}
+                catch(e){bad.push(path);console.log(path+': '+e.message);}
+              }
+            }));
+            console.log('Pass '+attempt+': '+(all.length-bad.length)+'/'+all.length+' exact assets');
+            if(!bad.length){console.log('PASS production '+base+': '+all.length+'/'+all.length+' exact assets');process.exit(0);}
+            pending=bad;await sleep(25000);
+          }
+          throw Error('Production assets mismatch');
+          JS
