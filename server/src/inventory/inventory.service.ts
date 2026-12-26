@@ -3032,13 +3032,15 @@ export class InventoryService {
     for(const id of wanted)await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId} AND id=${id} FOR UPDATE`;
     for(let offset=0;offset<wanted.length;offset+=40){
       const batch=wanted.slice(offset,offset+40);
-      const [items,rows]=await Promise.all([
+      const [items,rows,lotTotals]=await Promise.all([
         tx.inventoryItem.findMany({where:{tenantId,id:{in:batch}},select:{id:true,containerCount:true}}),
         tx.inventoryMovementLine.findMany({where:{tenantId,inventoryItemId:{in:batch}},
           select:{id:true,inventoryItemId:true,position:true,direction:true,quantity:true,storageLocationId:true,
             costKnown:true,unitCost:true,amount:true,expectedQuantity:true,actualQuantity:true,expectedContainerCount:true,actualContainerCount:true,containerDelta:true,
             movement:{select:{id:true,kind:true,sourceType:true,occurredAt:true,createdAt:true}}}}),
+        tx.inventoryLot.groupBy({by:['inventoryItemId'],where:{tenantId,inventoryItemId:{in:batch}},_sum:{quantityRemaining:true}}),
       ]);
+      const quantitiesByItem=new Map<string,number>(lotTotals.map((row:AnyRecord)=>[row.inventoryItemId,Number(row._sum?.quantityRemaining)||0]));
       const facts=rows.map((row:AnyRecord)=>({...row,quantity:Number(row.quantity),
         expectedQuantity:row.expectedQuantity==null?null:Number(row.expectedQuantity),
         actualQuantity:row.actualQuantity==null?null:Number(row.actualQuantity)}));
@@ -3063,8 +3065,8 @@ export class InventoryService {
         const quantityChanged=original.direction!==row.direction||Math.abs(original.quantity-row.quantity)>EPSILON;
         if(!quantityChanged&&original.expectedQuantity===row.expectedQuantity&&
           original.expectedContainerCount===row.expectedContainerCount&&original.containerDelta===row.containerDelta)continue;
-        changed.add(row.itemId);
         if(quantityChanged){
+          changed.add(row.itemId);
           // An inbound adjustment owns exactly one synthetic lot. Remove
           // only allocations from that lot, never the actual purchase lot.
           const links=original.direction==='IN'&&original.quantity>0?await tx.inventoryMovementAllocation.findMany({
@@ -3097,14 +3099,18 @@ export class InventoryService {
             ...(quantityChanged?{costKnown:false,unitCost:0,amount:0}:{})}});
       }
       for(const row of plan.summaries){
-        if(!batch.includes(row.itemId)||summaries.has(row.itemId)||
+        if(!batch.includes(row.itemId)||summaries.has(row.itemId)||!Number.isFinite(row.balance)||
           (Object.hasOwn(row,'containerCount')&&row.containerCount!==null&&(!Number.isSafeInteger(row.containerCount)||row.containerCount<0||row.containerCount>2147483647)))
           throw new BadRequestException('Некорректный итог сверки склада.');
         summaries.add(row.itemId);
         if(Object.hasOwn(row,'containerCount')&&items.find((item:AnyRecord)=>item.id===row.itemId)?.containerCount!==row.containerCount){
           await tx.inventoryItem.updateMany({where:{tenantId,id:row.itemId},data:{containerCount:row.containerCount}});
-          changed.add(row.itemId);
         }
+        // A zero-difference observation is still authoritative. Existing
+        // unallocated earlier expenses can leave excess lots although ledger
+        // quantity matches. Rebuild only these mismatches (not 500 unchanged
+        // count rows), leaving physical container-only edits independent.
+        if(Math.abs((quantitiesByItem.get(row.itemId)||0)-Math.max(0,row.balance))>EPSILON)changed.add(row.itemId);
       }
       if(summaries.size!==new Set([...countedRows.values()].map(row=>row.inventoryItemId)).size)
         throw new BadRequestException('Неполный итог сверки склада.');

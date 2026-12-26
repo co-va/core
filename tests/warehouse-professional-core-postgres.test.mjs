@@ -446,6 +446,17 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     tubes=await tubeStock();assert.deepEqual([tubes.balance,tubes.containerCount,tubes.stocktakeTotals.surplus,tubes.stocktakeTotals.containerDiscrepancy],[765,9,0,0]);
     assert.equal(tubes.locationContainerCounts.reduce((sum,row)=>sum+row.containers,0),9);
     console.log('PASS actual grams and physical tube count reconciled independently');
+    await call('POST','/items',{itemId:'audit-zero-lot',name:'Нулевой фактический остаток',manufacturer:'Тест',unit:'шт.'});
+    const zeroMove=(kind,occurredAt,quantity,extra={})=>call('POST','/movements',{kind,occurredAt,lines:[{itemId:'audit-zero-lot',quantity,...extra}],...(kind==='ADJUSTMENT'?{sourceType:'inventory-count'}:{})});
+    await zeroMove('CONSUMPTION','2026-12-23T09:00:00Z',2);
+    await zeroMove('RECEIPT','2026-12-24T09:00:00Z',2,{unitCost:5});
+    await zeroMove('ADJUSTMENT','2026-12-25T09:00:00Z',0,{expectedQuantity:0,actualQuantity:0});
+    const emptyFact=(await call('GET','')).items.find(row=>row.itemId==='audit-zero-lot');
+    assert.equal(emptyFact.balance,0);assert.equal(emptyFact.stocktakeTotals.observations,1);
+    const zeroItem=await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'audit-zero-lot'}}});
+    assert.equal((await db.inventoryLot.findMany({where:{tenantId,inventoryItemId:zeroItem.id}})).reduce((n,row)=>n+Number(row.quantityRemaining),0),0);
+    console.log('PASS matching zero count also reconciles unallocated earlier expense lots');
+
 
 
 
