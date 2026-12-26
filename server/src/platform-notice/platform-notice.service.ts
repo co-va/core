@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
+import { SUPPORT_NOTICE_TYPES, supportUnreadForProfessional } from '../platform-support/support-scope';
 import { ProfessionalPushService } from '../push/professional-push.service';
 
 function json(value: unknown): Prisma.InputJsonValue {
@@ -19,13 +20,21 @@ export class PlatformNoticeService {
     private readonly push: ProfessionalPushService,
   ) {}
 
-  private async unreadCount(platformAccountId: string, tenantId: string) {
+  private async unreadCount(platformAccountId: string, tenantId: string, includeChat = false) {
     const rows = await this.prisma.$queryRaw<Array<{ count: bigint | number | string }>>`
-      SELECT COUNT(*)::int AS "count"
-      FROM "PlatformNotice"
-      WHERE "platformAccountId" = ${platformAccountId}
-        AND (${tenantId} = '' OR "tenantId" = ${tenantId})
-        AND "readAt" IS NULL
+      SELECT (
+        (SELECT COUNT(*) FROM "PlatformNotice" WHERE "platformAccountId" = ${platformAccountId}
+          AND (${tenantId} = '' OR "tenantId" = ${tenantId}) AND "readAt" IS NULL)
+        + CASE WHEN ${includeChat} THEN (
+          SELECT COUNT(*) FROM "CommunicationMessage" m JOIN "MessengerConversation" c
+            ON c.id=m."conversationId" AND c."tenantId"=m."tenantId"
+          WHERE m."tenantId"=${tenantId} AND m."direction"='inbound' AND m."purpose"='DIRECT'
+            AND m."channel" IN ('IN_APP','PUSH') AND m."readAt" IS NULL AND m."deletedAt" IS NULL
+            AND m."failedAt" IS NULL AND m."status"<>'failed'
+            AND (c."type"<>'DIRECT' OR (c."accountId" IS NOT NULL AND c."recipientResolved"
+              AND m."accountId"=c."accountId" AND m."recipientResolved"))
+        ) + ${supportUnreadForProfessional(platformAccountId,tenantId)} ELSE 0 END
+      )::int AS "count"
     `;
     const count = Number(rows[0]?.count || 0);
     return Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 0;
@@ -83,10 +92,10 @@ export class PlatformNoticeService {
         type: input.type,
         title: input.title,
         body: input.body || '',
-        metadata: json({ url: '/', ...sourceMetadata }),
+        metadata: json({ url: SUPPORT_NOTICE_TYPES.includes(input.type) ? '/?support=1' : '/', ...sourceMetadata }),
       },
     });
-    const badgeCount = await this.unreadCount(membership.platformAccountId, tenantId);
+    const badgeCount = await this.unreadCount(membership.platformAccountId, tenantId, true);
     await this.push.send(membership.platformAccountId, {
       id: notice.id,
       title: notice.title,
@@ -96,6 +105,10 @@ export class PlatformNoticeService {
       url: text((notice.metadata as Record<string, unknown> | null)?.url) || '/',
     }).catch(() => ({ sent: 0, failed: 0 }));
     return notice;
+  }
+
+  async pushToSupportProfessional(platformAccountId:string,tenantId:string,input:{id:string;title:string;body?:string;type:string;url?:string}) {
+    return this.push.send(platformAccountId,{...input,badgeCount:await this.unreadCount(platformAccountId,tenantId,true)});
   }
 
   async pushToTenantOwner(
@@ -116,7 +129,7 @@ export class PlatformNoticeService {
       title: input.title,
       body: input.body || '',
       type: input.type,
-      badgeCount: await this.unreadCount(membership.platformAccountId, tenantId),
+      badgeCount: await this.unreadCount(membership.platformAccountId, tenantId, true),
       url: text(metadata.url) || '/',
     });
   }

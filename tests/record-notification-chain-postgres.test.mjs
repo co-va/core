@@ -53,7 +53,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
        ['online-booking/person-identity.service','PersonIdentityService']].map(([p,n])=>({provide:get(p,n),useValue:{}}))
  ]})(App);
  const api=await NestFactory.create(App,{logger:false,abortOnError:false});
- let tenant,platform;const clients=[];
+ let tenant,platform;const clients=[],readinessBefore=[],createdCapabilities=[];
  try{
   await api.listen(0,'127.0.0.1');const jwt=api.get(JwtService),base=await api.getUrl();
   tenant=await db.tenant.create({data:{name:'Record notification chain '+randomUUID()}});
@@ -83,6 +83,11 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
    const data=await response.json();assert.ok(response.ok,method+' '+path+' '+response.status+' '+JSON.stringify(data));return data;
   };
   const policy=(type,body)=>request('PUT','/notifications/routing/'+type,body);
+  await events.savePolicy(tenantId,'investment.participation',{enabled:true});
+  const visiblePolicies=await request('PUT','/notifications/routing',{enabled:false});
+  assert.ok(!visiblePolicies.some(row=>row.eventType==='investment.participation'));
+  assert.equal((await events.getPolicy(tenantId,'investment.participation')).enabled,true,'Bulk update preserves inaccessible rules');
+  await events.savePolicy(tenantId,'investment.participation',{enabled:false});
   await policy('__delivery__',{mode:'always',channels:['EMAIL']});
   for(const type of ['booking.created','booking.confirmed','booking.rescheduled','booking.cancelled','booking.deleted','finance.payment','finance.refund'])
     await policy(type,{enabled:true,delayMinutes:type==='booking.rescheduled'?2:0});
@@ -194,6 +199,22 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   // The actual existing loyalty and Personal Account controllers must publish
   // their configured events, and actual finance operations preserve distinct
   // causation when an account payment and refund are delivered.
+  // This real isolated tenant has an explicit grant to the optional tools.
+  for(const [key,readiness] of [['loyalty.deposit.access','cabinet.loyalty.deposit'],['loyalty.personal_account.access','cabinet.loyalty.personal-account']]){
+    let capability=await db.capability.findUnique({where:{key}});
+    if(!capability){capability=await db.capability.create({data:{key,groupKey:'loyalty',name:key,valueType:'BOOLEAN'}});createdCapabilities.push(capability.id);}
+    await db.tenantCapabilityOverride.create({data:{tenantId,capabilityId:capability.id,enabled:true}});
+    const prior=(await db.$queryRaw`SELECT "status","updatedAt" FROM "AdminToolReadiness" WHERE "key"=${readiness}`)[0];
+    readinessBefore.push({key:readiness,prior});
+    await db.$executeRaw`INSERT INTO "AdminToolReadiness" ("key","status","updatedAt") VALUES (${readiness},'READY',CURRENT_TIMESTAMP) ON CONFLICT ("key") DO UPDATE SET "status"='READY'`;
+  }
+  const available=await request('GET','/notifications/catalog');
+  assert.ok(available.some(event=>event.type==='loyalty.changed'));
+  assert.ok(available.some(event=>event.type==='personal-account.changed'));
+  assert.ok(!available.some(event=>event.type==='investment.participation'));
+  assert.ok(!(await request('GET','/notifications/routing')).some(event=>event.eventType==='investment.participation'));
+  const denied=await fetch(base+'/notifications/routing/investment.participation',{method:'PUT',headers:{authorization:'Bearer '+ownerToken,'Content-Type':'application/json'},body:JSON.stringify({enabled:true})});
+  assert.equal(denied.status,403);
   await policy('loyalty.changed',{enabled:true,delayMinutes:0});
   await policy('personal-account.changed',{enabled:true,delayMinutes:0});
   const programId='notify-deposit-'+randomUUID();
@@ -252,7 +273,12 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   console.log('PASS actual deposit and PA funding → distinct paid/refund service events → fake Email and Professional audit, delayed PA payment skipped on exact permanent deletion with both balances restored and foreign User untouched');
 
  }finally{
+  for(const {key,prior} of readinessBefore){
+    if(prior)await db.$executeRaw`UPDATE "AdminToolReadiness" SET "status"=${prior.status},"updatedAt"=${prior.updatedAt} WHERE "key"=${key}`;
+    else await db.$executeRaw`DELETE FROM "AdminToolReadiness" WHERE "key"=${key}`;
+  }
   if(tenant)await db.tenant.delete({where:{id:tenant.id}});
+  for(const id of createdCapabilities)await db.capability.delete({where:{id}});
   if(platform)await db.platformAccount.delete({where:{id:platform.id}});
   for(const id of clients)await db.account.delete({where:{id}});
   await api.close();await db.$disconnect();

@@ -1,3 +1,4 @@
+import { supportUnreadForAccount } from '../platform-support/support-scope';
 import {communicationCanRead} from '../communication/communication-account-owner';
 import { notificationAccountOwner } from '../notification/notification-account-owner';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
@@ -95,9 +96,12 @@ export class AccountUnreadService {
       .filter((row) => Boolean(row.tenantId))
       .sort((left, right) => left.tenantId.localeCompare(right.tenantId));
 
+    const supportRows=await this.prisma.$queryRaw<Array<{count:number}>>`SELECT ${supportUnreadForAccount(accountId)}::int AS count`;
+    const supportUnreadCount=countValue(supportRows[0]?.count);
     return {
-      total: byTenant.reduce((sum, row) => sum + row.unreadCount, 0),
+      total: byTenant.reduce((sum, row) => sum + row.unreadCount, 0)+supportUnreadCount,
       byTenant,
+      supportUnreadCount,
     };
   }
 

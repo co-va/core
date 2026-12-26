@@ -205,8 +205,21 @@ export class CommunicationController {
     @Query('uei') uei = '',
     @Query('externalThreadId') externalThreadId = '',
     @Query('limit') limit = '300',
+    @Query('q') q = '',
   ) {
     const tenantId=request.auth!.tenantId;
+    const query=String(q ?? '').trim();
+    if (query) {
+      // A non-Telegram message may have a provider thread ID (e.g. email).
+      // Prefer the actual contact identity and never fall back on ambiguous accounts.
+      const contactPhone=String(phone ?? '').trim();
+      const contactUei=String(uei ?? '').trim();
+      const identityUei=contactUei==='0000'?'':contactUei;
+      const peer=contactPhone||identityUei?'':externalThreadId;
+      const accountId=peer?'':await this.communications.resolveDirectAccount(tenantId,contactPhone,identityUei);
+      const messages=await this.history.listThread(tenantId,{phone:contactPhone,uei:identityUei,externalThreadId:peer,accountId,q:query},Number(limit));
+      return {query,messages};
+    }
     const accountId=externalThreadId?'':await this.communications.resolveDirectAccount(tenantId,phone,uei).catch(()=> '');
     return this.history.listThread(tenantId, {phone,uei,externalThreadId,accountId},Number(limit));
   }

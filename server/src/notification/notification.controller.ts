@@ -1,7 +1,9 @@
-import { Body, Controller, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Param, Post, Put, Query, Req, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { NotificationDeliveryLogService } from './notification-delivery-log.service';
+import { SaasAccessService } from '../saas-access/saas-access.service';
+import { notificationCatalogForCapabilities } from './notification-events';
 import { NotificationEventService } from './notification-event.service';
 import { ProfessionalServiceNoticeService } from './professional-service-notice.service';
 
@@ -14,11 +16,25 @@ export class NotificationController {
     private readonly notifications: NotificationEventService,
     private readonly professionalNotices: ProfessionalServiceNoticeService,
     private readonly deliveryLog: NotificationDeliveryLogService,
+    private readonly access: SaasAccessService,
   ) {}
 
+  private async allowedCatalog(tenantId: string) {
+    const access = await this.access.resolveTenantAccess(tenantId);
+    return notificationCatalogForCapabilities(access.capabilities);
+  }
+
+  private async requireConfigurableEvent(tenantId: string, eventType: string) {
+    if (eventType === '__delivery__') return;
+    if (!this.notifications.catalog().some(event => event.type === eventType))
+      throw new BadRequestException('Неизвестный тип сервисного уведомления');
+    if (!(await this.allowedCatalog(tenantId)).some(event => event.type === eventType))
+      throw new ForbiddenException('Нет доступа к настройке этого уведомления');
+  }
+
   @Get('catalog')
-  catalog() {
-    return this.notifications.catalog();
+  catalog(@Req() request: OwnerRequest) {
+    return this.allowedCatalog(request.auth!.tenantId);
   }
 
   @Get('service-notices')
@@ -37,32 +53,36 @@ export class NotificationController {
   }
 
   @Get('routing')
-  routing(@Req() request: OwnerRequest) {
-    return this.notifications.listPolicies(request.auth!.tenantId);
+  async routing(@Req() request: OwnerRequest) {
+    const tenantId = request.auth!.tenantId;
+    return this.notifications.listPolicies(tenantId, (await this.allowedCatalog(tenantId)).map(event => event.type));
   }
 
   @Put('routing')
-  setAllRouting(
+  async setAllRouting(
     @Req() request: OwnerRequest,
     @Body() body: { enabled?: unknown },
   ) {
-    return this.notifications.setAllEnabled(request.auth!.tenantId, body?.enabled);
+    const tenantId = request.auth!.tenantId;
+    return this.notifications.setAllEnabled(tenantId, body?.enabled, (await this.allowedCatalog(tenantId)).map(event => event.type));
   }
 
   @Get('routing/:eventType')
-  routingPolicy(
+  async routingPolicy(
     @Req() request: OwnerRequest,
     @Param('eventType') eventType: string,
   ) {
+    await this.requireConfigurableEvent(request.auth!.tenantId, eventType);
     return this.notifications.getPolicy(request.auth!.tenantId, eventType);
   }
 
   @Put('routing/:eventType')
-  saveRouting(
+  async saveRouting(
     @Req() request: OwnerRequest,
     @Param('eventType') eventType: string,
     @Body() body: { enabled?: unknown; mode?: unknown; channels?: unknown; titleTemplate?: unknown; bodyTemplate?: unknown; reminderMinutes?: unknown; delayMinutes?: unknown },
   ) {
+    await this.requireConfigurableEvent(request.auth!.tenantId, eventType);
     return this.notifications.savePolicy(request.auth!.tenantId, eventType, body || {});
   }
 }

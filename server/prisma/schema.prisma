@@ -107,6 +107,7 @@ model Membership {
   tenant  Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   account PlatformAccount @relation(fields: [platformAccountId], references: [id], onDelete: Cascade)
   presence TenantAccountPresence?
+  supportThread PlatformSupportThread?
 
   @@unique([tenantId, platformAccountId])
   @@index([platformAccountId])
@@ -273,6 +274,7 @@ model Account {
   requests            BookingRequest[]
   journalHiddenRecords AccountJournalHiddenRecord[]
   calendarConnections AccountCalendarConnection[]
+  supportThread PlatformSupportThread?
 
   @@index([createdViaTenantId])
 }
@@ -740,6 +742,7 @@ model PlatformAdmin {
 
   account            PlatformAccount    @relation(fields: [platformAccountId], references: [id], onDelete: Cascade)
   createdInvitations TenantInvitation[]
+  supportMessages PlatformSupportMessage[]
 }
 
 model Capability {
@@ -1524,4 +1527,39 @@ model DataTransferSession {
   createdAt  DateTime @default(now())
   cancelledAt DateTime?
   @@index([tenantId, createdAt])
+}
+
+
+// One real platform support dialogue per account or Professional membership.
+model PlatformSupportThread {
+  id           String   @id @default(cuid())
+  accountId    String?  @unique
+  membershipId String?  @unique
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  account      Account? @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  membership   Membership? @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  messages     PlatformSupportMessage[]
+  @@index([updatedAt])
+}
+
+model PlatformSupportMessage {
+  id              String   @id @default(cuid())
+  threadId        String
+  adminId         String?
+  clientMessageId String?
+  direction       String
+  channel         String   @default("IN_APP")
+  body            String   @default("")
+  attachments     Json     @default("[]")
+  status          String   @default("sent")
+  externalId      String   @default("")
+  recipientEmail  String   @default("")
+  readAt          DateTime?
+  createdAt       DateTime @default(now())
+  thread          PlatformSupportThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  admin           PlatformAdmin? @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  @@unique([threadId, direction, clientMessageId])
+  @@index([threadId, createdAt])
+  @@index([threadId, direction, channel, readAt])
 }

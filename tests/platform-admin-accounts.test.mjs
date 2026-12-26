@@ -9,9 +9,9 @@ const navigation = source.slice(source.indexOf('const ADMIN_SECTIONS = ['), sour
 assert.ok(navigation.includes("id: 'tenants'"));
 const items = runInNewContext(navigation + '\nADMIN_SECTIONS');
 const sectionIds = Array.from(items, item => item.id);
-const previousSections = ['overview', 'tenants', 'capabilities', 'tariffs', 'finance', 'document-registry'];
+const previousSections = ['overview', 'tenants', 'support', 'capabilities', 'tariffs', 'finance', 'document-registry'];
 assert.deepEqual(sectionIds, [...previousSections, 'operational-readiness'], 'Desktop navigation adds the approved development map last');
-assert.deepEqual(Array.from(items.filter(item => !item.desktopOnly), item => item.id), previousSections, 'Mobile navigation remains unchanged');
+assert.deepEqual(Array.from(items.filter(item => !item.desktopOnly), item => item.id), previousSections, 'Mobile navigation includes approved support and preserves prior sections');
 const mobileShell = source.slice(source.indexOf('function renderMobileShell()'), source.indexOf('function renderShell()'));
 assert.match(mobileShell, /const mobileSections = ADMIN_SECTIONS\.filter\(\(item\) => !item\.desktopOnly\)/);
 assert.match(mobileShell, /v2CardDeck\(mobileSections,/);

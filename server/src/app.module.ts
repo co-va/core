@@ -21,6 +21,7 @@ import { CommunicationModule } from './communication/communication.module';
 import { SaasAccessModule } from './saas-access/saas-access.module';
 import { TenantInvitationModule } from './tenant-invitation/tenant-invitation.module';
 import { SaasAdminModule } from './saas-admin/saas-admin.module';
+import {PlatformSupportModule} from './platform-support/platform-support.module';
 import { PlatformNoticeModule } from './platform-notice/platform-notice.module';
 import { PasswordResetModule } from './password-reset/password-reset.module';
 import { AccountUnreadModule } from './account-unread/account-unread.module';
@@ -49,6 +50,7 @@ import { NoteModule } from './note/note.module';
     TenantInvitationModule,
     SaasAdminModule,
     PlatformNoticeModule,
+    PlatformSupportModule,
     PasswordResetModule,
     AccountUnreadModule,
     EventModule,

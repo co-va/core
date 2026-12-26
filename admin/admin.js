@@ -7,6 +7,7 @@ import { renderAdminTools, loadTariffs, updateTariffSettings, updateTariffPublic
 import { renderTariffWorkbench } from './tariff-workbench.js';
 import { enhanceCommercialTenantTools } from './commercial-tenant.js';
 import { renderCommercialFinance } from './commercial-finance.js';
+import {renderAdminSupport} from './support.js';
 import { renderDevelopmentMap } from './development-map.js';
 import { field, passwordField, initPasswordFields } from '../ui/inputs/index.js';
 import { v2Sticker } from '../ui/v2/sticker.js';
@@ -26,10 +27,28 @@ const state = {
   toolReadiness: [],
   pushEnabled: false,
   section: 'overview',
+  supportUnread:0,
+  supportFrom:'overview',
+  supportThread:'',
 };
 
 let adminPollTimer = null;
 let cleanupMobileShell = null;
+let cleanupSupport = null;
+
+function updateSupportBadge(count){
+  state.supportUnread=Math.max(0,Number(count)||0);
+  app.querySelectorAll('[data-section="support"]').forEach(button=>{
+    let badge=button.querySelector('[data-support-nav-count]');
+    if(!badge){badge=document.createElement('span');badge.className='admin-support-count';badge.dataset.supportNavCount='';button.append(badge);}
+    badge.textContent=String(state.supportUnread);badge.hidden=!state.supportUnread;
+  });
+}
+async function refreshSupportBadge(){
+  const admin=state.admin;if(!admin||state.section==='support')return;
+  try{const rows=await adminRequest('/support');if(state.admin===admin&&Array.isArray(rows))updateSupportBadge(rows.reduce((n,r)=>n+Math.max(0,Number(r.unreadCount)||0),0));}
+  catch{/* Old API or temporary unavailable support does not disturb Admin. */}
+}
 
 const SESSION_ICONS = {
   push: '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"></path><path d="M10 21h4"></path></svg>',
@@ -162,6 +181,7 @@ function startAdminPolling() {
     try {
       if (state.section === 'tenants') await refreshTenantNetwork();
       else await refreshData();
+      void refreshSupportBadge();
     } catch {
       // Network presence and routine refresh must not interrupt the Admin UI.
     }
@@ -317,7 +337,10 @@ async function loadAdmin() {
     body: JSON.stringify({ documents: DOCUMENT_CATALOG }),
   });
   await refreshData();
+  const deepLink=new URL(window.location.href),supportThread=deepLink.searchParams.get('support');
+  if(supportThread){state.supportFrom=state.section;state.section='support';state.supportThread=supportThread;deepLink.searchParams.delete('support');history.replaceState(null,'',deepLink);}
   renderShell();
+  void refreshSupportBadge();
   startAdminPolling();
   // Shares the Professional backend heartbeat: no second online state or login work.
   // The first confirmed signal refreshes only the visible network cells.
@@ -349,6 +372,7 @@ async function refreshData() {
 const ADMIN_SECTIONS = [
   { id: 'overview', label: 'Обзор', icon: 'home' },
   { id: 'tenants', label: 'Пользователи', icon: 'people' },
+  { id: 'support', label: 'Поддержка', icon: 'chat' },
   { id: 'capabilities', label: 'Инструменты', icon: 'settings' },
   { id: 'tariffs', label: 'Тарифы', icon: 'tags' },
   { id: 'finance', label: 'Финансы', icon: 'finance' },
@@ -389,6 +413,8 @@ function bindAdminSessionControls() {
     state.account = null;
     state.admin = null;
     state.pushEnabled = false;
+    state.supportUnread=0;state.supportThread='';state.section='overview';
+    cleanupSupport?.();cleanupSupport=null;
     renderLogin();
   });
 }
@@ -428,6 +454,7 @@ function renderMobileShell() {
     onRootSelect: (id) => {
       if (!mobileSections.some((item) => item.id === id)) return;
       toggleDeck(false);
+      if(id==='support'&&state.section!=='support')state.supportFrom=state.section;
       state.section = id;
       renderCurrentSection();
     },
@@ -441,10 +468,12 @@ function renderMobileShell() {
     window.removeEventListener('keydown', keydown);
   });
   bindAdminSessionControls();
+  updateSupportBadge(state.supportUnread);
   renderCurrentSection();
 }
 
 function renderShell() {
+  cleanupSupport?.();cleanupSupport=null;
   cleanupMobileShell?.();
   if (window.matchMedia('(max-width: 760px)').matches) {
     renderMobileShell();
@@ -465,6 +494,7 @@ function renderShell() {
     + '</div>';
   app.querySelectorAll('[data-section]').forEach((button) => {
     button.addEventListener('click', () => {
+      if(button.dataset.section==='support'&&state.section!=='support')state.supportFrom=state.section;
       state.section = button.dataset.section;
       renderCurrentSection();
     });
@@ -483,6 +513,14 @@ function setActiveSection(title) {
 }
 
 function renderCurrentSection() {
+  cleanupSupport?.();cleanupSupport=null;
+  if(state.section==='support'){
+    setActiveSection('Поддержка');
+    const initialThread=state.supportThread;state.supportThread='';
+    cleanupSupport=renderAdminSupport(app,{request:adminRequest,onUnread:updateSupportBadge,initialThread,
+      onExit:()=>{state.section=state.supportFrom==='support'?'overview':state.supportFrom;renderShell();}});
+    return;
+  }
   if (state.section === 'overview') return renderOverview();
   if (state.section === 'operational-readiness') {
     setActiveSection('Карта развития');

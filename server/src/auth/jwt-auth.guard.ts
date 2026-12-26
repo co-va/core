@@ -33,7 +33,8 @@ export class JwtAuthGuard implements CanActivate {
       request.auth = { platformAccountId: payload.sub, tenantId: payload.tenantId, role: payload.role || '' };
 
       const requestPath = String((request as any).path || request.url || '').split('?')[0];
-      const chatThread = request.method === 'GET' && /\/communications\/chat\/thread\/?$/.test(requestPath);
+      const chatThread = request.method === 'GET' && /\/communications\/chat\/thread\/?$/.test(requestPath)
+        && !String((request.query as any)?.q ?? '').trim();
       const messengerThread = request.method === 'GET' && /\/communications\/messenger\/conversations\/[^/]+\/messages\/?$/.test(requestPath);
 
       if (chatThread || messengerThread) {
