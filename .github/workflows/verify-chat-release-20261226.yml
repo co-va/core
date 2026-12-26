@@ -21,7 +21,11 @@ jobs:
             h=$(curl_get -o /tmp/health.json -w '%{http_code}' https://api.va-tools.ru/health || true)
             s=$(curl_get -o /tmp/live-support.js -w '%{http_code}' https://admin.va-tools.ru/admin/support.js || true)
             match=no
-            if [ "$s" = 200 ] && cmp -s /tmp/live-support.js admin/support.js; then match=yes; fi
+            if [ "$s" = 200 ]; then
+              # Core build-pages versions module specifiers with a deploy-time token.
+              sed -E "s/\?build=[A-Za-z0-9_-]+(['\"])/\1/g" /tmp/live-support.js > /tmp/normalized-support.js
+              if cmp -s /tmp/normalized-support.js admin/support.js; then match=yes; fi
+            fi
             echo "attempt $attempt: account/support=$a platform-support=$p health=$h admin/support=$s exact_asset=$match"
             if [[ "$a" =~ ^(401|403)$ ]] && [[ "$p" =~ ^(401|403)$ ]] && [ "$h" = 200 ] && [ "$match" = yes ]; then
               echo "PASS: actual production Core supports both authenticated routes and exact new admin support module."
