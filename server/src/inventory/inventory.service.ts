@@ -3112,7 +3112,7 @@ export class InventoryService {
       const changed=await this.reconcileStocktakesInTx(tx,tenantId,ids);
       for(const id of changed)await this.rebuildItemCostingInTx(tx,tenantId,id,true);
     },{timeout:120000});
-    return {reconciled:true};
+    return this.snapshot(tenantId);
   }
 
   private async rebuildItemCostingInTx(tx: Tx, tenantId: string, inventoryItemId: string, preserveCosts = false) {

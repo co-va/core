@@ -394,6 +394,34 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.equal((await readOrderRows()).length,realAssertOrderRows+1);
     assert.ok((await readOrderRows()).some(row=>row.orderId===order.orderId));
 
+
+    // Exact dated stocktake, including a zero-difference observation, is a
+    // persistent physical checkpoint rather than another purchase.
+    await call('POST','/items',{itemId:'audit-checkpoint',name:'Контрольный товар',manufacturer:'Тест',unit:'шт.',canConsume:true});
+    const observed=()=>call('GET','').then(x=>x.items.find(row=>row.itemId==='audit-checkpoint'));
+    const move=(kind,occurredAt,quantity,extra={})=>call('POST','/movements',{kind,occurredAt,lines:[{itemId:'audit-checkpoint',quantity,...extra}],...(kind==='ADJUSTMENT'?{sourceType:'inventory-count'}:{})});
+    await move('ADJUSTMENT','2026-12-25T10:00:00Z',10,{expectedQuantity:0,actualQuantity:10});
+    await move('CONSUMPTION','2026-12-26T10:00:00Z',1);
+    let measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,10);
+    await move('CONSUMPTION','2026-12-24T10:00:00Z',1);
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,11);
+    await move('RECEIPT','2026-12-23T10:00:00Z',10,{unitCost:5});
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);
+    await move('RECEIPT','2026-12-23T11:00:00Z',1,{unitCost:5});
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,0);
+    const auditItem=await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'audit-checkpoint'}}});
+    const lotsBefore=await db.inventoryLot.findMany({where:{tenantId,inventoryItemId:auditItem.id}});
+    assert.equal(lotsBefore.reduce((n,row)=>n+Number(row.quantityRemaining),0),9);
+    await move('ADJUSTMENT','2026-12-26T12:00:00Z',0,{expectedQuantity:9,actualQuantity:9});
+    measured=await observed();assert.equal(measured.stocktakeTotals.observations,2);
+    await move('CONSUMPTION','2026-12-26T11:00:00Z',1);
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);
+    const historical=await db.inventoryMovementLine.findMany({where:{tenantId,inventoryItemId:auditItem.id,movement:{kind:'ADJUSTMENT'}},include:{movement:true}});
+    assert.deepEqual(historical.sort((a,b)=>a.movement.occurredAt-b.movement.occurredAt).map(row=>[Number(row.actualQuantity),Number(row.expectedQuantity),Number(row.quantity)]),[[10,10,0],[9,8,1]]);
+    await call('POST','/stocktake/reconcile',{});
+    assert.equal((await observed()).balance,9);
+    console.log('PASS actual Core HTTP + database: stocktake checkpoints, backdated consumption/receipts, zero difference, lots and live reconciliation');
+
     for(const expected of ['stock-card','stock-ranks','stock-supplier-offer','purchase-order-change','lines','supplier','pay','receipt',
         'return','lot-rebuild','warehouse-timeline','stock-targets','storage-location','transfer','inventory-criteria',
         'order-export','catalog-file','catalog-link','catalog-period','supplier-catalog-date','supplier-catalog-prices-read','supplier-catalog-edit'])
