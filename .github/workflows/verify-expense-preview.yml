@@ -12,8 +12,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: co-va/professional
-          ref: 6fa09cc379d050fec30a085a0be9a97c332e35cf
-      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && node scripts/build-web.mjs
+          ref: 9542d660b934b8078d4c2a54da2ffb7eeb8cc342
+      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && PROFESSIONAL_PREVIEW_BUILD=1 node scripts/build-web.mjs
       - name: Compare exact compiled preview
         run: |
           node --input-type=module <<'JS'
@@ -23,7 +23,7 @@ jobs:
           async function list(dir){const out=[];for(const e of await readdir('dist/'+dir,{withFileTypes:true})){const p=dir+'/'+e.name;if(e.isDirectory())out.push(...await list(p));else out.push(p);}return out;}
           const entry=await readFile('dist/index.html');
           let ready=false;
-          for(let i=0;i<12;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,3000));}
+          for(let i=0;i<24;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,3000));}
           if(!ready)throw Error('Live Preview index not verified');
           const all=['index.html','service-worker.js',...await list('assets')];let cursor=0,bad=[];
           await Promise.all(Array.from({length:8},async()=>{while(cursor<all.length){const p=all[cursor++];try{if(!(await readFile('dist/'+p)).equals(await get(p)))bad.push(p);}catch(e){bad.push(p+': '+e.message);}}}));
