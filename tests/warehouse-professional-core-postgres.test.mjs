@@ -219,7 +219,12 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     const requestReturn={returnId:'same-return',storageLocationId:'primary',occurredAt:now,
       lines:[{lineId,itemId:item.itemId,packages:1,reason:'Тест возврата'}]};
     await call('POST',orderPath+'/supplier-returns',requestReturn);
-    await call('POST',orderPath+'/supplier-returns',requestReturn);
+    try{await call('POST',orderPath+'/supplier-returns',requestReturn);}catch(error){
+      const returned=await db.inventoryMovement.findFirst({where:{tenantId,movementId:'inventory-supplier-return-'+requestReturn.returnId},include:{lines:true}});
+      const currentOrder=await db.inventoryPurchaseOrder.findFirst({where:{tenantId,orderId:order.orderId},include:{lines:true}});
+      const returnedClaims=await db.inventorySupplierClaim.findMany({where:{tenantId,orderId:order.orderId,sourceKind:'supplier-return',movementId:returned?.movementId}});
+      console.error('Isolated supplier retry diagnostic',JSON.stringify({requestReturn,returned,currentOrder:{lines:currentOrder.lines,receiptDetails:currentOrder.receiptDetails,stageLifecycle:currentOrder.stageLifecycle},returnedClaims}));throw error;
+    }
     const claims=await db.inventorySupplierClaim.findMany({where:{tenantId,orderId:order.orderId}});
     assert.deepEqual(claims.map(claim=>[claim.sourceKind,claim.packages,Number(claim.amount)]).sort(),
       [['receipt-rejection',1,765],['supplier-return',1,765]]);
