@@ -90,7 +90,9 @@ function offerPackSize(value: unknown): number {
 
 function dateValue(value: unknown, fallback = new Date()): Date {
   if (!value) return fallback;
-  const parsed = new Date(String(value));
+  // Internal movement callers pass a Date; String(Date) loses milliseconds.
+  // Preserve the actual timestamp for chronological checkpoints and replay.
+  const parsed = value instanceof Date ? new Date(value.getTime()) : new Date(String(value));
   return Number.isNaN(parsed.getTime()) ? fallback : parsed;
 }
 
@@ -207,10 +209,10 @@ export class InventoryService {
     return this.listClassificationGroups(tenantId);
   }
 
-  async snapshot(tenantId: string) {
+  async snapshot(tenantId: string, acknowledgedMovementIds:string[] = []) {
     // Serve confirmed facts consistently. New bulk changes that are still
     // queued are not shown as if the old rate had already been recalculated.
-    const [priceSnapshot, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements] = await Promise.all([
+    const [priceSnapshot, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements, stocktakeTotals] = await Promise.all([
       this.prisma.$transaction([
         this.prisma.inventoryItem.findMany({
           where: { tenantId, archivedAt: null },
@@ -252,9 +254,14 @@ export class InventoryService {
       this.prisma.inventoryLocationTarget.findMany({ where: { tenantId } }),
       this.prisma.inventorySupplierClaim.findMany({ where: { tenantId }, orderBy: { createdAt: 'desc' } }),
       this.prisma.inventorySupplierClaimSettlement.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' } }),
+      this.prisma.inventoryMovementLine.groupBy({by:['inventoryItemId','direction'],where:{tenantId,storageLocationId:PRIMARY_STORAGE,actualQuantity:{not:null},movement:{kind:'ADJUSTMENT'}},_sum:{quantity:true,containerDelta:true},_count:{_all:true,actualContainerCount:true}}),
     ]);
 
 
+    // A just-written old document may fall outside the recent history window.
+    // Return its exact acknowledgement without limiting historical posting.
+    const missingAcknowledgements=acknowledgedMovementIds.filter(id=>!movements.some(movement=>movement.movementId===id));
+    if(missingAcknowledgements.length)movements.push(...await this.prisma.inventoryMovement.findMany({where:{tenantId,movementId:{in:missingAcknowledgements}}}));
     const [items, pendingPrices] = priceSnapshot;
     const pending = new Set(pendingPrices.map(row=>row.inventoryItemId));
 
@@ -311,6 +318,16 @@ export class InventoryService {
         byStorageContainers.set(line.inventoryItemId, units);
       }
     });
+    const stocktakeByItem=new Map<string,{surplus:number;shortage:number;observations:number;containerDiscrepancy:number;containerObservations:number}>();
+    for(const row of stocktakeTotals as AnyRecord[]){
+      const value=stocktakeByItem.get(row.inventoryItemId)||{surplus:0,shortage:0,observations:0,containerDiscrepancy:0,containerObservations:0};
+      if(row.direction==='OUT')value.shortage+=decimalNumber(row._sum?.quantity);
+      else value.surplus+=decimalNumber(row._sum?.quantity);
+      value.observations+=Number(row._count?._all)||0;
+      value.containerObservations+=Number(row._count?.actualContainerCount)||0;
+      value.containerDiscrepancy+=Number(row._sum?.containerDelta)||0;
+      stocktakeByItem.set(row.inventoryItemId,value);
+    }
     const resourceByItem = new Map<string, AnyRecord[]>();
     for (const progress of resourceProgress as AnyRecord[]) {
       const list = resourceByItem.get(progress.inventoryItemId) || [];
@@ -476,6 +493,7 @@ export class InventoryService {
           locationTargets: targetsByItem.get(item.id) || [],
           packageQuantity: item.packageQuantity == null ? null : decimalNumber(item.packageQuantity),
           containerCount: item.containerCount == null ? null : Number(item.containerCount),
+          stocktakeTotals: stocktakeByItem.get(item.id)??null,
           grossWeight,
           tareWeight,
           referencePrice: item.referencePrice == null ? null : decimalNumber(item.referencePrice),
@@ -1325,7 +1343,8 @@ export class InventoryService {
       };
       if(Object.keys(data).length)await tx.inventoryItem.update({where:{id:itemId},data});
       // Reallocate physical lots only. The actual expense and its stored price stay intact.
-      if(usedItems.has(itemId))await this.rebuildItemCostingInTx(tx,tenantId,itemId,true);
+      const reconciled=await this.reconcileStocktakesInTx(tx,tenantId,[itemId]);
+      if(usedItems.has(itemId)||reconciled.has(itemId))await this.rebuildItemCostingInTx(tx,tenantId,itemId,true);
     }
   }
 
@@ -2683,19 +2702,19 @@ export class InventoryService {
     return this.snapshot(tenantId);
   }
   async createMovement(tenantId: string, body: unknown) {
-    await this.prisma.$transaction(async (tx: Tx) => {
-      await this.createMovementInTx(tx, tenantId, objectValue(body));
-    }, { timeout: 30000 });
-    return this.snapshot(tenantId);
+    const movement=await this.prisma.$transaction(async (tx: Tx) => this.createMovementInTx(tx, tenantId, objectValue(body)), { timeout: 30000 });
+    return this.snapshot(tenantId,[movement.movementId]);
   }
 
   async createMovements(tenantId: string, bodies: unknown[]) {
     const sources = (Array.isArray(bodies) ? bodies : []).map(objectValue);
     if (!sources.length) return this.snapshot(tenantId);
-    await this.prisma.$transaction(async (tx: Tx) => {
-      for (const source of sources) await this.createMovementInTx(tx, tenantId, source);
+    const ids=await this.prisma.$transaction(async (tx: Tx) => {
+      const created:string[]=[];
+      for (const source of sources)created.push((await this.createMovementInTx(tx, tenantId, source)).movementId);
+      return created;
     }, { timeout: 30000 });
-    return this.snapshot(tenantId);
+    return this.snapshot(tenantId,ids);
   }
 
   private async correctionDocument(tx: Tx, tenantId: string, movementId: string): Promise<AnyRecord | null> {
@@ -2943,6 +2962,7 @@ export class InventoryService {
         }});
       }
     }
+    await this.reconcileStocktakesInTx(tx,tenantId,[item.id]);
     await this.rebuildItemCostingInTx(tx,tenantId,item.id,true);
     return movementId;
   }
@@ -2996,13 +3016,126 @@ export class InventoryService {
     });
   }
 
+  // Professional resolves chronology. Core only locks, validates and stores
+  // the derived adjustment and its physical lots; the measured value/date
+  // are immutable facts. All real receipts, expenses and prices stay intact.
+  private async reconcileStocktakesInTx(tx: Tx, tenantId: string, ids: string[], from?: Date): Promise<Set<string>> {
+    const changed=new Set<string>();
+    if(!ids.length)return changed;
+    const counted=await tx.inventoryMovementLine.findMany({
+      where:{tenantId,inventoryItemId:{in:ids},storageLocationId:PRIMARY_STORAGE,actualQuantity:{not:null},
+        movement:{kind:'ADJUSTMENT',...(from?{occurredAt:{gte:from}}:{})}},
+      distinct:['inventoryItemId'],select:{inventoryItemId:true},
+    });
+    const wanted=counted.map((row:AnyRecord)=>row.inventoryItemId).sort();
+    if(!wanted.length)return changed;
+    for(const id of wanted)await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId} AND id=${id} FOR UPDATE`;
+    for(let offset=0;offset<wanted.length;offset+=40){
+      const batch=wanted.slice(offset,offset+40);
+      const [items,rows,lotTotals]=await Promise.all([
+        tx.inventoryItem.findMany({where:{tenantId,id:{in:batch}},select:{id:true,containerCount:true}}),
+        tx.inventoryMovementLine.findMany({where:{tenantId,inventoryItemId:{in:batch}},
+          select:{id:true,inventoryItemId:true,position:true,direction:true,quantity:true,storageLocationId:true,
+            costKnown:true,unitCost:true,amount:true,expectedQuantity:true,actualQuantity:true,expectedContainerCount:true,actualContainerCount:true,containerDelta:true,
+            movement:{select:{id:true,kind:true,sourceType:true,occurredAt:true,createdAt:true}}}}),
+        tx.inventoryLot.groupBy({by:['inventoryItemId'],where:{tenantId,inventoryItemId:{in:batch}},_sum:{quantityRemaining:true}}),
+      ]);
+      const quantitiesByItem=new Map<string,number>(lotTotals.map((row:AnyRecord)=>[row.inventoryItemId,Number(row._sum?.quantityRemaining)||0]));
+      const facts=rows.map((row:AnyRecord)=>({...row,quantity:Number(row.quantity),
+        expectedQuantity:row.expectedQuantity==null?null:Number(row.expectedQuantity),
+        actualQuantity:row.actualQuantity==null?null:Number(row.actualQuantity)}));
+      const plan=await planProfessionalPurchaseOrder('stocktake-reconciliation',{items,rows:facts});
+      const countedRows=new Map<string,AnyRecord>(facts.filter((row:AnyRecord)=>row.storageLocationId===PRIMARY_STORAGE&&
+        row.movement.kind==='ADJUSTMENT'&&row.actualQuantity!=null&&(row.movement.sourceType==='inventory-count'||row.expectedQuantity!=null))
+        .map((row:AnyRecord)=>[row.id,row]));
+      const seen=new Set<string>(),summaries=new Set<string>();
+      if(!Array.isArray(plan.checkpoints)||!Array.isArray(plan.summaries)||plan.checkpoints.length!==countedRows.size)
+        throw new BadRequestException('Некорректный план сверки склада.');
+      for(const row of plan.checkpoints){
+        const original=countedRows.get(row.id);
+        const integerOrNull=(value:unknown)=>value===null||Number.isSafeInteger(value)&&Math.abs(Number(value))<=2147483647;
+        if(!original||seen.has(row.id)||original.inventoryItemId!==row.itemId||!['IN','OUT'].includes(row.direction)||
+          !Number.isFinite(row.expectedQuantity)||Math.abs(row.expectedQuantity)>=100000000000||
+          !Number.isFinite(row.quantity)||row.quantity<0||row.quantity>=100000000000||
+          Math.abs((row.direction==='OUT'?-row.quantity:row.quantity)-(original.actualQuantity-row.expectedQuantity))>EPSILON||
+          !integerOrNull(row.expectedContainerCount)||!integerOrNull(row.containerDelta)||
+          (original.actualContainerCount!=null&&row.expectedContainerCount!=null&&row.containerDelta!==original.actualContainerCount-row.expectedContainerCount))
+          throw new BadRequestException('Некорректная строка сверки склада.');
+        seen.add(row.id);
+        const quantityChanged=original.direction!==row.direction||Math.abs(original.quantity-row.quantity)>EPSILON;
+        if(!quantityChanged&&original.expectedQuantity===row.expectedQuantity&&
+          original.expectedContainerCount===row.expectedContainerCount&&original.containerDelta===row.containerDelta)continue;
+        if(quantityChanged){
+          changed.add(row.itemId);
+          // An inbound adjustment owns exactly one synthetic lot. Remove
+          // only allocations from that lot, never the actual purchase lot.
+          const links=original.direction==='IN'&&original.quantity>0?await tx.inventoryMovementAllocation.findMany({
+            where:{tenantId,inventoryMovementLineId:row.id},select:{inventoryLotId:true}}):[];
+          if(links.length>1)throw new BadRequestException('Неоднозначная партия инвентаризации.');
+          const linked=links[0]?.inventoryLotId;
+          if(linked) {
+            const lot=await tx.inventoryLot.findFirst({where:{tenantId,inventoryItemId:row.itemId,id:linked},
+              select:{id:true,quantityReceived:true}});
+            if(!lot||Math.abs(Number(lot.quantityReceived)-original.quantity)>EPSILON)
+              throw new BadRequestException('Партия инвентаризации не соответствует замеру.');
+          }
+          await tx.inventoryMovementAllocation.deleteMany({where:{tenantId,inventoryMovementLineId:row.id}});
+          if(linked){
+            await tx.inventoryMovementAllocation.deleteMany({where:{tenantId,inventoryLotId:linked}});
+            await tx.inventoryLot.deleteMany({where:{tenantId,inventoryItemId:row.itemId,id:linked}});
+          }
+          // Deliberately unknown cost: a counted surplus is not a purchase.
+          if(row.direction==='IN'&&row.quantity>0){
+            const lot=await tx.inventoryLot.create({data:{tenantId,inventoryItemId:row.itemId,lotId:randomUUID(),
+              quantityReceived:row.quantity,quantityRemaining:row.quantity,costKnown:false,unitCost:0,
+              receivedAt:original.movement.occurredAt,note:'Фактический остаток при инвентаризации'}});
+            await tx.inventoryMovementAllocation.create({data:{tenantId,inventoryMovementLineId:row.id,
+              inventoryLotId:lot.id,allocationId:randomUUID(),quantity:row.quantity,unitCost:0,amount:0}});
+          }
+        }
+        await tx.inventoryMovementLine.updateMany({where:{tenantId,id:row.id,inventoryItemId:row.itemId},
+          data:{direction:row.direction,quantity:row.quantity,expectedQuantity:row.expectedQuantity,
+            expectedContainerCount:row.expectedContainerCount,containerDelta:row.containerDelta,
+            ...(quantityChanged?{costKnown:false,unitCost:0,amount:0}:{})}});
+      }
+      for(const row of plan.summaries){
+        if(!batch.includes(row.itemId)||summaries.has(row.itemId)||!Number.isFinite(row.balance)||
+          (Object.hasOwn(row,'containerCount')&&row.containerCount!==null&&(!Number.isSafeInteger(row.containerCount)||row.containerCount<0||row.containerCount>2147483647)))
+          throw new BadRequestException('Некорректный итог сверки склада.');
+        summaries.add(row.itemId);
+        if(Object.hasOwn(row,'containerCount')&&items.find((item:AnyRecord)=>item.id===row.itemId)?.containerCount!==row.containerCount){
+          await tx.inventoryItem.updateMany({where:{tenantId,id:row.itemId},data:{containerCount:row.containerCount}});
+        }
+        // A zero-difference observation is still authoritative. Existing
+        // unallocated earlier expenses can leave excess lots although ledger
+        // quantity matches. Rebuild only these mismatches (not 500 unchanged
+        // count rows), leaving physical container-only edits independent.
+        if(Math.abs((quantitiesByItem.get(row.itemId)||0)-Math.max(0,row.balance))>EPSILON)changed.add(row.itemId);
+      }
+      if(summaries.size!==new Set([...countedRows.values()].map(row=>row.inventoryItemId)).size)
+        throw new BadRequestException('Неполный итог сверки склада.');
+    }
+    return changed;
+  }
+
+  async reconcileStocktakeHistory(tenantId:string){
+    await this.prisma.$transaction(async(tx:Tx)=>{
+      const rows=await tx.inventoryMovementLine.findMany({where:{tenantId,storageLocationId:PRIMARY_STORAGE,
+        actualQuantity:{not:null},movement:{kind:'ADJUSTMENT'}},distinct:['inventoryItemId'],select:{inventoryItemId:true}});
+      const ids=rows.map((row:AnyRecord)=>row.inventoryItemId).sort();
+      const changed=await this.reconcileStocktakesInTx(tx,tenantId,ids);
+      for(const id of changed)await this.rebuildItemCostingInTx(tx,tenantId,id,true);
+    },{timeout:120000});
+    return this.snapshot(tenantId);
+  }
+
   private async rebuildItemCostingInTx(tx: Tx, tenantId: string, inventoryItemId: string, preserveCosts = false) {
     await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE "tenantId"=${tenantId} AND id=${inventoryItemId} FOR UPDATE`;
     const item = await tx.inventoryItem.findFirst({ where: { tenantId, id: inventoryItemId }, select: { id: true } });
     if (!item) return;
     const lines = await tx.inventoryMovementLine.findMany({
       where: { tenantId, inventoryItemId, movement: { kind: { not: 'TRANSFER' } } },
-      select: { id: true, inventoryMovementId: true, direction: true, position: true, quantity: true, costKnown: true },
+      select: { id: true, inventoryMovementId: true, direction: true, position: true, quantity: true, costKnown: true, actualQuantity:true,expectedQuantity:true,storageLocationId:true },
     });
     if (!lines.length) return;
     const movementIds = [...new Set((lines as AnyRecord[]).map(line => line.inventoryMovementId))];
@@ -3010,7 +3143,7 @@ export class InventoryService {
     const outIds = (lines as AnyRecord[]).filter(line => line.direction === 'OUT').map(line => line.id);
     const [movements, lots, inbound] = await Promise.all([
       tx.inventoryMovement.findMany({ where: { tenantId, id: { in: movementIds } },
-        select: { id: true, occurredAt: true, createdAt: true, kind: true } }),
+        select: { id: true, occurredAt: true, createdAt: true, kind: true, sourceType:true } }),
       tx.inventoryLot.findMany({ where: { tenantId, inventoryItemId },
         select: { id: true, receivedAt: true, createdAt: true, quantityReceived: true, unitCost: true, costKnown: true },
         orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }] }),
@@ -3340,8 +3473,11 @@ export class InventoryService {
       }
     }
 
-    if (!raw.historicalTransfer) for (const inventoryItemId of affectedInternalIds) {
-      await this.rebuildItemCostingInTx(tx, tenantId, inventoryItemId);
+    if (!raw.historicalTransfer){
+      const reconciled=await this.reconcileStocktakesInTx(tx,tenantId,items.map((item:AnyRecord)=>item.id),occurredAt);
+      for(const inventoryItemId of reconciled)affectedInternalIds.add(inventoryItemId);
+      for(const inventoryItemId of affectedInternalIds)
+        await this.rebuildItemCostingInTx(tx,tenantId,inventoryItemId,reconciled.has(inventoryItemId));
     }
 
     return movement;

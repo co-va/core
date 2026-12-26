@@ -38,6 +38,9 @@ function fixture(change=()=>{},refreshFails=false){
   let state=fresh();change(state);
   const owner=new Owner();
   owner.finance=owner;
+  // This method-extraction fixture has no stocktake observations. The real
+  // historical reproject and all lots are covered by warehouse PostgreSQL.
+  owner.reconcileStocktakesInTx=async(_tx,tenant,ids)=>{assert.deepEqual([tenant,ids],['tenant',['item']]);return new Set();};
   owner.snapshot=()=>structuredClone(state);
   owner.rebuildItemCostingInTx=async(tx,tenant,id,preserve)=>{
     assert.deepEqual([tenant,id,preserve],['tenant','item',true]);

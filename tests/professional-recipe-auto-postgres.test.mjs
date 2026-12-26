@@ -351,12 +351,21 @@ test('existing Journal URLs with physically removed Core planner and no new sett
     offline=false;
     await pay(800);
     assert.deepEqual((await lineRows()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost),Number(l.amount)]),[['OUT',11,16,176]]);
+    // Record is dated two days before today's observed count. The later edit
+    // and deletion of that actual visit must never consume today's stock.
+    const stockBeforeAudit=(await inventory.snapshot(tenant.id)).items.find(row=>row.itemId===itemId).balance;
+    await db.$transaction(tx=>inventory.createMovementInTx(tx,tenant.id,{kind:'ADJUSTMENT',sourceType:'inventory-count',occurredAt:new Date().toISOString(),
+      lines:[{itemId,quantity:0,expectedQuantity:stockBeforeAudit,actualQuantity:stockBeforeAudit}]}),{timeout:30000});
+    const auditedStock=async()=> (await inventory.snapshot(tenant.id)).items.find(row=>row.itemId===itemId);
     const edit=await fetch(base+'/consumables',{method:'PUT',headers,body:JSON.stringify({templates:template(14)})});
     assert.equal(edit.status,200,await edit.clone().text());
     assert.equal((await edit.json()).note,'Сохранить примечание');
     assert.deepEqual((await lineRows()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost)]),[['OUT',3,16],['OUT',11,16]]);
+    let checkedStock=await auditedStock();assert.equal(checkedStock.balance,stockBeforeAudit);assert.equal(checkedStock.stocktakeTotals.surplus,3);
     const remove=await fetch(base,{method:'DELETE',headers});assert.equal(remove.status,200,await remove.clone().text());
     assert.deepEqual((await lineRows()).map(l=>[l.direction,Number(l.quantity),Number(l.unitCost)]),[['OUT',3,16],['OUT',11,16],['IN',14,16]]);
+    checkedStock=await auditedStock();assert.equal(checkedStock.balance,stockBeforeAudit);assert.equal(checkedStock.stocktakeTotals.shortage,11);assert.equal(checkedStock.stocktakeTotals.surplus,0);
+    console.log('PASS actual Journal recipe edit/delete before observed checkpoint leaves current stock and price unchanged');
     await fetch(base,{method:'DELETE',headers});
     assert.equal((await lineRows()).length,3);
     assert.deepEqual(planned,['save','post','post','save','delete']);
