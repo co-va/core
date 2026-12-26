@@ -1,0 +1,35 @@
+name: Verify Professional old-session lazy assets
+on:
+  push:
+    branches: ['verify/professional-old-session-20261226']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: co-va/professional
+          ref: 5a783181cb433caefd6f86ccc611e86249de347b
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          npm install --no-save --no-package-lock esbuild@0.25.12
+          node scripts/build-web.mjs
+      - name: Check public URLs from the old still-open application's release
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find dist/assets -type f -name '*.js' | grep -i consumables || true)
+          if [ "${#files[@]}" -eq 0 ]; then
+            mapfile -t files < <(grep -rl 'openRecordConsumptionEditor' dist/assets | head -10)
+          fi
+          test "${#files[@]}" -gt 0
+          for file in "${files[@]}"; do
+            path="${file#dist}"
+            response="$(curl -sS -L --connect-timeout 5 --max-time 12 -o /tmp/asset -w '%{http_code}|%{content_type}' "https://prof.va-tools.ru$path" || true)"
+            echo "Old lazy module $path => $response"
+          done
+          echo "This probe does not mutate app, server or records."
