@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: co-va/professional
-          ref: 9542d660b934b8078d4c2a54da2ffb7eeb8cc342
+          ref: 40251af88a30711316fc238e480efe028bbae223
       - run: npm install --no-save --no-package-lock esbuild@0.25.12 && PROFESSIONAL_PREVIEW_BUILD=1 node scripts/build-web.mjs
       - name: Compare exact compiled preview
         run: |
