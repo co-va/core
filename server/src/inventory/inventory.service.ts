@@ -254,7 +254,7 @@ export class InventoryService {
       this.prisma.inventoryLocationTarget.findMany({ where: { tenantId } }),
       this.prisma.inventorySupplierClaim.findMany({ where: { tenantId }, orderBy: { createdAt: 'desc' } }),
       this.prisma.inventorySupplierClaimSettlement.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' } }),
-      this.prisma.inventoryMovementLine.groupBy({by:['inventoryItemId','direction'],where:{tenantId,storageLocationId:PRIMARY_STORAGE,actualQuantity:{not:null},movement:{kind:'ADJUSTMENT'}},_sum:{quantity:true},_count:{_all:true}}),
+      this.prisma.inventoryMovementLine.groupBy({by:['inventoryItemId','direction'],where:{tenantId,storageLocationId:PRIMARY_STORAGE,actualQuantity:{not:null},movement:{kind:'ADJUSTMENT'}},_sum:{quantity:true,containerDelta:true},_count:{_all:true,actualContainerCount:true}}),
     ]);
 
 
@@ -318,12 +318,14 @@ export class InventoryService {
         byStorageContainers.set(line.inventoryItemId, units);
       }
     });
-    const stocktakeByItem=new Map<string,{surplus:number;shortage:number;observations:number}>();
+    const stocktakeByItem=new Map<string,{surplus:number;shortage:number;observations:number;containerDiscrepancy:number;containerObservations:number}>();
     for(const row of stocktakeTotals as AnyRecord[]){
-      const value=stocktakeByItem.get(row.inventoryItemId)||{surplus:0,shortage:0,observations:0};
+      const value=stocktakeByItem.get(row.inventoryItemId)||{surplus:0,shortage:0,observations:0,containerDiscrepancy:0,containerObservations:0};
       if(row.direction==='OUT')value.shortage+=decimalNumber(row._sum?.quantity);
       else value.surplus+=decimalNumber(row._sum?.quantity);
       value.observations+=Number(row._count?._all)||0;
+      value.containerObservations+=Number(row._count?.actualContainerCount)||0;
+      value.containerDiscrepancy+=Number(row._sum?.containerDelta)||0;
       stocktakeByItem.set(row.inventoryItemId,value);
     }
     const resourceByItem = new Map<string, AnyRecord[]>();

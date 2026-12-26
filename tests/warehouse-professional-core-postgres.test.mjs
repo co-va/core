@@ -430,9 +430,23 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     await call('POST',oldOrderPath+'/receive',{receivedAt:'2026-12-23T13:00:00Z',allocations:[{lineId:oldOrder.lines[0].id,itemId:'audit-checkpoint',storageLocationId:'primary',packages:1}]});
     measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);assert.equal(measured.stocktakeTotals.shortage,1);
     const receivedOld=await db.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId:oldOrder.orderId}}});
-    await call('POST',oldOrderPath+'/cancel-payment',{receiptMovementId:receivedOld.receiptMovementId,financeOperationId:receivedOld.financeOperationId});
+    await call('POST',oldOrderPath+'/cancel-receipt-and-payment',{receiptMovementId:receivedOld.receiptMovementId,financeOperationId:receivedOld.financeOperationId});
     measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);assert.equal(measured.stocktakeTotals.shortage,0);
     console.log('PASS actual historical purchase receipt and its cancellation reconcile prior discrepancy without changing current stock');
+    await call('POST','/items',{itemId:'audit-tubes',name:'Тюбики для сверки',manufacturer:'Тест',unit:'г',receiptUnit:'шт.',grossWeight:100,tareWeight:15,packageQuantity:85,containerCount:0});
+    const tubeMove=(kind,occurredAt,quantity,extra={})=>call('POST','/movements',{kind,occurredAt,lines:[{itemId:'audit-tubes',quantity,...extra}],...(kind==='ADJUSTMENT'?{sourceType:'inventory-count'}:{})});
+    const tubeStock=()=>call('GET','').then(x=>x.items.find(row=>row.itemId==='audit-tubes'));
+    await tubeMove('ADJUSTMENT','2026-12-25T10:00:00Z',850,{expectedQuantity:0,actualQuantity:850,expectedContainerCount:0,actualContainerCount:10});
+    await tubeMove('RECEIPT','2026-12-23T10:00:00Z',850,{containerDelta:10,unitCost:5});
+    await tubeMove('CONSUMPTION','2026-12-26T10:00:00Z',85,{containerDelta:-1});
+    await tubeMove('CONSUMPTION','2026-12-24T10:00:00Z',85,{containerDelta:-1});
+    let tubes=await tubeStock();assert.deepEqual([tubes.balance,tubes.containerCount,tubes.stocktakeTotals.surplus,tubes.stocktakeTotals.containerDiscrepancy],[765,9,85,1]);
+    assert.equal(tubes.locationContainerCounts.reduce((sum,row)=>sum+row.containers,0),9);
+    await tubeMove('RECEIPT','2026-12-23T11:00:00Z',85,{containerDelta:1,unitCost:5});
+    tubes=await tubeStock();assert.deepEqual([tubes.balance,tubes.containerCount,tubes.stocktakeTotals.surplus,tubes.stocktakeTotals.containerDiscrepancy],[765,9,0,0]);
+    assert.equal(tubes.locationContainerCounts.reduce((sum,row)=>sum+row.containers,0),9);
+    console.log('PASS actual grams and physical tube count reconciled independently');
+
 
 
     for(const expected of ['stock-card','stock-ranks','stock-supplier-offer','purchase-order-change','lines','supplier','pay','receipt',
