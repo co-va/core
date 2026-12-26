@@ -1,0 +1,32 @@
+name: Verify released Core chat
+on:
+  push:
+    branches: ['verify/chat-release-20261226-1104']
+permissions:
+  contents: read
+jobs:
+  verify-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for actual Core routes and matching Admin support asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl_get() { curl --silent --show-error --location --connect-timeout 5 --max-time 10 "$@"; }
+          for attempt in $(seq 1 36); do
+            a=$(curl_get -o /tmp/account-support.json -w '%{http_code}' https://api.va-tools.ru/account/support || true)
+            p=$(curl_get -o /tmp/prof-support.json -w '%{http_code}' https://api.va-tools.ru/platform-support || true)
+            h=$(curl_get -o /tmp/health.json -w '%{http_code}' https://api.va-tools.ru/health || true)
+            s=$(curl_get -o /tmp/live-support.js -w '%{http_code}' https://admin.va-tools.ru/admin/support.js || true)
+            match=no
+            if [ "$s" = 200 ] && cmp -s /tmp/live-support.js admin/support.js; then match=yes; fi
+            echo "attempt $attempt: account/support=$a platform-support=$p health=$h admin/support=$s exact_asset=$match"
+            if [[ "$a" =~ ^(401|403)$ ]] && [[ "$p" =~ ^(401|403)$ ]] && [ "$h" = 200 ] && [ "$match" = yes ]; then
+              echo "PASS: actual production Core supports both authenticated routes and exact new admin support module."
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
