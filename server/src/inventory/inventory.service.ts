@@ -90,7 +90,9 @@ function offerPackSize(value: unknown): number {
 
 function dateValue(value: unknown, fallback = new Date()): Date {
   if (!value) return fallback;
-  const parsed = new Date(String(value));
+  // Internal movement callers pass a Date; String(Date) loses milliseconds.
+  // Preserve the actual timestamp for chronological checkpoints and replay.
+  const parsed = value instanceof Date ? new Date(value.getTime()) : new Date(String(value));
   return Number.isNaN(parsed.getTime()) ? fallback : parsed;
 }
 
