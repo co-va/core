@@ -1,94 +1,32 @@
-name: Inventory reconciliation paired acceptance
+name: Verify Professional stocktake preview assets
 on:
   push:
     branches: [verify/expense-preview-20261226]
-  workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  paired-warehouse:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 18
-    env:
-      CORE_RECIPE_TEST_ROOT: ${{ github.workspace }}
-      PROFESSIONAL_CANDIDATE_SHA: b33d5398dd7dc84f6e49d9431251648762ee544b
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: eb0ea23b6f440a9ba4eb1ad95fd37dc2d3577d82
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Fetch the paired Professional revision
-        shell: bash
+          repository: co-va/professional
+          ref: c9add56e21f31db22af212ce6667b6cde83c9d99
+      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && PROFESSIONAL_PREVIEW_BUILD=1 node scripts/build-web.mjs
+      - name: Compare exact compiled Preview
         run: |
-          set -euo pipefail
-          PROFESSIONAL_PAYMENT_TEST_ROOT="$RUNNER_TEMP/professional-warehouse"
-          echo "PROFESSIONAL_PAYMENT_TEST_ROOT=$PROFESSIONAL_PAYMENT_TEST_ROOT" >> "$GITHUB_ENV"
-          echo "PROFESSIONAL_BROWSER_TOOLS=$PROFESSIONAL_PAYMENT_TEST_ROOT" >> "$GITHUB_ENV"
-          git init -q "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" remote add origin https://github.com/co-va/professional.git
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" fetch --no-tags --depth=1 origin "$PROFESSIONAL_CANDIDATE_SHA"
-          git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" checkout --detach -q FETCH_HEAD
-          test "$(git -C "$PROFESSIONAL_PAYMENT_TEST_ROOT" rev-parse HEAD)" = "$PROFESSIONAL_CANDIDATE_SHA"
-      - name: Build both complete warehouse candidates
-        id: paired-build
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm install --prefix "$CORE_RECIPE_TEST_ROOT/server"
-          (cd "$CORE_RECIPE_TEST_ROOT/server" && npm run prisma:generate && npm run build)
-          (cd "$PROFESSIONAL_PAYMENT_TEST_ROOT" && npm install --no-save --no-package-lock esbuild@0.25.12 playwright@1.56.1 eslint@9.39.1 globals@16.5.0 postcss@8.5.6 && node scripts/build-web.mjs && npx playwright install chromium)
-      - name: Verify the full Professional regression scripts
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          failed=0
-          for test in scripts/ci/*.mjs; do
-            echo "::group::$test"
-            if ! node "$test"; then failed=1; fi
-            echo "::endgroup::"
-          done
-          exit "$failed"
-      - name: Apply migrations and verify the whole paired warehouse flow on isolated PostgreSQL
-        if: always() && steps.paired-build.outcome == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          compose=(docker compose -p warehouse_acceptance -f "$CORE_RECIPE_TEST_ROOT/docker-compose.staging.yml")
-          "${compose[@]}" up -d db
-          trap '"${compose[@]}" down -v' EXIT
-          for attempt in $(seq 1 30); do
-            if "${compose[@]}" exec -T db pg_isready -U book -d book_staging >/dev/null 2>&1; then
-              break
-            fi
-            sleep 2
-          done
-          export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
-          (cd "$CORE_RECIPE_TEST_ROOT/server" && npx prisma migrate deploy)
-          node --test tests/warehouse-professional-core-postgres.test.mjs tests/professional-recipe-auto-postgres.test.mjs \
-            tests/inventory-order-counterparty-assignment.test.mjs \
-            tests/inventory-criteria-runtime.test.mjs \
-            tests/inventory-criteria-recovery.test.mjs \
-            tests/inventory-classification-runtime.test.mjs \
-            tests/inventory-location-targets-runtime.test.mjs \
-            tests/inventory-storage-quantity-runtime.test.mjs \
-            tests/inventory-receipt-supplier-runtime.test.mjs \
-            tests/inventory-package-units.test.mjs \
-            tests/inventory-universal-card.test.mjs \
-            tests/inventory-order-export.test.mjs \
-            tests/inventory-purchase-orders.test.mjs \
-            tests/inventory-position-order.test.mjs \
-            tests/inventory-counterparty-catalog.test.mjs \
-            tests/inventory-counterparty-runtime.test.mjs
-
-      - name: Verify the Professional formation screen in an isolated browser
-        if: always() && steps.paired-build.outcome == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$PROFESSIONAL_PAYMENT_TEST_ROOT"
-          docker build --progress=plain -t professional-release .
-          bash scripts/verify-image-runtime.sh professional-release
-          bash scripts/verify-preview-routing.sh
+          node --input-type=module <<'JS'
+          import {readFile,readdir} from 'node:fs/promises';
+          const base='https://professional-volokovykh.msk1.amvera.dev';
+          async function get(path){const r=await fetch(base+'/'+path,{headers:{'Cache-Control':'no-cache'},signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error(r.status+' '+path);return Buffer.from(await r.arrayBuffer());}
+          async function list(dir){const out=[];for(const e of await readdir('dist/'+dir,{withFileTypes:true})){const p=dir+'/'+e.name;if(e.isDirectory())out.push(...await list(p));else out.push(p);}return out;}
+          const entry=await readFile('dist/index.html');
+          let ready=false;
+          for(let i=0;i<60;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,3000));}
+          if(!ready)throw Error('Preview index not verified');
+          const all=['index.html','service-worker.js',...await list('assets')];let cursor=0,bad=[];
+          await Promise.all(Array.from({length:8},async()=>{while(cursor<all.length){const p=all[cursor++];let ok=false,last='';for(let j=0;j<8;j++){try{ok=(await readFile('dist/'+p)).equals(await get(p));if(ok)break;last='content mismatch';}catch(e){last=e.message;}await new Promise(r=>setTimeout(r,1500));}if(!ok)bad.push(p+': '+last);}}));
+          console.log((all.length-bad.length)+'/'+all.length+' exact assets',bad);
+          if(bad.length)throw Error('Preview mismatch');
+          JS
