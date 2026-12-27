@@ -1,0 +1,76 @@
+name: Verify isolated historical procedure correction
+on:
+  push:
+    branches: [verify/historical-procedure-correction-20261227]
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 55e0065d95210377718b7af26c944b0cc2ba291c
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Checkout exact Professional planner candidate
+        run: |
+          git init -q "$RUNNER_TEMP/professional"
+          git -C "$RUNNER_TEMP/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 9a3fa972764317f3588b647673466bb0fddf4462
+          git -C "$RUNNER_TEMP/professional" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RUNNER_TEMP/professional" rev-parse HEAD)" = "9a3fa972764317f3588b647673466bb0fddf4462"
+          npm install --prefix "$RUNNER_TEMP/professional" --no-audit --no-fund
+      - name: Compile Core against actual Prisma contracts
+        run: |
+          npm ci --prefix server --no-audit --no-fund
+          npm run prisma:generate --prefix server
+          npm run build --prefix server
+      - name: Start isolated PostgreSQL and migrate
+        run: |
+          docker compose -f docker-compose.staging.yml up -d db
+          for i in $(seq 1 60); do
+            if docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging; then break; fi
+            sleep 2
+          done
+          cd server
+          DATABASE_URL=postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public npx prisma migrate deploy
+      - name: Verify money, recipes, debt and service correction on real HTTP and PostgreSQL
+        run: |
+          export PROFESSIONAL_WAREHOUSE_ROOT="$RUNNER_TEMP/professional"
+          export DATABASE_URL='postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public'
+          RECORD_DELETE_CHAIN_TEST=isolated-postgres node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/record-delete-chain-postgres.test.mjs
+  professional:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Checkout exact candidate
+        run: |
+          git init -q candidate
+          git -C candidate fetch --no-tags --depth=1 https://github.com/co-va/professional.git 9a3fa972764317f3588b647673466bb0fddf4462
+          git -C candidate checkout -q --detach FETCH_HEAD
+          test "$(git -C candidate rev-parse HEAD)" = "9a3fa972764317f3588b647673466bb0fddf4462"
+      - name: Syntax and existing regression checks
+        working-directory: candidate
+        run: |
+          git ls-files -z '*.js' '*.mjs' | xargs -0 -r -n1 node --check
+          npm install --no-save --no-package-lock esbuild@0.25.12 playwright@1.56.1 eslint@9.39.1 globals@16.5.0 postcss@8.5.6
+          npx playwright install chromium
+          failed=0
+          for test in scripts/ci/*.mjs; do
+            echo "::group::$test"
+            if ! node "$test"; then echo "::error file=$test::Regression check failed"; failed=1; fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - name: Candidate real browser and local Docker image
+        if: success() || failure()
+        working-directory: candidate
+        run: |
+          docker build --progress=plain -t professional-procedure-correction .
+          docker run --rm professional-procedure-correction nginx -t
+          bash scripts/verify-image-runtime.sh professional-procedure-correction
