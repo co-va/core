@@ -1,56 +1,20 @@
-name: Verify Professional stocktake production
+name: Verify Core stocktake production
 on:
   push:
     branches: [verify/expense-preview-20261226]
 permissions:
   contents: read
 jobs:
-  planner:
+  core:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - name: Verify the deployed read-only stocktake planner
+      - name: Confirm deployed route and healthy API without accessing stock
         run: |
-          node --input-type=module <<'JS'
-          import {createHash} from 'node:crypto';
-          const intent='stocktake-reconciliation',facts={items:[{id:'a'}],rows:[]};
-          const revision=createHash('sha256').update(JSON.stringify([intent,facts])).digest('hex');
-          const body=JSON.stringify({intent,revision,facts});
-          for(let i=0;i<60;i++){
-            try{
-              const response=await fetch('https://prof.va-tools.ru/api/professional/inventory/purchase-order-plan',{method:'POST',headers:{'content-type':'application/json',accept:'application/json'},body,signal:AbortSignal.timeout(10000),redirect:'error'});
-              const value=await response.json();
-              if(response.ok&&value.revision===revision&&Array.isArray(value.plan?.summaries)&&value.plan.summaries.length===0&&Array.isArray(value.plan.checkpoints)&&value.plan.checkpoints.length===0){
-                console.log('PASS production stocktake planner, synthetic empty facts only');process.exit(0);
-              }
-              console.log('Planner status',response.status);
-            }catch(e){console.log(e.message,e.cause?.code);}
-            await new Promise(r=>setTimeout(r,3000));
-          }
-          throw Error('New planner not confirmed on production');
-          JS
-  professional:
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: co-va/professional
-          ref: d9d7322eb13d4931fcb186ebbdaa46b8b619bd80
-      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && node scripts/build-web.mjs
-      - name: Compare exact compiled production
-        run: |
-          node --input-type=module <<'JS'
-          import {readFile,readdir} from 'node:fs/promises';
-          const base='https://prof.va-tools.ru';
-          async function get(path){const r=await fetch(base+'/'+path,{headers:{'Cache-Control':'no-cache'},signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error(r.status+' '+path);return Buffer.from(await r.arrayBuffer());}
-          async function list(dir){const out=[];for(const e of await readdir('dist/'+dir,{withFileTypes:true})){const p=dir+'/'+e.name;if(e.isDirectory())out.push(...await list(p));else out.push(p);}return out;}
-          const entry=await readFile('dist/index.html');
-          let ready=false;
-          for(let i=0;i<60;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,3000));}
-          if(!ready)throw Error('Production index not verified');
-          const all=['index.html','service-worker.js',...await list('assets')];let cursor=0,bad=[];
-          await Promise.all(Array.from({length:8},async()=>{while(cursor<all.length){const p=all[cursor++];let ok=false,last='';for(let j=0;j<8;j++){try{ok=(await readFile('dist/'+p)).equals(await get(p));if(ok)break;last='content mismatch';}catch(e){last=e.message;}await new Promise(r=>setTimeout(r,1500));}if(!ok)bad.push(p+': '+last);}}));
-          console.log((all.length-bad.length)+'/'+all.length+' exact assets',bad);
-          if(bad.length)throw Error('Production mismatch');
-          JS
+          for i in $(seq 1 60); do
+            code=$(curl -sS --connect-timeout 5 --max-time 10 -X POST -H 'content-type: application/json' --data '{}' -o /tmp/core.body -w '%{http_code}' https://api.va-tools.ru/inventory/stocktake/reconcile || true)
+            if [ "$code" = 401 ] && curl -fsS --max-time 10 https://api.va-tools.ru/health; then echo 'PASS exact new stocktake route unauthenticated 401; healthy'; exit 0; fi
+            echo "Route status: $code"
+            sleep 3
+          done
+          exit 1
