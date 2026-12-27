@@ -1,3 +1,4 @@
+import { remapRecordProcedure, remapRecordSettlement, remapRecordFinanceOperation } from './record-procedure-correction';
 import { planProfessionalStock, requestedRecipeItems } from '../inventory/professional-record-stock-plan';
 import { readProfessionalRecordStockFacts } from '../inventory/professional-record-stock-facts';
 import { captureOwnedState, restoreOwnedState, TransferState } from '../data-transfer/restore-state';
@@ -121,7 +122,7 @@ export class RecordService {
     };
   }
 
-  private settlementSources(procedures: JsonObject[], products: JsonObject[]) {
+  private settlementSources(procedures: JsonObject[], products: JsonObject[]): JsonObject[] {
     return [
       ...procedures.map((item) => ({ ...item, sourceType: 'procedure', sourceId: text(item?.id) })),
       ...products.map((item) => ({ ...item, sourceType: 'product', sourceId: text(item?.id) })),
@@ -773,6 +774,95 @@ export class RecordService {
     return {recordId,...written.recipe};
   }
 
+  /** Replace the identity of one performed service while keeping the visit's
+   * financial, inventory and lifecycle facts. The owner selects the exact pair. */
+  async correctProcedure(tenantId: string, recordId: string, body: unknown,
+    actor: { platformAccountId: string; role: string }) {
+    const input = objectValue(body);
+    const id = text(recordId), oldId = text(input.fromProcedureId), nextId = text(input.toProcedureId);
+    const requestId = text(input.requestId);
+    if (!id || !oldId || !nextId || oldId === nextId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId))
+      throw new BadRequestException('Укажите прежнюю и новую услугу.');
+    return this.prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${id} FOR UPDATE`;
+      const where = { tenantId_recordId: { tenantId, recordId: id } };
+      const row = await tx.record.findUnique({ where });
+      if (!row) throw new BadRequestException('Запись не найдена.');
+      const current = objectValue(row.data);
+      const eventWhere = { tenantId_eventId: { tenantId, eventId: requestId } };
+      const previous = await tx.recordEvent.findUnique({ where: eventWhere });
+      const settlementWhere = { tenantId_sourceType_sourceId: { tenantId, sourceType: 'record', sourceId: id } };
+      if (previous) {
+        const event = objectValue(previous.data), payload = objectValue(event.payload);
+        if (previous.recordId !== id || event.type !== 'procedure-corrected' ||
+            text(payload.before?.id) !== oldId || text(payload.after?.id) !== nextId ||
+            text(current.procedureCorrectionRevision) !== requestId)
+          throw new ConflictException('Запись уже изменена. Обновите её.');
+        const settlement = await tx.financeSettlement.findUnique({ where: settlementWhere });
+        return { record: current, event, settlement: settlement?.data ?? null };
+      }
+      const events = await tx.recordEvent.findMany({ where: { tenantId, recordId: id } });
+      const lifecycle = this.projectLifecycle(current, events.map(event => objectValue(event.data)));
+      if (lifecycle.status === 'cancelled')
+        throw new BadRequestException('Отменённую запись нельзя исправить.');
+      // Keep the actual duration, recipe and other visit facts. Only the new
+      // catalog identity and its available price replace the incorrect service.
+      const [catalogItem] = await this.procedures.snapshots(tenantId, text(current.workplaceId), [nextId]);
+      const next = { id: nextId, name: text(catalogItem?.name) };
+      if (!next.name) throw new BadRequestException('Услуга не найдена.');
+      const before = arrayValue(current.procedures).find(item => text(item?.id) === oldId);
+      const corrected = remapRecordProcedure(current, oldId, next);
+      const targetMovement = await tx.inventoryMovement.findFirst({ where: { tenantId, sourceType: 'record-consumption',
+        sourceId: id, procedureKey: nextId }, select: { id: true } });
+      if (targetMovement) throw new ConflictException('У новой услуги уже есть сохранённый расход. Обновите запись.');
+      const settlementRow = await tx.financeSettlement.findUnique({ where: settlementWhere });
+      const currentSettlement = settlementRow?.data ?? await this.bookingSettlement(tenantId, objectValue(current.person),
+        current.date, arrayValue(current.procedures), arrayValue(current.products), current.loyaltyProgram, text(current.source) === 'account-journal');
+      const linked = objectValue(remapRecordSettlement(currentSettlement, oldId, next));
+      const priorItem = arrayValue(linked.items).find(item =>
+        text(item.sourceType || 'procedure') === 'procedure' && text(item.sourceId || item.id) === nextId);
+      if (!priorItem) throw new ConflictException('Не удалось однозначно определить расчёт прежней услуги.');
+      // A variable-price service has no catalog price: retain the known visit
+      // price until explicitly corrected in the ordinary price editor.
+      const catalogPrice = catalogItem.cost === '' || catalogItem.cost == null ? NaN : Number(catalogItem.cost);
+      const price = Number.isFinite(catalogPrice) ? catalogPrice : priorItem.price;
+      corrected.procedures = arrayValue(corrected.procedures).map(item => text(item.id) === nextId
+        ? { ...item, cost: price, ...(Number.isFinite(catalogPrice) ? { priceText: catalogItem.priceText } : {}) } : item);
+      // Reprice exactly one matched line using the existing Professional
+      // planner and its saved discount; unaffected settlement lines stay facts.
+      const repriced = await this.finance.repriceSettlement([{ sourceType: 'procedure', sourceId: nextId,
+        name: next.name, cost: price }], { ...linked, items: [priorItem] }, priorItem.pricePercent ?? 0);
+      if (repriced.items?.length !== 1) throw new ConflictException('Не удалось пересчитать стоимость услуги.');
+      const settlement = await this.finance.prepareRecordSettlement({ ...linked, items: arrayValue(linked.items).map(item =>
+        text(item.sourceType || 'procedure') === 'procedure' && text(item.sourceId || item.id) === nextId ? repriced.items[0] : item) });
+      const operations = await tx.financeOperation.findMany({ where: { tenantId, sourceType: 'record', sourceId: id,
+        kind: { in: ['payment', 'refund'] } } });
+      const operationLinks = operations.map(operation => ({ operation,
+        data: remapRecordFinanceOperation(operation.data, oldId, next) }));
+      const at = new Date().toISOString();
+      const stored = { ...corrected, updatedAt: at, procedureCorrectionRevision: requestId };
+      const event = { id: requestId, recordId: id, type: 'procedure-corrected', category: 'action', at,
+        source: 'professional', actor: { type: 'professional', accountId: actor.platformAccountId, profileId: '' },
+        subject: this.subject(objectValue(current.person)),
+        payload: { before: { id: oldId, name: text(before?.name), price: before?.cost ?? null }, after: { ...next, price } } };
+      await tx.record.update({ where, data: { data: json(stored) } });
+      await this.finance.persistPreparedRecordSettlement(tx, tenantId, id, settlement);
+      const performed = lifecycle.attendance !== 'no-show' && (lifecycle.attendance === 'arrived' || events.some(entry => text(objectValue(entry.data).type) === 'completed'));
+      await this.finance.reconcileExistingOperationDebt(tx, tenantId, 'record', id, new Date(at), performed ? stored : undefined);
+      for (const { operation, data } of operationLinks) {
+        if (!sameJson(operation.data, data))
+          await tx.financeOperation.update({ where: { id: operation.id }, data: { data: json(data) } });
+      }
+      // The physical ledger and quantities are not touched. Re-attribute the
+      // exact previous consumption/correction documents, including their date.
+      await tx.inventoryMovement.updateMany({ where: { tenantId, sourceType: 'record-consumption',
+        sourceId: id, procedureKey: oldId }, data: { procedureKey: nextId } });
+      await tx.recordEvent.create({ data: { tenantId, eventId: requestId, recordId: id,
+        position: Math.max(0, ...events.map(entry => entry.position)) + 1, data: json(event) } });
+      return { record: stored, event, settlement };
+    }, { isolationLevel: 'Serializable', timeout: 12000 });
+  }
+
   async upsertFromOwner(tenantId: string, recordId: string, body: unknown) {
     const source = objectValue(body);
     const incoming = clone(objectValue(source.record ?? source));
@@ -884,9 +974,17 @@ export class RecordService {
     // A moved, unpaid visit is re-priced; a paid calculation remains history.
     const repriceUnpaidVisit = visitPriceChanged
       && (await this.finance.recordSettlementPaymentState(tenantId, id, currentSettlement)).paid <= 0.009;
+    // The existing price editor saves the authoritative per-service settlement
+    // before updating the Record snapshot. Duration and matching price writes
+    // must not erase a saved historical discount or reprice an unrelated line.
+    const priced = arrayValue(currentSettlement.items);
+    const samePrices = priced.length === nextSettlementSources.length && nextSettlementSources.every(item =>
+      priced.some(saved => text(saved.sourceType || 'procedure') === text(item.sourceType)
+        && text(saved.sourceId || saved.id) === text(item.sourceId)
+        && Number(saved.price) === Number(item.cost ?? item.price)));
     const settlement = personChanged
       ? await this.bookingSettlement(tenantId, person, date, procedures, products, loyaltyProgram, text(current.source) === 'account-journal')
-      : (refreshProcedures || productsChanged || programChanged || repriceUnpaidVisit)
+      : ((refreshProcedures && !samePrices) || productsChanged || programChanged || repriceUnpaidVisit)
         ? await this.finance.repriceSettlement(nextSettlementSources, currentSettlement, nextPricePercent)
         : null;
 
@@ -918,6 +1016,8 @@ export class RecordService {
       await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId" = ${tenantId} AND "recordId" = ${id} FOR UPDATE`;
       const latest = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: id } } });
       const saved = objectValue(latest?.data);
+      if (text(saved.procedureCorrectionRevision) && (text(incoming.procedureCorrectionRevision) !== text(saved.procedureCorrectionRevision) || text(current.procedureCorrectionRevision) !== text(saved.procedureCorrectionRevision)))
+        throw new ConflictException('Услуга записи уже исправлена. Обновите запись.');
       if (Array.isArray(saved.consumableTemplates)) {
         const ids = new Set(procedures.map(p => text(p.id)));
         if (saved.consumableTemplates.some((template: JsonObject) => !ids.has(text(template.procedureId))))

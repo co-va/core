@@ -472,6 +472,90 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
   assert.deepEqual(await accountRecords(whole),[]);
   await unaffected();
   console.log('PASS: actual paid deposit card delete and full client chain delete; unrelated client, deposit and receipt retained');
+
+  // Historical procedure identity, corrected catalog price, same actual visit,
+  // receipt date, amount and stock document. No duplicate cash/refund/consumption.
+  const operational=await db.businessOperationalState.findUnique({where:{tenantId}});
+  const color={id:'color-correction',name:'Окраска',duration:120,cost:{mode:'amount',amount:9000},workplaces:[{workplaceId:'studio'}]};
+  const roots={id:'roots-correction',name:'Окраска корней',duration:60,cost:{mode:'amount',amount:7000},workplaces:[{workplaceId:'studio'}]};
+  const premium={id:'premium-correction',name:'Окраска длинных волос',duration:180,cost:{mode:'amount',amount:11000},workplaces:[{workplaceId:'studio'}]};
+  await db.businessOperationalState.update({where:{tenantId},data:{data:{...operational.data,procedures:[...operational.data.procedures,color,roots,premium]}}});
+  const dye='procedure-correction-dye';
+  await db.inventoryItem.create({data:{tenantId,itemId:dye,name:'Краситель',position:3,unit:'г',canSell:false}});
+  await db.$transaction(tx=>inventory.createMovementInTx(tx,tenantId,{kind:'RECEIPT',occurredAt:'2026-10-01T10:00:00Z',
+    lines:[{itemId:dye,quantity:100,unitCost:10}]}),{timeout:30000});
+  const serviceRows=async id=>await db.inventoryMovement.findMany({where:{tenantId,sourceType:'record-consumption',sourceId:id},include:{lines:true},orderBy:{movementId:'asc'}});
+  const physicalFacts=rows=>rows.map(({procedureKey,updatedAt,...row})=>row);
+  const financialFacts=rows=>rows.map(({data,updatedAt,...row})=>({...row,amounts:{total:data.total,serviceAmount:data.serviceAmount,tips:data.tips,allocations:data.allocations,depositAllocations:data.depositAllocations,personalAccountAmount:data.personalAccountAmount}}));
+  const addCompleted=async id=>{
+    for(const type of ['arrived','completed']){
+      const eventId=randomUUID();await request('PUT','/business-state/record-events/'+eventId,{event:{id:eventId,recordId:id,type,at:'2026-11-14T14:00:00Z'}});
+    }
+  };
+  const makePast=async (person)=>create(person,{procedureIds:[color.id],date:'2026-11-14',from:'12:00'});
+  const correction=async(row,to,requestId=randomUUID())=>request('PUT','/business-state/records/'+row.id+'/procedure-correction',
+    {fromProcedureId:color.id,toProcedureId:to,requestId});
+  for(const [target,expected] of [[roots,7000],[premium,11000]]){
+    const row=await makePast(client.person);
+    await request('PUT','/business-state/records/'+row.id+'/consumables',{templates:[{procedureId:color.id,groups:[{name:'Корни',items:[{itemId:dye,quantity:10,unit:'г'}]}]}],note:'Исторический рецепт'});
+    const operation=await pay(row,{allocations:[{walletId:'cash',walletName:'Касса',amount:9000}]});
+    await addCompleted(row.id);
+    const beforeMoneyRows=await facts(row),beforeStockRows=await serviceRows(row.id),beforeQuantity=await stock(dye);
+    assert.ok(beforeStockRows.length>0);
+    const eventCount=await db.recordEvent.count({where:{tenantId,recordId:row.id}});
+    const command=randomUUID(),receipt=await correction(row,target.id,command);
+    assert.equal(receipt.record.date,row.record.date);assert.equal(receipt.record.from,row.record.from);assert.equal(receipt.record.to,row.record.to);
+    assert.equal(receipt.record.procedures[0].duration,120);assert.equal(receipt.record.procedures[0].id,target.id);
+    assert.equal(receipt.record.procedures[0].cost,expected);assert.equal(receipt.settlement.planTotal,expected);
+    assert.equal(receipt.record.consumableTemplates[0].procedureId,target.id);assert.equal(receipt.record.consumablesNote,'Исторический рецепт');
+    const afterMoneyRows=await facts(row),afterStockRows=await serviceRows(row.id);
+    assert.deepEqual(financialFacts(afterMoneyRows),financialFacts(beforeMoneyRows));
+    assert.deepEqual(physicalFacts(afterStockRows),physicalFacts(beforeStockRows));assert.equal(await stock(dye),beforeQuantity);
+    assert.ok(afterStockRows.every(movement=>movement.procedureKey===target.id));
+    const paidOp=afterMoneyRows.find(op=>op.operationId===operation.operationId);
+    assert.equal(paidOp.data.settlement.items[0].sourceId,target.id);
+    assert.ok(paidOp.data.positionMovements?.some(part=>part.positionId===target.id));
+    assert.equal((await finance.recordSettlementPaymentState(tenantId,row.id,receipt.settlement)).paid,9000);
+    assert.equal((await finance.recordSettlementPaymentState(tenantId,row.id,receipt.settlement)).due,Math.max(0,expected-9000));
+    const debtRows=()=>db.$queryRaw`SELECT "id", "outstandingAmount", "closedAt" FROM "LoyaltyPersonalAccountDebt" WHERE "tenantId"=${tenantId} AND "sourceType"='record' AND "sourceId"=${row.id}`;
+    const correctedDebt=await debtRows();
+    assert.equal(correctedDebt.length,expected>9000?1:0);
+    if(expected>9000)assert.equal(Number(correctedDebt[0].outstandingAmount),2000);
+    const matching=(await accountRecords(client)).find(item=>item.id===row.id);
+    assert.equal(matching.procedures[0].id,target.id);
+    assert.equal(await db.recordEvent.count({where:{tenantId,recordId:row.id}}),eventCount+1);
+    await correction(row,target.id,command);
+    assert.equal(await db.recordEvent.count({where:{tenantId,recordId:row.id}}),eventCount+1);
+    await request('PUT','/business-state/records/'+row.id,{record:row.record},ownerToken,409);
+    await request('PUT','/finance/settlements/record/'+row.id,{settlement:row.settlement},ownerToken,409);
+    const manual=await finance.calculateSettlement([{sourceType:'procedure',sourceId:target.id,name:target.name,price:6500}]);
+    await request('PUT','/finance/settlements/record/'+row.id,{settlement:manual});
+    await request('PUT','/business-state/records/'+row.id,{record:{...receipt.record,procedures:receipt.record.procedures.map(item=>({...item,cost:6500}))}});
+    assert.equal((await db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:'record',sourceId:row.id}}})).data.planTotal,6500);
+    assert.deepEqual(financialFacts(await facts(row)),financialFacts(beforeMoneyRows));
+    const adjustedDebt=await debtRows();if(expected>9000){assert.equal(adjustedDebt.length,1);assert.equal(adjustedDebt[0].id,correctedDebt[0].id);assert.equal(Number(adjustedDebt[0].outstandingAmount),0);assert.ok(adjustedDebt[0].closedAt);}
+    if(expected<9000){
+      // Only after the explicit existing payment editor confirms: same
+      // wallet, date, original amount; owner chooses to classify excess Tips.
+      await request('PUT','/finance/operations/'+operation.operationId,{allocations:[{walletId:'cash',walletName:'Касса',amount:9000}],
+        serviceAmount:6500,tips:2500,occurredAt:paidOp.occurredAt.toISOString()});
+      const explicit=(await facts(row)).find(item=>item.operationId===operation.operationId);
+      assert.equal(explicit.data.total,9000);assert.equal(explicit.data.serviceAmount,6500);assert.equal(explicit.data.tips,2500);
+      assert.equal(explicit.ledgerEntries.reduce((sum,entry)=>sum+Number(entry.amount),0),9000);
+      assert.equal(explicit.occurredAt.toISOString(),paidOp.occurredAt.toISOString());
+      assert.equal(await db.financeOperation.count({where:{tenantId,sourceType:'record',sourceId:row.id}}),1);
+    }
+
+  }
+  const freeRow=await makePast(other.person);
+  const freeSettlement=await finance.calculateSettlement([{sourceType:'procedure',sourceId:color.id,name:color.name,price:9000,correctionMode:'percent',correctionPercent:100}]);
+  await request('PUT','/finance/settlements/record/'+freeRow.id,{settlement:freeSettlement});
+  await addCompleted(freeRow.id);
+  const free=await correction(freeRow,roots.id);
+  assert.equal(free.record.procedures[0].cost,7000);assert.equal(free.settlement.planTotal,0);
+  assert.equal(free.settlement.items[0].correctionPercent,100);assert.equal((await facts(freeRow)).length,0);
+  console.log('PASS: historical service 9000→7000 and 9000→11000, ledger/recipe/date intact, retry/stale input safe, manual price after payment, 100% discount without invented payment');
+
  }finally{
   await api.close();
   if(tenant){await db.inventoryMovement.deleteMany({where:{tenantId:tenant.id}});await db.inventoryItem.deleteMany({where:{tenantId:tenant.id}});

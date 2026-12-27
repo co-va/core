@@ -198,6 +198,12 @@ export class BusinessStateController {
     return this.businessState.saveRecordConsumables(request.auth!.tenantId, recordId, body);
   }
 
+  @Put('records/:recordId/procedure-correction')
+  correctRecordProcedure(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string, @Body() body: unknown) {
+    const auth = request.auth!;
+    return this.businessState.correctRecordProcedure(auth.tenantId, recordId, body, { platformAccountId: auth.platformAccountId, role: auth.role });
+  }
+
   @Put('records/:recordId')
   async upsertRecord(@Req() request: AuthenticatedRequest, @Param('recordId') recordId: string, @Body() body: unknown) {
     const tenantId = request.auth!.tenantId;

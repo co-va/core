@@ -1,3 +1,4 @@
+import { assertCorrectedRecordSettlement } from '../record/record-procedure-correction';
 import {serializableTransaction} from './serializable-transaction';
 import { planProfessionalCashComponents,
   mapProfessionalDepositPlans, planProfessionalDepositHistory, planProfessionalOperationChange,
@@ -376,9 +377,30 @@ export class FinanceService {
     const id = text(sourceId);
     if (!type || !id) throw new BadRequestException('У расчёта отсутствует источник');
     await this.serializable(async (tx) => {
+      let performedRecord: JsonObject | undefined;
+      if (type === 'record') {
+        await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${id} FOR UPDATE`;
+        const record = await tx.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: id } } });
+        assertCorrectedRecordSettlement(record?.data, settlement);
+        if (record) {
+          const fact = objectValue(record.data);
+          const events = await tx.recordEvent.findMany({ where: { tenantId, recordId: id }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }] });
+          let arrived = text(fact.historicalVisit) === 'Пришёл', cancelled = ['Отменил','Удалена'].includes(text(fact.historicalAction));
+          for (const entry of events) {
+            const event = text(objectValue(entry.data).type);
+            if (event === 'arrived' || event === 'completed') arrived = true;
+            if (event === 'no-show' || event === 'attendance-cleared') arrived = false;
+            if (event === 'cancelled') cancelled = true;
+          }
+          if (arrived && !cancelled) performedRecord = fact;
+        }
+      }
       const paid = Math.max(0, await this.serviceNet(tx, tenantId, type, id));
-      if (money(settlement.planTotal) + 0.009 < paid) throw new BadRequestException('Расчёт нельзя уменьшить ниже уже оплаченной суммы. Сначала выполните возврат или отмените ошибочную оплату.');
+      // Record price correction is an obligation change, not a money movement.
+      // A lower total is a real overpayment; non-Record sources retain the old guard.
+      if (type !== 'record' && money(settlement.planTotal) + 0.009 < paid) throw new BadRequestException('Расчёт нельзя уменьшить ниже уже оплаченной суммы. Сначала выполните возврат или отмените ошибочную оплату.');
       await this.persistVerifiedSettlement(tx, tenantId, type, id, settlement);
+      if (type === 'record') await this.reconcileExistingOperationDebt(tx, tenantId, type, id, new Date(), performedRecord);
     });
     return this.snapshot(tenantId);
   }
@@ -1512,13 +1534,21 @@ export class FinanceService {
     } else if (!['payment','refund'].includes(current.kind)) {
       ({ data:nextData, entries:nextEntries }=await this.prepareSpecialFinance(tenantId,{...input,kind:current.kind},currentData,true));
     } else if (current.kind === 'payment') {
-      const settlement = await validSettlement(currentData.settlement);
+      const currentSourceSettlement = current.sourceType === 'record' ? await this.prisma.financeSettlement.findUnique({ where: { tenantId_sourceType_sourceId: { tenantId, sourceType: current.sourceType, sourceId: current.sourceId } } }) : null;
+      const settlement = await validSettlement(currentSourceSettlement?.data ?? currentData.settlement);
       if (!settlement) throw new BadRequestException('У оплаты отсутствует расчёт');
       const { allocations, cashAllocated, cashServiceAmount, serviceAmount, tips } = await planProfessionalPaymentFunding({
         allocations:input.allocations ?? currentData.allocations, tips:input.tips ?? currentData.tips, serviceAmount:input.serviceAmount,
       }, false);
       const otherPaid = await this.serviceNet(this.prisma, tenantId, current.sourceType, current.sourceId, current.operationId);
-      recheckFunds = async (tx) => await this.serviceNet(tx, tenantId, current.sourceType, current.sourceId, current.operationId) === otherPaid;
+      recheckFunds = async (tx) => {
+        if (await this.serviceNet(tx, tenantId, current.sourceType, current.sourceId, current.operationId) !== otherPaid) return false;
+        if (currentSourceSettlement) {
+          const latestSettlement = await tx.financeSettlement.findUnique({ where: { tenantId_sourceType_sourceId: { tenantId, sourceType: current.sourceType, sourceId: current.sourceId } } });
+          if (!latestSettlement || latestSettlement.updatedAt.getTime() !== currentSourceSettlement.updatedAt.getTime()) return false;
+        }
+        return true;
+      };
       const { prepayment } = await planProfessionalOperationChange({ mode:'payment-correction', planTotal:settlement.planTotal,
         otherPaid, serviceAmount, tips, occurredAt, prepayment:currentData.paymentTiming==='prepayment' });
       const components = await planProfessionalCashComponents(allocations, cashServiceAmount, tips);
@@ -1581,18 +1611,25 @@ export class FinanceService {
     return this.snapshot(tenantId);
   }
 
-  private async reconcileExistingOperationDebt(tx:Prisma.TransactionClient,tenantId:string,sourceType:string,sourceId:string,occurredAt:Date) {
+  async reconcileExistingOperationDebt(tx:Prisma.TransactionClient,tenantId:string,sourceType:string,sourceId:string,occurredAt:Date,performedRecord?:JsonObject) {
     const existing=await tx.$queryRaw<Array<{personKey:string;data:unknown}>>`
       SELECT "personKey","data" FROM "LoyaltyPersonalAccountDebt" WHERE "tenantId"=${tenantId}
         AND "sourceType"=${sourceType} AND "sourceId"=${sourceId} FOR UPDATE`;
-    if(!existing[0])return;
+    if(!existing[0]&&!performedRecord)return;
+    const person=objectValue(performedRecord?.person),candidateOwner=text(person.key)||text(person.id);
+    // A real completed visit may acquire a debt on correction; it is the
+    // existing single debt row keyed by Record, never an added cash movement.
+    const ownerRow = !existing[0] && candidateOwner ? await tx.person.findUnique({ where:{tenantId_key:{tenantId,key:candidateOwner}},select:{key:true} }) : null;
+    const owner=existing[0]?.personKey || ownerRow?.key || '';
+    if(!owner)return;
     const settlement=await tx.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType,sourceId}}});
-    const data=objectValue(existing[0].data),saved=objectValue(settlement?.data||data.settlement);
+    const data=objectValue(existing[0]?.data),saved=objectValue(settlement?.data||data.settlement);
     if(saved.planTotal==null)throw new ConflictException('Не удалось сверить сумму задолженности. Операция не выполнена.');
     const paid=await this.serviceNet(tx,tenantId,sourceType,sourceId);
     const projection=await planProfessionalSettlementExecution({planTotal:saved.planTotal,paid,occurredAt});
-    await syncPersonalAccountDebt(tx,{tenantId,personKey:existing[0].personKey,sourceType,sourceId,
-      outstandingAmount:projection.remainingDue,occurredAt,data:{...data,settlement:saved}});
+    if(!existing[0]&&projection.remainingDue<=0.009)return;
+    await syncPersonalAccountDebt(tx,{tenantId,personKey:owner,sourceType,sourceId,
+      outstandingAmount:projection.remainingDue,occurredAt,data:{...data,...(performedRecord?{workplace:text(performedRecord.workplaceId)}:{}),settlement:saved}});
   }
 
   async cancelOperation(tenantId: string, operationId: string, body: unknown) {
