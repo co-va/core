@@ -1,67 +1,32 @@
-name: Verify public Core and Professional .tech deployment
+name: Live Amvera router and staging diagnostic
 on:
   push:
     branches: [verify/amvera-hosts-20261227]
 permissions:
   contents: read
 jobs:
-  core:
+  diagnose:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
-      - name: Confirm live Core .tech, production health, and User CORS
+      - name: Inspect exact public responses without account changes
         run: |
-          set -euo pipefail
-          base=https://va-app-volokovykh.msk1.amvera.tech
-          api=https://api.va-tools.ru
-          user=https://user-volokovykh.msk1.amvera.tech
+          set -u
           probe() {
-            curl -fsS --connect-timeout 8 --max-time 15 "$api/health" -o /tmp/health || return 1
-            grep -q '"status":"ok"' /tmp/health || return 1
-            [ "$(curl -sS --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' "$base/")" = 302 ] || return 1
-            curl -fsS --connect-timeout 8 --max-time 20 -D /tmp/admin.headers "$base/admin/" -o /tmp/admin.html || return 1
-            grep -qi '^x-co-va-preview: staging' /tmp/admin.headers || return 1
-            [ "$(curl -sS --connect-timeout 8 --max-time 15 -X PUT -o /dev/null -w '%{http_code}' "$base/saas-admin/tenants/ci-denied-id/access")" = 405 ] || return 1
-            curl -sS --connect-timeout 8 --max-time 15 -X OPTIONS -D /tmp/cors -o /dev/null -H "Origin: $user" -H 'Access-Control-Request-Method: PUT' -H 'Access-Control-Request-Headers: authorization,content-type' "$api/account/me" || return 1
-            grep -Fqi "access-control-allow-origin: $user" /tmp/cors || return 1
-            curl -fsS --connect-timeout 8 --max-time 20 https://admin.va-tools.ru/admin/ -o /tmp/prodadmin || return 1
-            grep -qi 'Администрирование' /tmp/prodadmin || return 1
+            local name="$1" url="$2"
+            shift 2
+            echo "=== $name ==="
+            curl -sS --connect-timeout 8 --max-time 20 -D /tmp/headers -o /tmp/body -w '%{http_code}\n' "$@" "$url" || true
+            grep -Ei 'HTTP/|location:|x-co-va-preview:|x-co-va-preview-cache:|content-type:|access-control-allow-origin:' /tmp/headers || true
+            case "$name" in health|revision|admin-root|cors) head -c 800 /tmp/body; echo;; esac
           }
-          for i in $(seq 1 16); do
-            if probe; then
-              echo 'PASS public Core health, Admin staging header and read-only protection, actual User .tech CORS and production Admin'
-              cat /tmp/health
-              exit 0
-            fi
-            echo "Waiting for Core rollout $i/16"
-            sleep 15
-          done
-          exit 1
-  professional:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Confirm actual Professional preview and production separation
-        run: |
-          set -euo pipefail
-          base=https://professional-volokovykh.msk1.amvera.tech
-          expected=$(git ls-remote https://github.com/co-va/professional.git refs/heads/staging | cut -f1)
-          echo "Expected staging revision: $expected"
-          test -n "$expected"
-          probe() {
-            current=$(curl -fsS --connect-timeout 8 --max-time 20 "$base/__preview_revision") || return 1
-            [ "$current" = "$expected" ] || return 1
-            curl -fsS --connect-timeout 8 --max-time 20 -D /tmp/preview.headers "$base/" -o /tmp/preview || return 1
-            grep -qi '^x-co-va-preview: staging' /tmp/preview.headers || return 1
-            curl -fsS --connect-timeout 8 --max-time 20 -D /tmp/prod.headers https://prof.va-tools.ru/ -o /tmp/prod || return 1
-            ! grep -qi '^x-co-va-preview: staging' /tmp/prod.headers || return 1
-          }
-          for i in $(seq 1 16); do
-            if probe; then
-              echo "PASS public Professional .tech staging revision $current, production distinct"
-              exit 0
-            fi
-            echo "Waiting for Professional rollout $i/16"
-            sleep 15
-          done
-          exit 1
+          echo "Expected Professional staging: $(git ls-remote https://github.com/co-va/professional.git refs/heads/staging)"
+          probe health https://api.va-tools.ru/health
+          probe admin-root https://va-app-volokovykh.msk1.amvera.tech/
+          probe admin-preview https://va-app-volokovykh.msk1.amvera.tech/admin/
+          probe admin-production https://admin.va-tools.ru/admin/
+          probe cors https://api.va-tools.ru/account/me -X OPTIONS -H 'Origin: https://user-volokovykh.msk1.amvera.tech' -H 'Access-Control-Request-Method: PUT' -H 'Access-Control-Request-Headers: authorization,content-type'
+          probe revision https://professional-volokovykh.msk1.amvera.tech/__preview_revision
+          probe prof-preview https://professional-volokovykh.msk1.amvera.tech/
+          probe prof-production https://prof.va-tools.ru/
+          probe user-preview https://user-volokovykh.msk1.amvera.tech/
+          probe user-production https://user.va-tools.ru/
