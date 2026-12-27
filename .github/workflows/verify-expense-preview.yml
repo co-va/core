@@ -1,32 +1,31 @@
-name: Live Amvera router and staging diagnostic
+name: Render approved User Apple touch icon
 on:
   push:
     branches: [verify/amvera-hosts-20261227]
 permissions:
   contents: read
 jobs:
-  diagnose:
+  raster:
     runs-on: ubuntu-latest
     steps:
-      - name: Inspect exact public responses without account changes
+      - name: Fetch exact approved User SVG and render without redesign
         run: |
-          set -u
-          probe() {
-            local name="$1" url="$2"
-            shift 2
-            echo "=== $name ==="
-            curl -sS --connect-timeout 8 --max-time 20 -D /tmp/headers -o /tmp/body -w '%{http_code}\n' "$@" "$url" || true
-            grep -Ei 'HTTP/|location:|x-co-va-preview:|x-co-va-preview-cache:|content-type:|access-control-allow-origin:' /tmp/headers || true
-            case "$name" in health|revision|admin-root|cors) head -c 800 /tmp/body; echo;; esac
-          }
-          echo "Expected Professional staging: $(git ls-remote https://github.com/co-va/professional.git refs/heads/staging)"
-          probe health https://api.va-tools.ru/health
-          probe admin-root https://va-app-volokovykh.msk1.amvera.tech/
-          probe admin-preview https://va-app-volokovykh.msk1.amvera.tech/admin/
-          probe admin-production https://admin.va-tools.ru/admin/
-          probe cors https://api.va-tools.ru/account/me -X OPTIONS -H 'Origin: https://user-volokovykh.msk1.amvera.tech' -H 'Access-Control-Request-Method: PUT' -H 'Access-Control-Request-Headers: authorization,content-type'
-          probe revision https://professional-volokovykh.msk1.amvera.tech/__preview_revision
-          probe prof-preview https://professional-volokovykh.msk1.amvera.tech/
-          probe prof-production https://prof.va-tools.ru/
-          probe user-preview https://user-volokovykh.msk1.amvera.tech/
-          probe user-production https://user.va-tools.ru/
+          set -euo pipefail
+          curl -fsS https://raw.githubusercontent.com/co-va/user/b1880f3fcfc4ba63355146ef5273b72e89fe2fb2/user-icon.svg -o user-icon.svg
+          npm install --no-save --no-package-lock playwright@1.56.1
+          npx playwright install chromium
+          node --input-type=module <<'JS'
+          import fs from 'node:fs/promises';
+          import { chromium } from 'playwright';
+          const svg = await fs.readFile('user-icon.svg','utf8');
+          const browser = await chromium.launch({headless:true,args:['--no-sandbox']});
+          const page = await browser.newPage({viewport:{width:180,height:180},deviceScaleFactor:1});
+          await page.setContent('<style>html,body{margin:0;width:180px;height:180px;background:#020202}svg{display:block;width:180px;height:180px}</style>'+svg);
+          await page.screenshot({path:'apple-touch-icon.png'});
+          await browser.close();
+          const bytes=await fs.readFile('apple-touch-icon.png');
+          if(bytes.readUInt32BE(16)!==180||bytes.readUInt32BE(20)!==180) throw Error('Wrong icon size');
+          const base64=bytes.toString('base64');
+          for(let offset=0;offset<base64.length;offset+=500) console.log('ICON_CHUNK '+base64.slice(offset,offset+500));
+          console.log('PASS 180x180 PNG rendered from the existing approved SVG');
+          JS
