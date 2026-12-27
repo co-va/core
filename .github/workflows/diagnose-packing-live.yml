@@ -1,0 +1,24 @@
+name: Diagnose public packing deployment
+on:
+  push:
+    branches: [verify/packing-production-20261227]
+    paths: [.github/workflows/diagnose-packing-live.yml]
+permissions:
+  contents: read
+jobs:
+  public:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9aea4ff61eb0f176360af22aa7418e619b442fd9
+      - run: |
+          echo 'Expected catalog hash:'
+          sha256sum admin/commercial-catalog.js
+          for u in 'https://api.va-tools.ru/inventory/packing-plans' 'https://api.va-tools.ru/health' 'https://admin.va-tools.ru/admin/commercial-catalog.js' 'https://admin.va-tools.ru/admin/' 'https://va-app-volokovykh.msk1.amvera.tech/admin/'; do
+            echo "$u"
+            curl -LsS --max-time 12 --connect-timeout 5 -H 'Cache-Control: no-cache' -o /tmp/probe-body -w '%{http_code} %{content_type}\n' "$u?packing-check=$GITHUB_RUN_ID" || continue
+            sha256sum /tmp/probe-body
+            if [[ "$u" == *packing-plans || "$u" == *health ]]; then head -c 400 /tmp/probe-body; echo; else grep -o 'cabinet.inventory.packing' /tmp/probe-body | head -3 || true; fi
+          done
