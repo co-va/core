@@ -51,6 +51,7 @@ model Tenant {
   createdAt                DateTime                   @default(now())
   updatedAt                DateTime                   @updatedAt
   memberships              Membership[]
+  inventoryPackingPlans     InventoryPackingPlan[]
   workspaceStates          WorkspaceState[]
   profiles                 Profile[]
   bookingPublication       BookingPublication?
@@ -1562,4 +1563,25 @@ model PlatformSupportMessage {
   @@unique([threadId, direction, clientMessageId])
   @@index([threadId, createdAt])
   @@index([threadId, direction, channel, readAt])
+}
+
+
+// A planned collection of products. Never writes stock movements or stock balances.
+model InventoryPackingPlan {
+  tenantId          String
+  id                String
+  name              String
+  workplaceId       String?
+  storageLocationId String?
+  from              String?
+  to                String?
+  clients           Json
+  extras            Json
+  packed            Json
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  tenant            Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, id])
+  @@index([tenantId, updatedAt])
 }

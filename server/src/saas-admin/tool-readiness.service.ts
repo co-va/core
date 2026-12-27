@@ -34,6 +34,7 @@ export const READINESS_KEYS = [
   'cabinet.inventory.stocktake',
   'cabinet.inventory.counterparties',
   'cabinet.inventory.consumption-groups',
+  'cabinet.inventory.packing',
   'cabinet.settings.data-transfer',
   'cabinet.settings.online-booking',
   'cabinet.settings.notifications',
