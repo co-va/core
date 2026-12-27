@@ -1,28 +1,19 @@
-name: Probe Amvera preview hosts
+name: Check public VA Tools CNAME records
 on:
   push:
     branches: [verify/amvera-hosts-20261227]
 permissions:
   contents: read
 jobs:
-  host:
+  dns:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        project: [professional, user, va-app, va-app-temp]
-        suffix: [tech, dev]
     steps:
-      - name: Check HTTPS and actual response over several requests
-        env:
-          PROJECT: ${{ matrix.project }}
-          SUFFIX: ${{ matrix.suffix }}
+      - name: Read public DNS only
         run: |
-          host="${PROJECT}-volokovykh.msk1.amvera.${SUFFIX}"
-          echo "$host"
-          getent ahostsv4 "$host" | head -n 2 || true
-          for i in $(seq 1 4); do
-            curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w 'root=%{http_code} redirect=%{redirect_url} time=%{time_total}\n' "https://$host/" || true
-            if [ "$PROJECT" = va-app ]; then curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w 'health=%{http_code} time=%{time_total}\n' "https://$host/health" || true; fi
-            sleep 2
+          echo 'Nameservers'; dig +short NS va-tools.ru
+          for host in va-tools.ru www.va-tools.ru prof.va-tools.ru api.va-tools.ru admin.va-tools.ru user.va-tools.ru client.va-tools.ru app.va-tools.ru; do
+            echo "=== $host ==="
+            dig +short CNAME "$host"
+            dig +short A "$host"
+            dig @1.1.1.1 +short CNAME "$host" || true
           done
