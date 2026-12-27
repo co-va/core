@@ -122,7 +122,7 @@ export class RecordService {
     };
   }
 
-  private settlementSources(procedures: JsonObject[], products: JsonObject[]) {
+  private settlementSources(procedures: JsonObject[], products: JsonObject[]): JsonObject[] {
     return [
       ...procedures.map((item) => ({ ...item, sourceType: 'procedure', sourceId: text(item?.id) })),
       ...products.map((item) => ({ ...item, sourceType: 'product', sourceId: text(item?.id) })),
