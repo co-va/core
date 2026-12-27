@@ -1,3 +1,4 @@
+import { assertCorrectedRecordSettlement } from '../record/record-procedure-correction';
 import { serializableTransaction } from './serializable-transaction';
 import { InventoryService } from '../inventory/inventory.service';
 import { planProfessionalStock } from '../inventory/professional-record-stock-plan';
@@ -232,6 +233,7 @@ export class PaymentSettlementService {
       let condition;
       let visitStart: Date | null = null;
       let recordUnavailable = false;
+      let recordFact: JsonObject | null = null;
       let recordVisitAt: Date | null = null;
       let visitDate='';
       if (source.type === 'record') {
@@ -241,6 +243,7 @@ export class PaymentSettlementService {
         });
         if (!recordRow) throw new BadRequestException('Запись для оплаты не найдена');
         const record = objectValue(recordRow.data);
+        recordFact = record;
         recordVisitAt = visitDatePriceMoment(record.date);
         const visitDay = text(record.date).slice(0, 10);
         visitDate=visitDay;
@@ -263,6 +266,7 @@ export class PaymentSettlementService {
         condition = await resolvePersonPricePercent(tx, tenantId, person, occurredAt);
       }
       const settlement = await planProfessionalCanonicalSettlement(input.settlement, condition.percent);
+      if (recordFact) assertCorrectedRecordSettlement(recordFact, settlement);
       if (standalone && (!Array.isArray(settlement.items) || settlement.items.length!==saleItems.length ||
         saleItems.some(sale=>!settlement.items.some((row:JsonObject)=>row.sourceType==='product'&&
           row.sourceId===sale.inventoryItemId&&money(row.planAmount)===money(sale.unitPrice*sale.quantity)))))

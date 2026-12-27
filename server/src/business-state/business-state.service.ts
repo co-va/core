@@ -408,6 +408,10 @@ export class BusinessStateService {
     return this.records.persistProfessionalRecipe(tenantId,text(recordId),body);
   }
 
+  async correctRecordProcedure(tenantId: string, recordId: string, body: unknown, actor: { platformAccountId: string; role: string }) {
+    return this.records.correctProcedure(tenantId, recordId, body, actor);
+  }
+
   async upsertRecord(tenantId: string, recordId: string, body: unknown) {
     const id = text(recordId);
     if (!id) throw new BadRequestException('У записи отсутствует id');
