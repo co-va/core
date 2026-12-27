@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: co-va/user
-          ref: f252fbab1e7320cae12519891cdaad89efb2da30
+          ref: ef1ecc2615a88c4e3ec5203303daf72f7728e0e9
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
