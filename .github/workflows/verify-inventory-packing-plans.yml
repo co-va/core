@@ -1,0 +1,41 @@
+name: Verify packing plan storage and generate Admin preview
+on:
+  push:
+    branches: [verify/inventory-packing-plan-20261227-v3]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2d486134fd0dac5a644f2653ae7c93c5d0ba3be7
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --prefix server --no-audit --no-fund
+      - run: npm run prisma:generate --prefix server && npm run build --prefix server
+      - run: node scripts/check-admin-tool-readiness.mjs && node tests/admin-readiness-policy.test.mjs
+      - run: |
+          npm install --no-save --package-lock=false esbuild@0.25.12
+          node scripts/build-admin-preview.mjs
+          git diff --exit-code -- admin/index.html
+          node scripts/check-release-evidence.mjs 8263953b39f5e321860a391681756ec70763ae01 2d486134fd0dac5a644f2653ae7c93c5d0ba3be7 core
+      - run: |
+          docker compose -f docker-compose.staging.yml up -d db
+          for i in $(seq 1 30); do
+            docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging && exit 0
+            sleep 2
+          done
+          exit 1
+      - env:
+          DATABASE_URL: postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public
+          PACKING_PLAN_TEST: isolated-postgres
+        run: |
+          (cd server && npx prisma migrate deploy)
+          node --test tests/inventory-packing-plans-postgres.test.mjs
+      - if: always()
+        run: docker compose -f docker-compose.staging.yml down -v
