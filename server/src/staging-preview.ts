@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 
-export const STAGING_PREVIEW_HOST = 'va-app-volokovykh.msk1.amvera.dev';
+export const STAGING_PREVIEW_HOST = 'va-app-volokovykh.msk1.amvera.tech';
+export const STAGING_PREVIEW_HOSTS = new Set([STAGING_PREVIEW_HOST, 'va-app-volokovykh.msk1.amvera.dev']);
 
 const STAGING_RAW_BASE = 'https://raw.githubusercontent.com/co-va/core/staging';
 const PREVIEW_FETCH_TIMEOUT_MS = 8_000;
@@ -119,7 +120,7 @@ export async function stagingPreviewMiddleware(
   response: Response,
   next: NextFunction,
 ) {
-  if (requestHost(request) !== STAGING_PREVIEW_HOST) return next();
+  if (!STAGING_PREVIEW_HOSTS.has(requestHost(request))) return next();
 
   const method = request.method.toUpperCase();
   const loginRequest = method === 'POST' && request.path === '/auth/login';

@@ -12,8 +12,10 @@ const PROF_HOST = 'prof.va-tools.ru';
 const USER_HOST = 'user.va-tools.ru';
 const LANDING_HOST = 'va-tools.ru';
 const LANDING_WWW_HOST = 'www.va-tools.ru';
-const TEMP_APP_HOST = 'va-app-temp-volokovykh.msk1.amvera.dev';
-const TEMP_USER_PREVIEW_ORIGIN = 'https://user-volokovykh.msk1.amvera.dev';
+const TEMP_APP_HOST = 'va-app-temp-volokovykh.msk1.amvera.tech';
+const TEMP_APP_HOST_ALIAS = 'va-app-temp-volokovykh.msk1.amvera.dev';
+const TEMP_USER_PREVIEW_ORIGIN = 'https://user-volokovykh.msk1.amvera.tech';
+const TEMP_USER_PREVIEW_ORIGIN_ALIAS = 'https://user-volokovykh.msk1.amvera.dev';
 
 function normalizeOrigin(value: string) {
   try {
@@ -37,6 +39,7 @@ function allowedOrigins() {
       `https://${USER_HOST}`,
       `https://${API_HOST}`,
       TEMP_USER_PREVIEW_ORIGIN,
+      TEMP_USER_PREVIEW_ORIGIN_ALIAS,
     ];
   }
 
@@ -134,7 +137,7 @@ async function bootstrap() {
       return response.status(404).send('Not Found');
     }
 
-    if (host === TEMP_APP_HOST || host === APP_HOST) {
+    if (host === TEMP_APP_HOST || host === TEMP_APP_HOST_ALIAS || host === APP_HOST) {
       // The retired Professional origins redirect to the standalone application.
       // Preserve ?booking=... deep links on the guest Booking entry.
       const originalUrl = request.originalUrl || '/';
