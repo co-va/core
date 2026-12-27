@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { resolveStagingPreviewFile, stagingPreviewMiddleware, STAGING_PREVIEW_HOST } from '../server/src/staging-preview.ts';
+import { resolveStagingPreviewFile, stagingPreviewMiddleware, STAGING_PREVIEW_HOST, STAGING_PREVIEW_HOSTS } from '../server/src/staging-preview.ts';
 
 const gateway = readFileSync(new URL('../server/src/staging-preview.ts', import.meta.url), 'utf8');
 const server = readFileSync(new URL('../server/src/main.ts', import.meta.url), 'utf8');
 
-assert.equal(STAGING_PREVIEW_HOST, 'va-app-volokovykh.msk1.amvera.dev');
+assert.equal(STAGING_PREVIEW_HOST, 'va-app-volokovykh.msk1.amvera.tech');
+assert.deepEqual([...STAGING_PREVIEW_HOSTS],['va-app-volokovykh.msk1.amvera.tech','va-app-volokovykh.msk1.amvera.dev']);
 assert.equal(resolveStagingPreviewFile('/admin/'), 'admin/index.html');
 assert.equal(resolveStagingPreviewFile('/admin/admin.js'), 'admin/admin.js');
 assert.equal(resolveStagingPreviewFile('/ui/v2/v2.css'), 'ui/v2/v2.css');
@@ -27,8 +28,8 @@ assert.match(gateway, /request\.path === '\/saas-admin\/document-registry\/sync'
 assert.match(gateway, /status\(405\)/, 'Preview writes must be refused');
 assert.match(gateway, /Cache-Control', 'no-store, no-cache, must-revalidate'/);
 assert.match(server, /app\.use\(stagingPreviewMiddleware\)/);
-assert.ok(server.includes("const TEMP_USER_PREVIEW_ORIGIN = 'https://user-volokovykh.msk1.amvera.dev';"), 'Core CORS must use the exact new User preview origin');
-assert.ok(server.includes("const TEMP_APP_HOST = 'va-app-temp-volokovykh.msk1.amvera.dev';"), 'Old Professional redirect must move to the new host');
+assert.ok(server.includes("const TEMP_USER_PREVIEW_ORIGIN = 'https://user-volokovykh.msk1.amvera.tech';"), 'Core CORS must use the exact new User preview origin');
+assert.ok(server.includes("const TEMP_APP_HOST = 'va-app-temp-volokovykh.msk1.amvera.tech';"), 'Old Professional redirect must move to the new host');
 assert.doesNotMatch(gateway, /https:\/\/prof\.va-tools\.ru/);
 
  
@@ -48,10 +49,10 @@ function responseProbe() {
   };
 }
 
-async function previewRequest(path, method = 'GET') {
+async function previewRequest(path, method = 'GET', host = STAGING_PREVIEW_HOST) {
   const response = responseProbe();
   await stagingPreviewMiddleware(
-    { headers: { host: STAGING_PREVIEW_HOST }, path, method },
+    { headers: { host }, path, method },
     response,
     () => { throw new Error('Known preview route must not fall through'); },
   );
@@ -101,6 +102,9 @@ try {
 
   const blockedWrite = await previewRequest('/admin/admin.js', 'POST');
   assert.equal(blockedWrite.statusCode, 405, 'Caching must not weaken preview write restrictions');
+  const fallbackRoot=await previewRequest('/','GET','va-app-volokovykh.msk1.amvera.dev');
+  assert.equal(fallbackRoot.statusCode,302);assert.equal(fallbackRoot.body,'/admin/');
+  assert.equal((await previewRequest('/saas-admin/tenants/test/access','PUT','va-app-volokovykh.msk1.amvera.dev')).statusCode,405,'Alias retains read-only guard');
   const blockedMutation = await previewRequest('/saas-admin/tenants/test/access', 'PUT');
   assert.equal(blockedMutation.statusCode, 405, 'Admin access modification stays blocked in preview');
   const blockedPresenceGet = await previewRequest('/auth/presence', 'PUT');
