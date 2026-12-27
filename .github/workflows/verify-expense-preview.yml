@@ -1,20 +1,28 @@
-name: Verify Core stocktake production
+name: Probe Amvera preview hosts
 on:
   push:
-    branches: [verify/expense-preview-20261226]
+    branches: [verify/amvera-hosts-20261227]
 permissions:
   contents: read
 jobs:
-  core:
+  host:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [professional, user, va-app, va-app-temp]
+        suffix: [tech, dev]
     steps:
-      - name: Confirm deployed route and healthy API without accessing stock
+      - name: Check HTTPS and actual response over several requests
+        env:
+          PROJECT: ${{ matrix.project }}
+          SUFFIX: ${{ matrix.suffix }}
         run: |
-          for i in $(seq 1 60); do
-            code=$(curl -sS --connect-timeout 5 --max-time 10 -X POST -H 'content-type: application/json' --data '{}' -o /tmp/core.body -w '%{http_code}' https://api.va-tools.ru/inventory/stocktake/reconcile || true)
-            if [ "$code" = 401 ] && curl -fsS --max-time 10 https://api.va-tools.ru/health; then echo 'PASS exact new stocktake route unauthenticated 401; healthy'; exit 0; fi
-            echo "Route status: $code"
-            sleep 3
+          host="${PROJECT}-volokovykh.msk1.amvera.${SUFFIX}"
+          echo "$host"
+          getent ahostsv4 "$host" | head -n 2 || true
+          for i in $(seq 1 4); do
+            curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w 'root=%{http_code} redirect=%{redirect_url} time=%{time_total}\n' "https://$host/" || true
+            if [ "$PROJECT" = va-app ]; then curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w 'health=%{http_code} time=%{time_total}\n' "https://$host/health" || true; fi
+            sleep 2
           done
-          exit 1
