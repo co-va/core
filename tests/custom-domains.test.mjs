@@ -15,7 +15,7 @@ assert.match(main, /host === API_HOST/);
 assert.match(main, /host === ADMIN_HOST/);
 assert.match(main, /host === LANDING_HOST/);
 assert.match(main, /host === USER_HOST\) return response\.status\(404\)/);
-assert.match(main, /host === TEMP_APP_HOST \|\| host === APP_HOST/);
+assert.match(main, /host === TEMP_APP_HOST \|\| host === TEMP_APP_HOST_ALIAS \|\| host === APP_HOST/);
 assert.ok(main.includes('return response.redirect(302, `https://${PROF_HOST}${redirectPath}`);'));
 assert.match(main, /app\.use\(stagingPreviewMiddleware\)/);
 assert.doesNotMatch(main, /landingPreviewPath|publicBookingPath|booking\.html/);
