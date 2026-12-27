@@ -534,6 +534,18 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
     assert.equal((await db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:'record',sourceId:row.id}}})).data.planTotal,6500);
     assert.deepEqual(financialFacts(await facts(row)),financialFacts(beforeMoneyRows));
     const adjustedDebt=await debtRows();if(expected>9000){assert.equal(adjustedDebt.length,1);assert.equal(adjustedDebt[0].id,correctedDebt[0].id);assert.equal(Number(adjustedDebt[0].outstandingAmount),0);assert.ok(adjustedDebt[0].closedAt);}
+    if(expected<9000){
+      // Only after the explicit existing payment editor confirms: same
+      // wallet, date, original amount; owner chooses to classify excess Tips.
+      await request('PUT','/finance/operations/'+operation.operationId,{allocations:[{walletId:'cash',walletName:'Касса',amount:9000}],
+        serviceAmount:6500,tips:2500,occurredAt:paidOp.occurredAt.toISOString()});
+      const explicit=(await facts(row)).find(item=>item.operationId===operation.operationId);
+      assert.equal(explicit.data.total,9000);assert.equal(explicit.data.serviceAmount,6500);assert.equal(explicit.data.tips,2500);
+      assert.equal(explicit.ledgerEntries.reduce((sum,entry)=>sum+Number(entry.amount),0),9000);
+      assert.equal(explicit.occurredAt.toISOString(),paidOp.occurredAt.toISOString());
+      assert.equal(await db.financeOperation.count({where:{tenantId,sourceType:'record',sourceId:row.id}}),1);
+    }
+
   }
   const freeRow=await makePast(other.person);
   const freeSettlement=await finance.calculateSettlement([{sourceType:'procedure',sourceId:color.id,name:color.name,price:9000,correctionMode:'percent',correctionPercent:100}]);

@@ -1627,6 +1627,7 @@ export class FinanceService {
     if(saved.planTotal==null)throw new ConflictException('Не удалось сверить сумму задолженности. Операция не выполнена.');
     const paid=await this.serviceNet(tx,tenantId,sourceType,sourceId);
     const projection=await planProfessionalSettlementExecution({planTotal:saved.planTotal,paid,occurredAt});
+    if(!existing[0]&&projection.remainingDue<=0.009)return;
     await syncPersonalAccountDebt(tx,{tenantId,personKey:owner,sourceType,sourceId,
       outstandingAmount:projection.remainingDue,occurredAt,data:{...data,...(performedRecord?{workplace:text(performedRecord.workplaceId)}:{}),settlement:saved}});
   }

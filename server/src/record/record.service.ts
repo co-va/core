@@ -847,7 +847,7 @@ export class RecordService {
         payload: { before: { id: oldId, name: text(before?.name), price: before?.cost ?? null }, after: { ...next, price } } };
       await tx.record.update({ where, data: { data: json(stored) } });
       await this.finance.persistPreparedRecordSettlement(tx, tenantId, id, settlement);
-      const performed = lifecycle.attendance === 'arrived' || events.some(entry => text(objectValue(entry.data).type) === 'completed');
+      const performed = lifecycle.attendance !== 'no-show' && (lifecycle.attendance === 'arrived' || events.some(entry => text(objectValue(entry.data).type) === 'completed'));
       await this.finance.reconcileExistingOperationDebt(tx, tenantId, 'record', id, new Date(at), performed ? stored : undefined);
       for (const { operation, data } of operationLinks) {
         if (!sameJson(operation.data, data))
