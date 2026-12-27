@@ -1,72 +1,67 @@
-name: Verify exact candidate hostname cutover
+name: Verify public Core and Professional .tech deployment
 on:
   push:
     branches: [verify/amvera-hosts-20261227]
 permissions:
   contents: read
 jobs:
-  core-candidate:
+  core:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 95bad5f67aef5dec025db2f45219e39897f5e5c4
-      - name: Start exact candidate Core and isolated PostgreSQL
+      - name: Confirm live Core .tech, production health, and User CORS
         run: |
-          docker compose -f docker-compose.staging.yml up -d --build db backend
-          for i in $(seq 1 60); do
-            if curl -fsS http://localhost:3000/health; then exit 0; fi
-            sleep 2
+          set -euo pipefail
+          base=https://va-app-volokovykh.msk1.amvera.tech
+          api=https://api.va-tools.ru
+          user=https://user-volokovykh.msk1.amvera.tech
+          probe() {
+            curl -fsS --connect-timeout 8 --max-time 15 "$api/health" -o /tmp/health || return 1
+            grep -q '"status":"ok"' /tmp/health || return 1
+            [ "$(curl -sS --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' "$base/")" = 302 ] || return 1
+            curl -fsS --connect-timeout 8 --max-time 20 -D /tmp/admin.headers "$base/admin/" -o /tmp/admin.html || return 1
+            grep -qi '^x-co-va-preview: staging' /tmp/admin.headers || return 1
+            [ "$(curl -sS --connect-timeout 8 --max-time 15 -X PUT -o /dev/null -w '%{http_code}' "$base/saas-admin/tenants/ci-denied-id/access")" = 405 ] || return 1
+            curl -sS --connect-timeout 8 --max-time 15 -X OPTIONS -D /tmp/cors -o /dev/null -H "Origin: $user" -H 'Access-Control-Request-Method: PUT' -H 'Access-Control-Request-Headers: authorization,content-type' "$api/account/me" || return 1
+            grep -Fqi "access-control-allow-origin: $user" /tmp/cors || return 1
+            curl -fsS --connect-timeout 8 --max-time 20 https://admin.va-tools.ru/admin/ -o /tmp/prodadmin || return 1
+            grep -qi 'Администрирование' /tmp/prodadmin || return 1
+          }
+          for i in $(seq 1 16); do
+            if probe; then
+              echo 'PASS public Core health, Admin staging header and read-only protection, actual User .tech CORS and production Admin'
+              cat /tmp/health
+              exit 0
+            fi
+            echo "Waiting for Core rollout $i/16"
+            sleep 15
           done
-          docker compose -f docker-compose.staging.yml logs db backend
           exit 1
-      - name: Check CORS and read-only Admin boundary for both exact aliases
-        run: |
-          set -euxo pipefail
-          for suffix in tech dev; do
-            origin="https://user-volokovykh.msk1.amvera.$suffix"
-            status=$(curl -sS -D /tmp/cors -o /dev/null -w '%{http_code}' -X OPTIONS -H 'Host: api.va-tools.ru' -H "Origin: $origin" -H 'Access-Control-Request-Method: PUT' -H 'Access-Control-Request-Headers: authorization,content-type' http://localhost:3000/account/me)
-            test "$status" = 200 -o "$status" = 204
-            grep -Fqi "access-control-allow-origin: $origin" /tmp/cors
-            status=$(curl -sS -o /dev/null -w '%{http_code}' -X PUT -H 'Host: api.va-tools.ru' -H "Origin: $origin" -H 'Authorization: Bearer ci-invalid-user-token' -H 'Content-Type: application/json' -d '{}' http://localhost:3000/account/me)
-            test "$status" = 401 -o "$status" = 403
-            host="va-app-volokovykh.msk1.amvera.$suffix"
-            test "$(curl -sS -o /dev/null -w '%{http_code}' -H "Host: $host" http://localhost:3000/)" = 302
-            test "$(curl -sS -o /dev/null -w '%{http_code}' -X PUT -H "Host: $host" http://localhost:3000/saas-admin/tenants/invalid/access)" = 405
-          done
-          echo PASS exact candidate Core .tech/.dev CORS, invalid credentials rejected, Admin read-only gateway
-  user-candidate:
+  professional:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Checkout exact User candidate
+      - name: Confirm actual Professional preview and production separation
         run: |
-          git clone -q --no-checkout https://github.com/co-va/user.git candidate
-          git -C candidate checkout -q --detach 37d0599488b03896a2eb7c0227434f1356e9029f
-          test "$(git -C candidate rev-parse HEAD)" = 37d0599488b03896a2eb7c0227434f1356e9029f
-      - name: Build exact User candidate nginx
-        run: |
-          docker build -t user-host-candidate candidate
-          docker run -d --name user-host-candidate -p 3000:3000 user-host-candidate
-          for i in $(seq 1 30); do curl -fsS -H 'Host: user.va-tools.ru' http://localhost:3000 >/dev/null && exit 0; sleep 1; done
-          docker logs user-host-candidate
-          exit 1
-      - name: Check production separation and both staging aliases against exact candidate files
-        run: |
-          set -euxo pipefail
-          sha=37d0599488b03896a2eb7c0227434f1356e9029f
-          test "$(git -C candidate ls-remote origin refs/heads/staging | cut -f1)" = "$sha"
-          curl -fsS -D /tmp/prod.headers -H 'Host: user.va-tools.ru' http://localhost:3000/ -o /tmp/prod.index
-          grep -Eq '/assets/[0-9a-f]{20}/user/main-' /tmp/prod.index
-          ! grep -qi 'x-co-va-preview' /tmp/prod.headers
-          for suffix in tech dev; do
-            host="user-volokovykh.msk1.amvera.$suffix"
-            for f in index.html core/environment.js user/main.js ui/v2/v2.css; do
-              url="/$f"; if [ "$f" = index.html ]; then url=/; fi
-              curl --retry 5 --retry-all-errors --retry-delay 4 -fsS -D /tmp/stage.headers -H "Host: $host" "http://localhost:3000$url" -o /tmp/stage.file
-              grep -qi '^x-co-va-preview: staging' /tmp/stage.headers
-              cmp "candidate/$f" /tmp/stage.file
-            done
-            test "$(curl -sS -o /dev/null -w '%{http_code}' -X PUT -H "Host: $host" http://localhost:3000/api/account/me)" = 405
+          set -euo pipefail
+          base=https://professional-volokovykh.msk1.amvera.tech
+          expected=$(git ls-remote https://github.com/co-va/professional.git refs/heads/staging | cut -f1)
+          echo "Expected staging revision: $expected"
+          test -n "$expected"
+          probe() {
+            current=$(curl -fsS --connect-timeout 8 --max-time 20 "$base/__preview_revision") || return 1
+            [ "$current" = "$expected" ] || return 1
+            curl -fsS --connect-timeout 8 --max-time 20 -D /tmp/preview.headers "$base/" -o /tmp/preview || return 1
+            grep -qi '^x-co-va-preview: staging' /tmp/preview.headers || return 1
+            curl -fsS --connect-timeout 8 --max-time 20 -D /tmp/prod.headers https://prof.va-tools.ru/ -o /tmp/prod || return 1
+            ! grep -qi '^x-co-va-preview: staging' /tmp/prod.headers || return 1
+          }
+          for i in $(seq 1 16); do
+            if probe; then
+              echo "PASS public Professional .tech staging revision $current, production distinct"
+              exit 0
+            fi
+            echo "Waiting for Professional rollout $i/16"
+            sleep 15
           done
-          test "$(git -C candidate ls-remote origin refs/heads/staging | cut -f1)" = "$sha"
-          echo PASS exact candidate nginx production separation, staging alias content and write rejection
+          exit 1
