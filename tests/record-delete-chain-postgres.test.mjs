@@ -517,6 +517,10 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
     assert.ok(paidOp.data.positionMovements?.some(part=>part.positionId===target.id));
     assert.equal((await finance.recordSettlementPaymentState(tenantId,row.id,receipt.settlement)).paid,9000);
     assert.equal((await finance.recordSettlementPaymentState(tenantId,row.id,receipt.settlement)).due,Math.max(0,expected-9000));
+    const debtRows=()=>db.$queryRaw`SELECT "id", "outstandingAmount", "closedAt" FROM "LoyaltyPersonalAccountDebt" WHERE "tenantId"=${tenantId} AND "sourceType"='record' AND "sourceId"=${row.id}`;
+    const correctedDebt=await debtRows();
+    assert.equal(correctedDebt.length,expected>9000?1:0);
+    if(expected>9000)assert.equal(Number(correctedDebt[0].outstandingAmount),2000);
     const matching=(await accountRecords(client)).find(item=>item.id===row.id);
     assert.equal(matching.procedures[0].id,target.id);
     assert.equal(await db.recordEvent.count({where:{tenantId,recordId:row.id}}),eventCount+1);
@@ -529,6 +533,7 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
     await request('PUT','/business-state/records/'+row.id,{record:{...receipt.record,procedures:receipt.record.procedures.map(item=>({...item,cost:6500}))}});
     assert.equal((await db.financeSettlement.findUnique({where:{tenantId_sourceType_sourceId:{tenantId,sourceType:'record',sourceId:row.id}}})).data.planTotal,6500);
     assert.deepEqual(financialFacts(await facts(row)),financialFacts(beforeMoneyRows));
+    const adjustedDebt=await debtRows();if(expected>9000){assert.equal(adjustedDebt.length,1);assert.equal(adjustedDebt[0].id,correctedDebt[0].id);assert.equal(Number(adjustedDebt[0].outstandingAmount),0);assert.ok(adjustedDebt[0].closedAt);}
   }
   const freeRow=await makePast(other.person);
   const freeSettlement=await finance.calculateSettlement([{sourceType:'procedure',sourceId:color.id,name:color.name,price:9000,correctionMode:'percent',correctionPercent:100}]);

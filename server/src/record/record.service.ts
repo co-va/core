@@ -802,7 +802,8 @@ export class RecordService {
         return { record: current, event, settlement: settlement?.data ?? null };
       }
       const events = await tx.recordEvent.findMany({ where: { tenantId, recordId: id } });
-      if (this.projectLifecycle(current, events.map(event => objectValue(event.data))).status === 'cancelled')
+      const lifecycle = this.projectLifecycle(current, events.map(event => objectValue(event.data)));
+      if (lifecycle.status === 'cancelled')
         throw new BadRequestException('Отменённую запись нельзя исправить.');
       // Keep the actual duration, recipe and other visit facts. Only the new
       // catalog identity and its available price replace the incorrect service.
@@ -846,7 +847,8 @@ export class RecordService {
         payload: { before: { id: oldId, name: text(before?.name), price: before?.cost ?? null }, after: { ...next, price } } };
       await tx.record.update({ where, data: { data: json(stored) } });
       await this.finance.persistPreparedRecordSettlement(tx, tenantId, id, settlement);
-      await this.finance.reconcileExistingOperationDebt(tx, tenantId, 'record', id, new Date(at));
+      const performed = lifecycle.attendance === 'arrived' || events.some(entry => text(objectValue(entry.data).type) === 'completed');
+      await this.finance.reconcileExistingOperationDebt(tx, tenantId, 'record', id, new Date(at), performed ? stored : undefined);
       for (const { operation, data } of operationLinks) {
         if (!sameJson(operation.data, data))
           await tx.financeOperation.update({ where: { id: operation.id }, data: { data: json(data) } });
