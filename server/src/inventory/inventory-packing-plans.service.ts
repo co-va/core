@@ -33,6 +33,12 @@ function products(value: unknown, allowZero=false) {
     return {itemId:str(row.itemId,160),quantity:quantity(row.quantity,allowZero),unit:str(row.unit,40)};
   });
 }
+function recipeProducts(value: unknown) {
+  return list(value, 500).map(entry => {
+    const row=object(entry);
+    return {itemId:str(row.itemId,160,true),itemName:str(row.itemName,300,true),quantity:row.quantity==null?null:quantity(row.quantity),unit:str(row.unit,40,true)};
+  });
+}
 function date(value: unknown) {
   const d=str(value,32,true);
   if (!d) return null;
@@ -50,7 +56,7 @@ function plan(value: unknown) {
     return {key:str(row.key,160),personKey:str(row.personKey,160,true),personName:str(row.personName,300,true),
       procedureId:str(row.procedureId,160,true),procedureName:str(row.procedureName,300,true),
       recordId:str(row.recordId,160,true)||null,recipeRecordId:str(row.recipeRecordId,160,true)||null,
-      recipeItems:products(row.recipeItems)};
+      recipeItems:recipeProducts(row.recipeItems)};
   });
   if (new Set(clients.map(row=>row.key)).size!==clients.length) throw new BadRequestException('Повторяющаяся строка плана.');
   return {name:str(body.name,160),workplaceId:str(body.workplaceId,160,true)||null,
@@ -83,7 +89,7 @@ export class InventoryPackingPlansService {
       throw new BadRequestException('Выберите своё рабочее пространство.');
     if (data.storageLocationId && data.storageLocationId !== 'primary' && !await this.db.inventoryStorageLocation.findFirst({where:{tenantId,OR:[{locationId:data.storageLocationId},{id:data.storageLocationId}]},select:{id:true}}))
       throw new BadRequestException('Выберите свой склад.');
-    const ids=[...new Set([...data.clients.flatMap(row=>row.recipeItems),...data.extras,...data.packed].map(row=>row.itemId))];
+    const ids=[...new Set([...data.extras,...data.packed].map(row=>row.itemId))];
     if (ids.length > 2000) throw new BadRequestException('Слишком много продуктов.');
     if (ids.length && await this.db.inventoryItem.count({where:{tenantId,itemId:{in:ids}}})!==ids.length)
       throw new BadRequestException('Выберите продукты из своего склада.');
@@ -95,10 +101,11 @@ export class InventoryPackingPlansService {
   async create(actor: Actor, body: unknown) {
     await this.authorize(actor);
     const input=object(body), data=plan(input);
+    const mode=await this.db.tenantAccess.findUnique({where:{tenantId:actor.tenantId},select:{commercialMode:true}});
     await this.assertProducts(actor.tenantId,data);
     const planId=input.id?id(input.id):randomUUID();
     try {
-      return {plan:await this.db.inventoryPackingPlan.create({data:{...data,tenantId:actor.tenantId,id:planId},select:fields})};
+      return {plan:await this.db.inventoryPackingPlan.create({data:{...data,tenantId:actor.tenantId,id:planId,demoOrigin:mode?.commercialMode==='DEMO'},select:fields})};
     } catch (error) {
       if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code!=='P2002') throw error;
       const existing=await this.db.inventoryPackingPlan.findUnique({where:{tenantId_id:{tenantId:actor.tenantId,id:planId}},select:fields});

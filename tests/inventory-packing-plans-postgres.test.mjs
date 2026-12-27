@@ -30,7 +30,7 @@ test('Packing E: PostgreSQL HTTP CRUD, readiness, tenant isolation, concurrent e
  await db.membership.create({data:{tenantId:t.id,platformAccountId:a.id,role:'OWNER'}});
  await db.tenantAccess.create({data:{tenantId:t.id,status:'ACTIVE',commercialMode:'LIVE',isOwnerBook:owner}});
  await db.inventoryItem.create({data:{tenantId:t.id,itemId:'dye',name:'8RB',position:1,unit:'г',canSell:false}});
- return {tenantId:t.id,token:await jwt.signAsync({sub:a.id,tenantId:t.id,role:'OWNER'})};
+ return {tenantId:t.id,accountId:a.id,token:await jwt.signAsync({sub:a.id,tenantId:t.id,role:'OWNER'})};
  };
  const own=await actor(true),other=await actor(true),regular=await actor(false);
  const call=async (a,method='GET',suffix='',body)=>{
@@ -40,7 +40,7 @@ test('Packing E: PostgreSQL HTTP CRUD, readiness, tenant isolation, concurrent e
  const moves=await db.inventoryMovement.count({where:{tenantId:own.tenantId}});
  const recipe={itemId:'dye',quantity:25,unit:'г'};
  const data={name:'Анапа',workplaceId:null,storageLocationId:null,from:'2026-12-29',to:'2027-01-03',
- clients:[{key:'one',personKey:'client',personName:'Клиент',procedureId:'color',procedureName:'Окраска',recipeItems:[recipe]}],extras:[recipe],packed:[]};
+ clients:[{key:'one',personKey:'client',personName:'Клиент',procedureId:'color',procedureName:'Окраска',recipeItems:[recipe,{itemId:'',itemName:'Исторический продукт',quantity:null,unit:''}]}],extras:[recipe],packed:[]};
  assert.equal((await call(regular)).status,403);
  assert.equal((await call(own)).data.plans.length,0);
  assert.equal((await call(own,'POST','',{...data,extras:[{...recipe,itemId:'nonexistent'}]})).status,400);
@@ -51,6 +51,8 @@ test('Packing E: PostgreSQL HTTP CRUD, readiness, tenant isolation, concurrent e
  const p=created.data.plan;assert.equal(p.name,data.name);assert.equal(p.clients[0].recipeItems[0].quantity,25);
  assert.equal((await call(own,'POST','',{...data,id:suppliedId})).data.plan.id,p.id);
  assert.equal((await call(own,'POST','',{...data,id:suppliedId,name:'Другой'})).status,409);
+ assert.equal(p.clients[0].recipeItems[1].quantity,null);
+ assert.equal(p.clients[0].recipeItems[1].itemName,'Исторический продукт');
  assert.equal((await call(other)).data.plans.length,0);
  assert.equal((await call(other,'PUT','/'+p.id,{...data,expectedUpdatedAt:p.updatedAt})).status,404);
  const updated=await call(own,'PUT','/'+p.id,{...data,packed:[recipe],expectedUpdatedAt:p.updatedAt});
@@ -59,6 +61,14 @@ test('Packing E: PostgreSQL HTTP CRUD, readiness, tenant isolation, concurrent e
  assert.equal((await call(own,'DELETE','/'+p.id,{expectedUpdatedAt:p.updatedAt})).status,409);
  assert.equal((await call(other,'DELETE','/'+p.id,{expectedUpdatedAt:updated.data.plan.updatedAt})).status,404);
  assert.equal((await call(own)).data.plans[0].packed[0].quantity,25);
+ const livePlan=await db.inventoryPackingPlan.create({data:{...data,tenantId:regular.tenantId,id:randomUUID()}});
+ await db.tenantAccess.update({where:{tenantId:regular.tenantId},data:{commercialMode:'DEMO'}});
+ assert.equal((await call(regular,'POST','',data)).status,201);
+ assert.equal((await call(regular)).data.plans.length,2);
+ await access.requestLive(regular.tenantId,regular.accountId);
+ assert.equal(await db.inventoryPackingPlan.count({where:{tenantId:regular.tenantId}}),1);
+ assert.equal((await db.inventoryPackingPlan.findFirst({where:{tenantId:regular.tenantId}})).id,livePlan.id);
+ assert.equal(await db.inventoryPackingPlan.count({where:{tenantId:own.tenantId}}),1);
  assert.equal(await db.inventoryMovement.count({where:{tenantId:own.tenantId}}),moves);
  assert.equal((await call(own,'DELETE','/'+p.id,{expectedUpdatedAt:updated.data.plan.updatedAt})).status,200);
  assert.equal((await call(own)).data.plans.length,0);

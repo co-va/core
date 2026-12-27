@@ -19,6 +19,7 @@ CREATE TABLE "InventoryPackingPlan" (
   "clients" JSONB NOT NULL,
   "extras" JSONB NOT NULL,
   "packed" JSONB NOT NULL,
+  "demoOrigin" BOOLEAN NOT NULL DEFAULT false,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   "updatedAt" TIMESTAMP(3) NOT NULL,
   CONSTRAINT "InventoryPackingPlan_pkey" PRIMARY KEY ("tenantId","id"),
