@@ -1,0 +1,44 @@
+name: Verify packing plan storage and generate Admin preview
+on:
+  push:
+    branches: [verify/inventory-packing-plan-20261227-v2]
+permissions:
+  contents: write
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 897df6eed1864e63fa69af12efa782b94497c36c
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install --prefix server --no-audit --no-fund
+      - run: npm run prisma:generate --prefix server && npm run build --prefix server
+      - run: node scripts/check-admin-tool-readiness.mjs && node tests/admin-readiness-policy.test.mjs
+      - run: |
+          npm install --no-save --package-lock=false esbuild@0.25.12
+          node scripts/build-admin-preview.mjs
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add admin/index.html
+          git commit -m "Generate Admin preview for packing E"
+          git push origin HEAD:refs/heads/fix/inventory-packing-plan-20261227
+      - run: |
+          docker compose -f docker-compose.staging.yml up -d db
+          for i in $(seq 1 30); do
+            docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging && exit 0
+            sleep 2
+          done
+          exit 1
+      - env:
+          DATABASE_URL: postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public
+          PACKING_PLAN_TEST: isolated-postgres
+        run: |
+          (cd server && npx prisma migrate deploy)
+          node --test tests/inventory-packing-plans-postgres.test.mjs
+      - if: always()
+        run: docker compose -f docker-compose.staging.yml down -v
