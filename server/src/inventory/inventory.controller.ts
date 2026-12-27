@@ -25,6 +25,11 @@ export class InventoryController {
       : this.inventory.correctionFacts(request.auth!.tenantId, correctionMovementId);
   }
 
+  @Post('stocktake/reconcile')
+  reconcileStocktakeHistory(@Req() request: AuthenticatedRequest) {
+    return this.inventory.reconcileStocktakeHistory(request.auth!.tenantId);
+  }
+
   @Post('cost-repair/preview')
   previewHistoricalCostRepair(@Req() request: AuthenticatedRequest, @Body() body: unknown) {
     return this.inventory.previewHistoricalCostRepair(request.auth!.tenantId, body, request.auth!);

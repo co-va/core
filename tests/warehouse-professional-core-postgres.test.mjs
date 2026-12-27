@@ -394,6 +394,72 @@ test('warehouse moves through the published Core HTTP contract using only the pa
     assert.equal((await readOrderRows()).length,realAssertOrderRows+1);
     assert.ok((await readOrderRows()).some(row=>row.orderId===order.orderId));
 
+
+    // Exact dated stocktake, including a zero-difference observation, is a
+    // persistent physical checkpoint rather than another purchase.
+    await call('POST','/items',{itemId:'audit-checkpoint',name:'Контрольный товар',manufacturer:'Тест',unit:'шт.',canConsume:true});
+    const observed=()=>call('GET','').then(x=>x.items.find(row=>row.itemId==='audit-checkpoint'));
+    const move=(kind,occurredAt,quantity,extra={})=>call('POST','/movements',{kind,occurredAt,lines:[{itemId:'audit-checkpoint',quantity,...extra}],...(kind==='ADJUSTMENT'?{sourceType:'inventory-count'}:{})});
+    await move('ADJUSTMENT','2026-12-25T10:00:00Z',10,{expectedQuantity:0,actualQuantity:10});
+    await move('CONSUMPTION','2026-12-26T10:00:00Z',1);
+    let measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,10);
+    await move('CONSUMPTION','2026-12-24T10:00:00Z',1);
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,11);
+    await move('RECEIPT','2026-12-23T10:00:00Z',10,{unitCost:5});
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);
+    await move('RECEIPT','2026-12-23T11:00:00Z',1,{unitCost:5});
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,0);
+    const auditItem=await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'audit-checkpoint'}}});
+    const lotsBefore=await db.inventoryLot.findMany({where:{tenantId,inventoryItemId:auditItem.id}});
+    assert.equal(lotsBefore.reduce((n,row)=>n+Number(row.quantityRemaining),0),9);
+    await move('ADJUSTMENT','2026-12-26T12:00:00Z',0,{expectedQuantity:9,actualQuantity:9});
+    measured=await observed();assert.equal(measured.stocktakeTotals.observations,2);
+    await move('CONSUMPTION','2026-12-26T11:00:00Z',1);
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);
+    const auditHistory=await db.inventoryMovementLine.findMany({where:{tenantId,inventoryItemId:auditItem.id,movement:{kind:'ADJUSTMENT'}},include:{movement:true}});
+    assert.deepEqual(auditHistory.sort((a,b)=>a.movement.occurredAt-b.movement.occurredAt).map(row=>[Number(row.actualQuantity),Number(row.expectedQuantity),Number(row.quantity)]),[[10,10,0],[9,8,1]]);
+    await call('POST','/stocktake/reconcile',{});
+    assert.equal((await observed()).balance,9);
+    console.log('PASS actual Core HTTP + database: stocktake checkpoints, backdated consumption/receipts, zero difference, lots and live reconciliation');
+    const checkpointOffer=(await call('POST','/items/audit-checkpoint/offers',{supplier:'Поставка',actualPrice:5,unitsPerOffer:1})).items.find(row=>row.itemId==='audit-checkpoint').supplierOffers[0];
+    await call('POST','/orders',{lines:[{itemId:'audit-checkpoint',packages:1,offerId:checkpointOffer.offerId}]});
+    const oldOrder=await db.inventoryPurchaseOrder.findFirst({where:{tenantId,lines:{some:{itemId:'audit-checkpoint'}}},include:{lines:true}});
+    const oldOrderPath='/orders/'+oldOrder.orderId;
+    await call('POST',oldOrderPath+'/counterparty',{counterpartyId:party});
+    await call('POST',oldOrderPath+'/pay',{walletId:'isolated-wallet',walletName:'Только тестовая проводка',paidAt:'2026-12-23T12:00:00Z'});
+    await call('POST',oldOrderPath+'/receive',{receivedAt:'2026-12-23T13:00:00Z',allocations:[{lineId:oldOrder.lines[0].id,itemId:'audit-checkpoint',storageLocationId:'primary',packages:1}]});
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);assert.equal(measured.stocktakeTotals.shortage,1);
+    const receivedOld=await db.inventoryPurchaseOrder.findUnique({where:{tenantId_orderId:{tenantId,orderId:oldOrder.orderId}}});
+    await call('POST',oldOrderPath+'/cancel-receipt-and-payment',{receiptMovementId:receivedOld.receiptMovementId,financeOperationId:receivedOld.financeOperationId});
+    measured=await observed();assert.equal(measured.balance,9);assert.equal(measured.stocktakeTotals.surplus,1);assert.equal(measured.stocktakeTotals.shortage,0);
+    console.log('PASS actual historical purchase receipt and its cancellation reconcile prior discrepancy without changing current stock');
+    await call('POST','/items',{itemId:'audit-tubes',name:'Тюбики для сверки',manufacturer:'Тест',unit:'г',receiptUnit:'шт.',grossWeight:100,tareWeight:15,packageQuantity:85,containerCount:0});
+    const tubeMove=(kind,occurredAt,quantity,extra={})=>call('POST','/movements',{kind,occurredAt,lines:[{itemId:'audit-tubes',quantity,...extra}],...(kind==='ADJUSTMENT'?{sourceType:'inventory-count'}:{})});
+    const tubeStock=()=>call('GET','').then(x=>x.items.find(row=>row.itemId==='audit-tubes'));
+    await tubeMove('ADJUSTMENT','2026-12-25T10:00:00Z',850,{expectedQuantity:0,actualQuantity:850,expectedContainerCount:0,actualContainerCount:10});
+    await tubeMove('RECEIPT','2026-12-23T10:00:00Z',850,{containerDelta:10,unitCost:5});
+    await tubeMove('CONSUMPTION','2026-12-26T10:00:00Z',85,{containerDelta:-1});
+    await tubeMove('CONSUMPTION','2026-12-24T10:00:00Z',85,{containerDelta:-1});
+    let tubes=await tubeStock();assert.deepEqual([tubes.balance,tubes.containerCount,tubes.stocktakeTotals.surplus,tubes.stocktakeTotals.containerDiscrepancy],[765,9,85,1]);
+    assert.equal(tubes.locationContainerCounts.reduce((sum,row)=>sum+row.containers,0),9);
+    await tubeMove('RECEIPT','2026-12-23T11:00:00Z',85,{containerDelta:1,unitCost:5});
+    tubes=await tubeStock();assert.deepEqual([tubes.balance,tubes.containerCount,tubes.stocktakeTotals.surplus,tubes.stocktakeTotals.containerDiscrepancy],[765,9,0,0]);
+    assert.equal(tubes.locationContainerCounts.reduce((sum,row)=>sum+row.containers,0),9);
+    console.log('PASS actual grams and physical tube count reconciled independently');
+    await call('POST','/items',{itemId:'audit-zero-lot',name:'Нулевой фактический остаток',manufacturer:'Тест',unit:'шт.'});
+    const zeroMove=(kind,occurredAt,quantity,extra={})=>call('POST','/movements',{kind,occurredAt,lines:[{itemId:'audit-zero-lot',quantity,...extra}],...(kind==='ADJUSTMENT'?{sourceType:'inventory-count'}:{})});
+    await zeroMove('CONSUMPTION','2026-12-23T09:00:00Z',2);
+    await zeroMove('RECEIPT','2026-12-24T09:00:00Z',2,{unitCost:5});
+    await zeroMove('ADJUSTMENT','2026-12-25T09:00:00Z',0,{expectedQuantity:0,actualQuantity:0});
+    const emptyFact=(await call('GET','')).items.find(row=>row.itemId==='audit-zero-lot');
+    assert.equal(emptyFact.balance,0);assert.equal(emptyFact.stocktakeTotals.observations,1);
+    const zeroItem=await db.inventoryItem.findUnique({where:{tenantId_itemId:{tenantId,itemId:'audit-zero-lot'}}});
+    assert.equal((await db.inventoryLot.findMany({where:{tenantId,inventoryItemId:zeroItem.id}})).reduce((n,row)=>n+Number(row.quantityRemaining),0),0);
+    console.log('PASS matching zero count also reconciles unallocated earlier expense lots');
+
+
+
+
     for(const expected of ['stock-card','stock-ranks','stock-supplier-offer','purchase-order-change','lines','supplier','pay','receipt',
         'return','lot-rebuild','warehouse-timeline','stock-targets','storage-location','transfer','inventory-criteria',
         'order-export','catalog-file','catalog-link','catalog-period','supplier-catalog-date','supplier-catalog-prices-read','supplier-catalog-edit'])
