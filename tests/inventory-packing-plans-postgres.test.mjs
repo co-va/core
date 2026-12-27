@@ -19,14 +19,13 @@ test('Packing E: PostgreSQL HTTP CRUD, readiness, tenant isolation, concurrent e
  Module({imports:[JwtModule.register({secret:randomUUID()})],controllers:[Controller],
  providers:[Guard,Plans,{provide:Prisma,useValue:db},{provide:Access,useValue:access}]})(App);
  const app=await NestFactory.create(App,{logger:false,abortOnError:false});
- const tenants=[],accounts=[];
  try{
  await app.listen(0,'127.0.0.1');const base=await app.getUrl(),jwt=app.get(JwtService);
  assert.equal((await db.adminToolReadiness.findUnique({where:{key:'cabinet.inventory.packing'}})).status,'TESTING');
  assert.equal((await db.capability.findUnique({where:{key:'inventory.packing.access'}})).defaultEnabled,false);
  const actor=async owner=>{
- const t=await db.tenant.create({data:{name:'Packing fixture'}});tenants.push(t.id);
- const a=await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});accounts.push(a.id);
+ const t=await db.tenant.create({data:{name:'Packing fixture'}});
+ const a=await db.platformAccount.create({data:{email:randomUUID()+'@example.invalid',passwordHash:'fixture'}});
  await db.membership.create({data:{tenantId:t.id,platformAccountId:a.id,role:'OWNER'}});
  await db.tenantAccess.create({data:{tenantId:t.id,status:'ACTIVE',commercialMode:'LIVE',isOwnerBook:owner}});
  await db.inventoryItem.create({data:{tenantId:t.id,itemId:'dye',name:'8RB',position:1,unit:'г',canSell:false}});
@@ -73,8 +72,9 @@ test('Packing E: PostgreSQL HTTP CRUD, readiness, tenant isolation, concurrent e
  assert.equal((await call(own,'DELETE','/'+p.id,{expectedUpdatedAt:updated.data.plan.updatedAt})).status,200);
  assert.equal((await call(own)).data.plans.length,0);
  }finally{
- await app.close();for(const id of tenants)await db.tenant.delete({where:{id}});
- for(const id of accounts)await db.platformAccount.delete({where:{id}});
+ // DEMO→LIVE creates append-only audit events. The test only runs against
+ // a disposable PostgreSQL instance; its compose volume is destroyed afterwards.
+ await app.close();
  await db.$disconnect();
  }
 });
