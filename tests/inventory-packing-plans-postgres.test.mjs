@@ -39,13 +39,18 @@ test('Packing E: PostgreSQL HTTP CRUD, readiness, tenant isolation, concurrent e
  };
  const moves=await db.inventoryMovement.count({where:{tenantId:own.tenantId}});
  const recipe={itemId:'dye',quantity:25,unit:'г'};
- const data={name:'Анапа',workplaceId:'anapa',storageLocationId:null,from:'2026-12-29',to:'2027-01-03',
+ const data={name:'Анапа',workplaceId:null,storageLocationId:null,from:'2026-12-29',to:'2027-01-03',
  clients:[{key:'one',personKey:'client',personName:'Клиент',procedureId:'color',procedureName:'Окраска',recipeItems:[recipe]}],extras:[recipe],packed:[]};
  assert.equal((await call(regular)).status,403);
  assert.equal((await call(own)).data.plans.length,0);
  assert.equal((await call(own,'POST','',{...data,extras:[{...recipe,itemId:'nonexistent'}]})).status,400);
- const created=await call(own,'POST','',data);assert.equal(created.status,201);
+ assert.equal((await call(own,'POST','',{...data,workplaceId:'foreign'})).status,400);
+ assert.equal((await call(own,'POST','',{...data,storageLocationId:'foreign'})).status,400);
+ const suppliedId=randomUUID();
+ const created=await call(own,'POST','',{...data,id:suppliedId});assert.equal(created.status,201);
  const p=created.data.plan;assert.equal(p.name,data.name);assert.equal(p.clients[0].recipeItems[0].quantity,25);
+ assert.equal((await call(own,'POST','',{...data,id:suppliedId})).data.plan.id,p.id);
+ assert.equal((await call(own,'POST','',{...data,id:suppliedId,name:'Другой'})).status,409);
  assert.equal((await call(other)).data.plans.length,0);
  assert.equal((await call(other,'PUT','/'+p.id,{...data,expectedUpdatedAt:p.updatedAt})).status,404);
  const updated=await call(own,'PUT','/'+p.id,{...data,packed:[recipe],expectedUpdatedAt:p.updatedAt});

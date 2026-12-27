@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
@@ -78,6 +79,10 @@ export class InventoryPackingPlansService {
     if (!right.enabled) throw new ForbiddenException('Комплектация недоступна для этого аккаунта.');
   }
   private async assertProducts(tenantId:string,data:ReturnType<typeof plan>) {
+    if (data.workplaceId && !await this.db.workplace.findFirst({where:{tenantId,OR:[{key:data.workplaceId},{id:data.workplaceId}]},select:{id:true}}))
+      throw new BadRequestException('Выберите своё рабочее пространство.');
+    if (data.storageLocationId && data.storageLocationId !== 'primary' && !await this.db.inventoryStorageLocation.findFirst({where:{tenantId,OR:[{locationId:data.storageLocationId},{id:data.storageLocationId}]},select:{id:true}}))
+      throw new BadRequestException('Выберите свой склад.');
     const ids=[...new Set([...data.clients.flatMap(row=>row.recipeItems),...data.extras,...data.packed].map(row=>row.itemId))];
     if (ids.length > 2000) throw new BadRequestException('Слишком много продуктов.');
     if (ids.length && await this.db.inventoryItem.count({where:{tenantId,itemId:{in:ids}}})!==ids.length)
@@ -96,7 +101,12 @@ export class InventoryPackingPlansService {
       return {plan:await this.db.inventoryPackingPlan.create({data:{...data,tenantId:actor.tenantId,id:planId},select:fields})};
     } catch (error) {
       if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code!=='P2002') throw error;
-      throw new ConflictException('План уже существует.');
+      const existing=await this.db.inventoryPackingPlan.findUnique({where:{tenantId_id:{tenantId:actor.tenantId,id:planId}},select:fields});
+      if (existing) {
+        const {id:_id,createdAt:_created,updatedAt:_updated,...stored}=existing;
+        if (isDeepStrictEqual(stored,data)) return {plan:existing};
+      }
+      throw new ConflictException('План уже существует с другими данными.');
     }
   }
   async update(actor: Actor, planId: string, body: unknown) {
