@@ -71,6 +71,7 @@ export const TOOL_MAP = Object.freeze({
         { label: 'Заказ', kind: 'e', readinessKey: 'cabinet.inventory.order' },
         { label: 'Контрагенты', kind: 'e', readinessKey: 'cabinet.inventory.counterparties' },
         { label: 'Группы расхода', kind: 'e', readinessKey: 'cabinet.inventory.consumption-groups' },
+        { label: 'Комплектация', kind: 'e', readinessKey: 'cabinet.inventory.packing' },
       ],
     },
     {
@@ -142,6 +143,7 @@ export const TOOL_CAPABILITY_BINDINGS = Object.freeze({
   'cabinet.inventory.order': ['inventory.order.access'],
   'cabinet.inventory.stocktake': ['inventory.stocktake.access'],
   'cabinet.inventory.counterparties': ['inventory.counterparties.access'],
+  'cabinet.inventory.packing': ['inventory.packing.access'],
   'cabinet.settings.data-transfer': ['data_transfer.access'],
   'cabinet.service': ['services.access'],
   'cabinet.chat': ['chat.access'],

@@ -268,6 +268,7 @@ export class SaasAccessService {
       await tx.recordEvent.deleteMany({ where: { tenantId } });
       await tx.record.deleteMany({ where: { tenantId } });
       await tx.person.deleteMany({ where: { tenantId } });
+      await tx.inventoryPackingPlan.deleteMany({ where: { tenantId, demoOrigin: true } });
       await tx.bookingRequest.deleteMany({ where: { tenantId } });
       await tx.ueiState.updateMany({
         where: { tenantId },
