@@ -24,7 +24,7 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/professional" --no-audit --no-fund
       - name: Compile Core against actual Prisma contracts
         run: |
-          npm ci --prefix server --no-audit --no-fund
+          npm install --prefix server --no-audit --no-fund
           npm run prisma:generate --prefix server
           npm run build --prefix server
       - name: Start isolated PostgreSQL and migrate
