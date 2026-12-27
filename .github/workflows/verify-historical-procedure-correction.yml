@@ -11,16 +11,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 55e0065d95210377718b7af26c944b0cc2ba291c
+          ref: 426e5643c9fdf55e4745ca821cbf05f3205b4d4c
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - name: Checkout exact Professional planner candidate
         run: |
           git init -q "$RUNNER_TEMP/professional"
-          git -C "$RUNNER_TEMP/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 9a3fa972764317f3588b647673466bb0fddf4462
+          git -C "$RUNNER_TEMP/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 2cee2f7bb3aefac112b9dd012d57d5e99f067006
           git -C "$RUNNER_TEMP/professional" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/professional" rev-parse HEAD)" = "9a3fa972764317f3588b647673466bb0fddf4462"
+          test "$(git -C "$RUNNER_TEMP/professional" rev-parse HEAD)" = "2cee2f7bb3aefac112b9dd012d57d5e99f067006"
           npm install --prefix "$RUNNER_TEMP/professional" --no-audit --no-fund
       - name: Compile Core against actual Prisma contracts
         run: |
@@ -51,9 +51,10 @@ jobs:
       - name: Checkout exact candidate
         run: |
           git init -q candidate
-          git -C candidate fetch --no-tags --depth=1 https://github.com/co-va/professional.git 9a3fa972764317f3588b647673466bb0fddf4462
+          git -C candidate remote add origin https://github.com/co-va/professional.git
+          git -C candidate fetch --no-tags --depth=1 origin 2cee2f7bb3aefac112b9dd012d57d5e99f067006
           git -C candidate checkout -q --detach FETCH_HEAD
-          test "$(git -C candidate rev-parse HEAD)" = "9a3fa972764317f3588b647673466bb0fddf4462"
+          test "$(git -C candidate rev-parse HEAD)" = "2cee2f7bb3aefac112b9dd012d57d5e99f067006"
       - name: Syntax and existing regression checks
         working-directory: candidate
         run: |
@@ -74,3 +75,5 @@ jobs:
           docker build --progress=plain -t professional-procedure-correction .
           docker run --rm professional-procedure-correction nginx -t
           bash scripts/verify-image-runtime.sh professional-procedure-correction
+          docker tag professional-procedure-correction professional-release
+          bash scripts/verify-preview-routing.sh
