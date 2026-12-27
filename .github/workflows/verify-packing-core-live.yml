@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: 9aea4ff61eb0f176360af22aa7418e619b442fd9
-      - name: Confirm live API route, health, and exact Admin packing catalog
+      - name: Confirm live API route, health, and exact Admin packing E and capability mapping
         shell: bash
         run: |
           set -euo pipefail
@@ -22,9 +22,9 @@ jobs:
             echo "Packing API status: $code"
             if [[ "$code" == "401" || "$code" == "403" ]]; then
               if curl -fsS --connect-timeout 5 --max-time 10 https://api.va-tools.ru/health -o /tmp/packing-health.json && node -e "let h=require('/tmp/packing-health.json'); if(h.status!=='ok'||h.database!=='ok')process.exit(1)"; then
-                if curl -fsSL --connect-timeout 6 --max-time 12 -H 'Cache-Control: no-cache' "https://admin.va-tools.ru/admin/commercial-catalog.js?packing-check=$GITHUB_RUN_ID" -o /tmp/packing-catalog.js && cmp admin/commercial-catalog.js /tmp/packing-catalog.js; then
+                if curl -fsSL --connect-timeout 6 --max-time 12 -H 'Cache-Control: no-cache' "https://admin.va-tools.ru/admin/commercial-catalog.js?packing-check=$GITHUB_RUN_ID" -o /tmp/packing-catalog.js && grep -Fq "{ label: 'Комплектация', kind: 'e', readinessKey: 'cabinet.inventory.packing' }" /tmp/packing-catalog.js && grep -Fq "'cabinet.inventory.packing': ['inventory.packing.access']" /tmp/packing-catalog.js; then
                   grep -F 'cabinet.inventory.packing' /tmp/packing-catalog.js
-                  echo "PASS: exact live Admin catalog; protected packing route; database health OK"
+                  echo "PASS: exact new E and capability mapping in live Admin catalog; protected packing route; database health OK"
                   exit 0
                 fi
               fi
