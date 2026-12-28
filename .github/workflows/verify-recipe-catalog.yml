@@ -2,7 +2,7 @@ name: Verify authenticated warehouse and recipe catalogue on PostgreSQL
 on:
   push:
     branches: [verify/recipe-catalog-20261228]
-    paths: [.github/workflows/verify-recipe-catalog.yml]
+    paths: [.github/workflows/verify-recipe-catalog.yml, server/src/inventory/inventory.service.ts]
 permissions:
   contents: read
 jobs:
