@@ -18,9 +18,9 @@ jobs:
       - name: Checkout exact Professional planner candidate
         run: |
           git init -q "$RUNNER_TEMP/professional"
-          git -C "$RUNNER_TEMP/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git aa9969de89cb85864c3a700a161d1d75ed6c77f1
+          git -C "$RUNNER_TEMP/professional" fetch --no-tags --depth=1 https://github.com/co-va/professional.git 678bd475331c9c4bac6ebf459cf3aef5c8530e35
           git -C "$RUNNER_TEMP/professional" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/professional" rev-parse HEAD)" = "aa9969de89cb85864c3a700a161d1d75ed6c77f1"
+          test "$(git -C "$RUNNER_TEMP/professional" rev-parse HEAD)" = "678bd475331c9c4bac6ebf459cf3aef5c8530e35"
           npm install --prefix "$RUNNER_TEMP/professional" --no-audit --no-fund
       - name: Compile Core against actual Prisma contracts
         run: |
@@ -52,9 +52,9 @@ jobs:
         run: |
           git init -q candidate
           git -C candidate remote add origin https://github.com/co-va/professional.git
-          git -C candidate fetch --no-tags --depth=1 origin aa9969de89cb85864c3a700a161d1d75ed6c77f1
+          git -C candidate fetch --no-tags --depth=1 origin 678bd475331c9c4bac6ebf459cf3aef5c8530e35
           git -C candidate checkout -q --detach FETCH_HEAD
-          test "$(git -C candidate rev-parse HEAD)" = "aa9969de89cb85864c3a700a161d1d75ed6c77f1"
+          test "$(git -C candidate rev-parse HEAD)" = "678bd475331c9c4bac6ebf459cf3aef5c8530e35"
       - name: Syntax and existing regression checks
         working-directory: candidate
         run: |
