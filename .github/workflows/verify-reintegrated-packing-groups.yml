@@ -1,0 +1,53 @@
+name: Verify paired reintegrated packing and record service
+on:
+  push:
+    branches: [verify/reintegrated-packing-groups-20261227]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 68027d5fa9cf963c70d82c0265ae2e79189ab36a
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: |
+          npm install --prefix server --no-audit --no-fund
+          npm run prisma:generate --prefix server
+          npm run build --prefix server
+          node scripts/check-release-evidence.mjs 9aea4ff61eb0f176360af22aa7418e619b442fd9 68027d5fa9cf963c70d82c0265ae2e79189ab36a core
+          git diff --exit-code 6dbeef41591d8817f2261b97e6417f889feeb104 68027d5fa9cf963c70d82c0265ae2e79189ab36a -- .github/workflows/check.yml
+      - name: Fetch exact paired Professional repack
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/professional-repacked"
+          sha="97337af6e7c0ef8fbefd4f03689916aff007f565"
+          git init -q "$fixture"
+          git -C "$fixture" remote add origin https://github.com/co-va/professional.git
+          git -C "$fixture" fetch --no-tags --depth=1 origin "$sha"
+          git -C "$fixture" checkout --detach -q FETCH_HEAD
+          test "$(git -C "$fixture" rev-parse HEAD)" = "$sha"
+          npm install --prefix "$fixture" --no-audit --no-fund
+          echo "PROFESSIONAL_WAREHOUSE_ROOT=$fixture" >> "$GITHUB_ENV"
+      - run: |
+          docker compose -f docker-compose.staging.yml up -d db
+          for i in $(seq 1 30); do
+            docker compose -f docker-compose.staging.yml exec -T db pg_isready -U book -d book_staging && exit 0
+            sleep 2
+          done
+          exit 1
+      - env:
+          DATABASE_URL: postgresql://book:book_staging_local@127.0.0.1:54329/book_staging?schema=public
+          PACKING_PLAN_TEST: isolated-postgres
+          RECORD_DELETE_CHAIN_TEST: isolated-postgres
+        run: |
+          (cd server && npx prisma migrate deploy)
+          node --test tests/inventory-packing-plans-postgres.test.mjs
+          node --import ./tests/warehouse-db-smoke-bootstrap.mjs --test tests/record-delete-chain-postgres.test.mjs
+      - if: always()
+        run: docker compose -f docker-compose.staging.yml down -v
