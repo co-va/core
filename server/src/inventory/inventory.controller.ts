@@ -25,6 +25,11 @@ export class InventoryController {
       : this.inventory.correctionFacts(request.auth!.tenantId, correctionMovementId);
   }
 
+  @Get('consumables-catalog')
+  consumptionCatalog(@Req() request: AuthenticatedRequest, @Query('pricing') pricing?: string) {
+    return this.inventory.consumptionCatalog(request.auth!.tenantId, pricing === '1');
+  }
+
   @Post('stocktake/reconcile')
   reconcileStocktakeHistory(@Req() request: AuthenticatedRequest) {
     return this.inventory.reconcileStocktakeHistory(request.auth!.tenantId);

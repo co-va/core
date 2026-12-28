@@ -209,57 +209,80 @@ export class InventoryService {
     return this.listClassificationGroups(tenantId);
   }
 
-  async snapshot(tenantId: string, acknowledgedMovementIds:string[] = []) {
-    // Serve confirmed facts consistently. New bulk changes that are still
-    // queued are not shown as if the old rate had already been recalculated.
-    const [priceSnapshot, lots, movements, movementTotals, supplierOffers, orders, storageLocations, resourceProgress, resourceEvents, classificationGroups, locationTargets, supplierClaims, claimSettlements, stocktakeTotals] = await Promise.all([
-      this.prisma.$transaction([
-        this.prisma.inventoryItem.findMany({
-          where: { tenantId, archivedAt: null },
-          orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }, { name: 'asc' }],
-        }),
-        this.prisma.inventoryCostRefresh.findMany({ where: { tenantId }, select: { inventoryItemId: true } }),
-      ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }),
-      this.prisma.inventoryLot.findMany({
-        where: { tenantId, quantityRemaining: { gt: 0 } },
-        orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }],
+  // Recipe entry must not query balances, lots, orders or movement history.
+  // Read only the catalogue facts needed to identify the product and its unit.
+  async consumptionCatalog(tenantId: string, pricing = false) {
+    if (pricing) {
+      const {items} = await this.snapshot(tenantId, [], true);
+      return {items: items.map(({balance, locationBalances, locationContainerCounts, stocktakeTotals, ...item}) => item)};
+    }
+    const items = await this.prisma.inventoryItem.findMany({
+      where: {tenantId, archivedAt: null},
+      orderBy: [{manufacturer: 'asc'}, {position: 'asc'}, {name: 'asc'}],
+      select: {itemId: true, name: true, manufacturer: true, sku: true, barcode: true,
+        code: true, identifierPairs: true, position: true, unit: true, consumeUnit: true, canConsume: true},
+    });
+    return {items: items.map(item => ({...item, identifierPairs: stockIdentifierPairs(item)}))};
+  }
+
+  async snapshot(tenantId: string, acknowledgedMovementIds:string[] = [], catalogOnly = false) {
+    // Read the price pair first, before other warehouse queries occupy pool
+    // connections. Bound parallel reads; the snapshot is still exact and no
+    // failed section is silently replaced by an empty warehouse.
+    const priceSnapshot = await this.prisma.$transaction([
+      this.prisma.inventoryItem.findMany({
+        where: { tenantId, archivedAt: null },
+        orderBy: [{ manufacturer: 'asc' }, { position: 'asc' }, { name: 'asc' }],
       }),
-      this.prisma.inventoryMovement.findMany({
-        where: { tenantId, sourceType: { not: 'inventory-purchase-order-cancelled' } },
-        orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
-        take: 600,
-      }),
-      // All-time totals remain exact, but historical movement lines are not
-      // materialized in Node for every inventory screen visit.
-      this.prisma.inventoryMovementLine.groupBy({
-        by: ['inventoryItemId', 'storageLocationId', 'direction'],
-        where: { tenantId },
-        _sum: { quantity: true, containerDelta: true },
-      }),
+      this.prisma.inventoryCostRefresh.findMany({ where: { tenantId }, select: { inventoryItemId: true } }),
+    ], { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    const [supplierOffers, classificationGroups] = await Promise.all([
       this.prisma.inventorySupplierOffer.findMany({
         where: { tenantId, isActive: true },
         orderBy: [{ supplier: 'asc' }, { updatedAt: 'desc' }],
       }),
-      this.prisma.inventoryPurchaseOrder.findMany({
+      this.prisma.inventoryClassificationGroup.findMany({
+        where: { tenantId, archivedAt: null }, orderBy: [{ position: 'asc' }, { name: 'asc' }],
+      }),
+    ]);
+    const [lots, recentMovements, movementTotals] = await Promise.all([
+      catalogOnly ? [] : this.prisma.inventoryLot.findMany({
+        where: { tenantId, quantityRemaining: { gt: 0 } },
+        orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }],
+      }),
+      catalogOnly ? [] : this.prisma.inventoryMovement.findMany({
+        where: { tenantId, sourceType: { not: 'inventory-purchase-order-cancelled' } },
+        orderBy: [{ occurredAt: 'desc' }, { createdAt: 'desc' }],
+        take: 600,
+      }),
+      catalogOnly ? [] : this.prisma.inventoryMovementLine.groupBy({
+        by: ['inventoryItemId', 'storageLocationId', 'direction'],
+        where: { tenantId },
+        _sum: { quantity: true, containerDelta: true },
+      }),
+    ]);
+    const [orders, storageLocations, resourceProgress] = await Promise.all([
+      catalogOnly ? [] : this.prisma.inventoryPurchaseOrder.findMany({
         where: { tenantId },
         include: { lines: { orderBy: { position: 'asc' } } },
         orderBy: [{ createdAt: 'desc' }, { orderId: 'asc' }],
       }),
-      this.prisma.inventoryStorageLocation.findMany({ where: { tenantId }, orderBy: { name: 'asc' } }),
-      this.prisma.inventoryResourceProgress.findMany({ where: { tenantId } }),
-      this.prisma.inventoryResourceEvent.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' }, take: 200 }),
-      this.prisma.inventoryClassificationGroup.findMany({
-        where: { tenantId, archivedAt: null }, orderBy: [{ position: 'asc' }, { name: 'asc' }],
-      }),
-      this.prisma.inventoryLocationTarget.findMany({ where: { tenantId } }),
-      this.prisma.inventorySupplierClaim.findMany({ where: { tenantId }, orderBy: { createdAt: 'desc' } }),
-      this.prisma.inventorySupplierClaimSettlement.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' } }),
-      this.prisma.inventoryMovementLine.groupBy({by:['inventoryItemId','direction'],where:{tenantId,storageLocationId:PRIMARY_STORAGE,actualQuantity:{not:null},movement:{kind:'ADJUSTMENT'}},_sum:{quantity:true,containerDelta:true},_count:{_all:true,actualContainerCount:true}}),
+      catalogOnly ? [] : this.prisma.inventoryStorageLocation.findMany({ where: { tenantId }, orderBy: { name: 'asc' } }),
+      catalogOnly ? [] : this.prisma.inventoryResourceProgress.findMany({ where: { tenantId } }),
     ]);
-
+    const [resourceEvents, locationTargets, supplierClaims] = await Promise.all([
+      catalogOnly ? [] : this.prisma.inventoryResourceEvent.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' }, take: 200 }),
+      catalogOnly ? [] : this.prisma.inventoryLocationTarget.findMany({ where: { tenantId } }),
+      catalogOnly ? [] : this.prisma.inventorySupplierClaim.findMany({ where: { tenantId }, orderBy: { createdAt: 'desc' } }),
+    ]);
+    const [claimSettlements, stocktakeTotals] = await Promise.all([
+      catalogOnly ? [] : this.prisma.inventorySupplierClaimSettlement.findMany({ where: { tenantId }, orderBy: { occurredAt: 'desc' } }),
+      catalogOnly ? [] : this.prisma.inventoryMovementLine.groupBy({by:['inventoryItemId','direction'],where:{tenantId,storageLocationId:PRIMARY_STORAGE,actualQuantity:{not:null},movement:{kind:'ADJUSTMENT'}},_sum:{quantity:true,containerDelta:true},_count:{_all:true,actualContainerCount:true}}),
+    ]);
 
     // A just-written old document may fall outside the recent history window.
     // Return its exact acknowledgement without limiting historical posting.
+    const movements = [...recentMovements];
     const missingAcknowledgements=acknowledgedMovementIds.filter(id=>!movements.some(movement=>movement.movementId===id));
     if(missingAcknowledgements.length)movements.push(...await this.prisma.inventoryMovement.findMany({where:{tenantId,movementId:{in:missingAcknowledgements}}}));
     const [items, pendingPrices] = priceSnapshot;
@@ -437,7 +460,7 @@ export class InventoryService {
     const undoIds=(order:AnyRecord)=>{
       const parent=orderById.get(order.parentOrderId);
       if(order.status!=='formed'||parent?.status!=='formed'||parent.supplier!==order.supplier)return [];
-      const details=Array.isArray(order.deferredDetails)?order.deferredDetails:[];
+      const details=Array.isArray(order.deferredDetails)?order.deferredDetails.filter((row:unknown)=>row && typeof row==='object' && !Array.isArray(row)):[];
       const recorded=new Set(details.filter((row:AnyRecord)=>row.kind==='unavailable'&&row.undoSource)
         .map((row:AnyRecord)=>lineKey(row.undoSource)));
       return order.lines.filter((line:AnyRecord)=>recorded.has(lineKey(line))).map((line:AnyRecord)=>line.id);
@@ -557,7 +580,7 @@ export class InventoryService {
         receiptCommandSignature:text(objectValue(order.receiptDetails).signature),
         receiptDetails: order.receiptDetails && (Array.isArray(objectValue(order.receiptDetails).actual)||Array.isArray(objectValue(order.receiptDetails).differences))
           ? {actual:objectValue(order.receiptDetails).actual,differences:objectValue(order.receiptDetails).differences} : null,
-        deferredDetails: (Array.isArray(order.deferredDetails)?order.deferredDetails:[]).map(({undoSource:_,...row}:AnyRecord)=>row),
+        deferredDetails: (Array.isArray(order.deferredDetails)?order.deferredDetails.filter((row:unknown)=>row && typeof row==='object' && !Array.isArray(row)):[]).map(({undoSource:_,...row}:AnyRecord)=>row),
         linkedOrderActionsSupported: Boolean(order.parentOrderId&&order.status==='formed'&&orderById.has(order.parentOrderId)),
         undoTransferLineIds: undoIds(order),
         reconciliationSupported: true,

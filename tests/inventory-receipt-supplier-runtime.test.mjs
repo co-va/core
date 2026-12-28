@@ -69,3 +69,40 @@ const noReceipts = await service.snapshot(tenantId);
 assert.equal(noReceipts.movements[0].supplier, '');
 assert.equal(queries, 1); // no extra query without receipt lines
 console.log('PASS receipt supplier: exact inbound allocation, exhausted lot, duplicate names, mixed suppliers, incomplete and foreign data, non-receipt, batched read');
+
+// A real-stock read has multiple independent sections. Simulate a constrained
+// connection pool, a historical malformed optional order entry, and an
+// unavailable full warehouse. The product catalogue is independent of them.
+let active=0,maximum=0,blocked=false;
+const item={id:'internal-dye',itemId:'dye',name:'8RB',manufacturer:'CHI',unit:'г',consumeUnit:'г',position:1,referencePrice:1200,packageQuantity:60,sku:'8RB',barcode:'123'};
+const read=(rows,warehouse=false)=>async ({where}={})=>{
+ assert.equal(where?.tenantId,tenantId);
+ if(warehouse&&blocked)throw new Error('Warehouse document read failed');
+ active++;maximum=Math.max(active,maximum);
+ try{await new Promise(r=>setTimeout(r,5));if(active>3)throw new Error('Pool exhausted');return rows;}finally{active--;}
+};
+const q=(rows=[],warehouse=false)=>({findMany:read(rows,warehouse)});
+const bounded={
+ $transaction:async ops=>Promise.all(ops),
+ inventoryItem:q([item]),inventoryCostRefresh:q(),inventorySupplierOffer:q(),inventoryClassificationGroup:q(),
+ inventoryLot:q([],true),inventoryMovement:q([],true),
+ inventoryMovementLine:{groupBy:read([],true),findMany:read([],true)},
+ inventoryPurchaseOrder:q([{orderId:'old',status:'formed',parentOrderId:'parent',supplier:'A',lines:[],deferredDetails:[null,{kind:'unavailable'}]},{orderId:'parent',status:'formed',supplier:'A',lines:[]}],true),
+ inventoryStorageLocation:q([],true),inventoryResourceProgress:q([],true),inventoryResourceEvent:q([],true),
+ inventoryLocationTarget:q([],true),inventorySupplierClaim:q([],true),inventorySupplierClaimSettlement:q([],true)
+};
+const catalogService=new InventoryService(bounded,{});
+const boundedSnapshot=await catalogService.snapshot(tenantId);
+assert.equal(boundedSnapshot.items[0].itemId,'dye');
+assert.equal(boundedSnapshot.orders.length,2);
+assert.ok(maximum<=3);
+blocked=true;
+await assert.rejects(catalogService.snapshot(tenantId),/Warehouse document read failed/);
+const catalogue=await catalogService.consumptionCatalog(tenantId);
+assert.equal(catalogue.items[0].name,'8RB');
+assert.equal(catalogue.items[0].consumeUnit,'г');
+const prices=await catalogService.consumptionCatalog(tenantId,true);
+assert.equal(prices.items[0].referencePrice,1200);
+assert.equal('balance' in prices.items[0],false);
+assert.equal('orders' in prices,false);
+console.log('PASS bounded warehouse reads; independent catalogue and pricing survive failing movement and order reads');
