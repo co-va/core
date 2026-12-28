@@ -1,0 +1,63 @@
+name: Verify public Professional historical-record hotfix
+on:
+  push:
+    branches: [verify/hotfix-production-20261228]
+    paths: [.github/workflows/verify-packing-prof-live.yml]
+permissions:
+  contents: read
+jobs:
+  production:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: co-va/professional
+          ref: 9061e1e57c0b3d079ed39f63fde88e03f72f78fb
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && node scripts/build-web.mjs
+      - name: Confirm every exact deployed production bundle and stylesheet
+        run: |
+          node --input-type=module <<'JS'
+          import {readFile,readdir} from 'node:fs/promises';
+          const base='https://prof.va-tools.ru';
+          async function get(path){const r=await fetch(base+'/'+path,{headers:{'Cache-Control':'no-cache'},signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error(r.status+' '+path);if(r.headers.get('x-co-va-preview')==='staging')throw Error('Production served staging');return Buffer.from(await r.arrayBuffer());}
+          async function list(dir){const out=[];for(const e of await readdir('dist/'+dir,{withFileTypes:true})){const p=dir+'/'+e.name;if(e.isDirectory())out.push(...await list(p));else out.push(p);}return out;}
+          const entry=await readFile('dist/index.html');
+          let ready=false;
+          for(let i=0;i<60;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,5000));}
+          if(!ready)throw Error('Production index not verified');
+          const all=['index.html','service-worker.js',...await list('assets')];let cursor=0,bad=[];
+          await Promise.all(Array.from({length:8},async()=>{while(cursor<all.length){const p=all[cursor++];let ok=false,last='';for(let j=0;j<8;j++){try{ok=(await readFile('dist/'+p)).equals(await get(p));if(ok)break;last='content mismatch';}catch(e){last=e.message;}await new Promise(r=>setTimeout(r,1500));}if(!ok)bad.push(p+': '+last);}}));
+          console.log((all.length-bad.length)+'/'+all.length+' exact assets',bad);
+          if(bad.length)throw Error('Production mismatch');
+          JS
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verify the exact .tech staging revision
+        run: |
+          set -euo pipefail
+          base=https://professional-volokovykh.msk1.amvera.tech
+          expected=9061e1e57c0b3d079ed39f63fde88e03f72f78fb
+          for i in $(seq 1 32); do
+            current="$(curl -fsS --connect-timeout 8 --max-time 12 "$base/__preview_revision" || true)"
+            if [ "$current" = "$expected" ] && curl -fsS -D /tmp/headers --connect-timeout 8 --max-time 12 "$base/" -o /tmp/page && grep -qi '^x-co-va-preview: staging' /tmp/headers; then
+              echo "PASS: exact public staging $current"
+              exit 0
+            fi
+            echo "Waiting for exact staging: $current"
+            sleep 10
+          done
+          exit 1
+  core-health:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Confirm production database and API read-only health
+        run: |
+          set -euo pipefail
+          curl --retry 8 --retry-delay 5 --connect-timeout 8 --max-time 15 -fsS https://api.va-tools.ru/health | tee /tmp/health.json
+          jq -e '.status == "ok" and .database == "ok" and .businessStorage == "ok"' /tmp/health.json
