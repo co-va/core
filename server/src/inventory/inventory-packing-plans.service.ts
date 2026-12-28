@@ -36,7 +36,18 @@ function products(value: unknown, allowZero=false) {
 function recipeProducts(value: unknown) {
   return list(value, 500).map(entry => {
     const row=object(entry);
-    return {itemId:str(row.itemId,160,true),itemName:str(row.itemName,300,true),quantity:row.quantity==null?null:quantity(row.quantity),unit:str(row.unit,40,true)};
+    const metadata: {groupName?: string; groupIndex?: number} = {};
+    if (Object.hasOwn(row,'groupName')) {
+      if (typeof row.groupName !== 'string' || row.groupName.length > 160 || /[\u0000-\u001f]/.test(row.groupName))
+        throw new BadRequestException('Некорректное название группы рецепта.');
+      metadata.groupName = row.groupName;
+    }
+    if (Object.hasOwn(row,'groupIndex')) {
+      if (typeof row.groupIndex !== 'number' || !Number.isInteger(row.groupIndex) || row.groupIndex < 0 || row.groupIndex > 499)
+        throw new BadRequestException('Некорректный номер группы рецепта.');
+      metadata.groupIndex = row.groupIndex;
+    }
+    return {itemId:str(row.itemId,160,true),itemName:str(row.itemName,300,true),quantity:row.quantity==null?null:quantity(row.quantity),unit:str(row.unit,40,true),...metadata};
   });
 }
 function date(value: unknown) {
