@@ -245,7 +245,7 @@ export class InventoryService {
         where: { tenantId, archivedAt: null }, orderBy: [{ position: 'asc' }, { name: 'asc' }],
       }),
     ]);
-    const [lots, movements, movementTotals] = await Promise.all([
+    const [lots, recentMovements, movementTotals] = await Promise.all([
       catalogOnly ? [] : this.prisma.inventoryLot.findMany({
         where: { tenantId, quantityRemaining: { gt: 0 } },
         orderBy: [{ receivedAt: 'asc' }, { createdAt: 'asc' }],
@@ -282,6 +282,7 @@ export class InventoryService {
 
     // A just-written old document may fall outside the recent history window.
     // Return its exact acknowledgement without limiting historical posting.
+    const movements = [...recentMovements];
     const missingAcknowledgements=acknowledgedMovementIds.filter(id=>!movements.some(movement=>movement.movementId===id));
     if(missingAcknowledgements.length)movements.push(...await this.prisma.inventoryMovement.findMany({where:{tenantId,movementId:{in:missingAcknowledgements}}}));
     const [items, pendingPrices] = priceSnapshot;
