@@ -611,6 +611,43 @@ test('confirmed record deletion completes exact payment/deposit/account/stock/hi
   assert.equal(again.record.to,archivedPaid.record.to);assert.deepEqual(await serviceRows(archivedPaid.id),archivedStock);
   console.log('PASS: old unpaid pure removal/addition, paid removal archives actual recipe and preserves stock/ledger, reopen/save, added service debt and subsequent payment with historical credit');
 
+  // An owner can still use the ordinary receipt editor after a pure removal:
+  // explicitly classifying the known cash overpayment as Tips preserves the
+  // actual cash total, owner, receipt identity and original date.
+  const payable=await create(client.person,{procedureIds:[color.id,roots.id],date:'2026-11-14',from:'12:00'});
+  const paidReceipt=await pay(payable,{allocations:[{walletId:'cash',walletName:'Касса',amount:16000}]});
+  await addCompleted(payable.id);
+  const oldReceipt=(await facts(payable))[0];
+  const reduced=await changeSet(payable,[color.id,roots.id],[color.id]);
+  assert.equal(reduced.settlement.planTotal,9000);assert.deepEqual((await facts(payable))[0],oldReceipt);
+  await request('PUT','/finance/operations/'+paidReceipt.operationId,{allocations:[{walletId:'cash',walletName:'Касса',amount:16000}],
+    serviceAmount:9000,tips:7000,occurredAt:oldReceipt.occurredAt.toISOString()});
+  const editedReceipt=(await facts(payable))[0];
+  assert.equal(editedReceipt.id,oldReceipt.id);assert.equal(editedReceipt.operationId,oldReceipt.operationId);
+  assert.equal(editedReceipt.occurredAt.toISOString(),oldReceipt.occurredAt.toISOString());assert.equal(editedReceipt.data.total,16000);
+  assert.equal(editedReceipt.data.serviceAmount,9000);assert.equal(editedReceipt.data.tips,7000);
+  assert.equal(editedReceipt.ledgerEntries.reduce((sum,entry)=>sum+Number(entry.amount),0),16000);
+  assert.ok(editedReceipt.data.positionMovements.some(part=>part.positionId===color.id&&part.amount===9000));
+  assert.ok(editedReceipt.data.positionMovements.some(part=>part.component==='tips'&&part.amount===7000));
+  // Existing cash refund is explicitly authored by the owner after removing a
+  // service. The original payment remains real; refund uses its original part
+  // links and does not restore unrelated inventory or manufacture a new charge.
+  const refundable=await create(client.person,{procedureIds:[roots.id,color.id],date:'2026-11-14',from:'12:00'});
+  const refundSource=await pay(refundable,{allocations:[{walletId:'cash',walletName:'Касса',amount:16000}]});
+  await addCompleted(refundable.id);
+  const originalReceipt=(await facts(refundable))[0];
+  const refundReduced=await changeSet(refundable,[roots.id,color.id],[color.id]);
+  assert.equal(refundReduced.settlement.planTotal,9000);assert.deepEqual((await facts(refundable))[0],originalReceipt);
+  await refund(refundSource,7000);
+  const refunded=await facts(refundable),refundFact=refunded.find(item=>item.kind==='refund');
+  assert.equal(refundFact.originalOperationId,originalReceipt.operationId);assert.equal(refundFact.data.total,7000);
+  assert.ok(refundFact.data.positionMovements.some(part=>part.positionId===roots.id&&part.amount===7000));
+  assert.deepEqual(refunded.find(item=>item.operationId===originalReceipt.operationId),originalReceipt);
+  assert.equal((await finance.recordSettlementPaymentState(tenantId,refundable.id,refundReduced.settlement)).paid,9000);
+  assert.equal((await finance.recordSettlementPaymentState(tenantId,refundable.id,refundReduced.settlement)).due,0);
+  console.log('PASS: explicit existing cash correction and refund after pure removal preserve original receipt identity and amount; never automatic');
+
+
 
  }finally{
   await api.close();

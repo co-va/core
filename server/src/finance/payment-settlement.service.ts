@@ -342,7 +342,7 @@ export class PaymentSettlementService {
           depositDiscount: prepayment ? null : await planProfessionalDepositDiscountPayment(condition.source, settlement, serviceAmount, paid),
           ...(paymentTiming?{paymentTiming,visitDate}:{}),
           ...(historicalRecordPayment ? { historicalBackfill: true } : {}),
-          ...(text(recordFact?.procedureCorrectionRevision) ? { recordProcedureCorrection: true } : {}),
+          ...(text(recordFact?.procedureSetCorrectionRevision) ? { recordProcedureCorrection: true } : {}),
           cashTotal: cashAllocated,
           cashServiceAmount,
           total: money(serviceAmount + tips),

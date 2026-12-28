@@ -900,7 +900,8 @@ export class RecordService {
       const operationLinks = pair && old && next ? operations.map(operation => ({ operation,
         data: remapRecordFinanceOperation(operation.data, text(old.id), next) })) : [];
       const at = new Date().toISOString();
-      const stored = { ...corrected, updatedAt: at, procedureCorrectionRevision: requestId };
+      const stored = { ...corrected, updatedAt: at, procedureCorrectionRevision: requestId,
+        ...(!pair && setEdit ? { procedureSetCorrectionRevision: requestId } : {}) };
       const event = { id: requestId, recordId: id, type: 'procedure-corrected', category: 'action', at,
         source: 'professional', actor: { type: 'professional', accountId: actor.platformAccountId, profileId: '' },
         subject: this.subject(objectValue(current.person)),

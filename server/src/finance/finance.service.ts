@@ -1557,7 +1557,7 @@ export class FinanceService {
         workplace: text(currentData.workplace), person: clone(objectValue(currentData.person)), allocations, depositAllocations: [],
         cashTotal: cashAllocated, cashServiceAmount, total: money(serviceAmount + tips), serviceAmount, tips, settlement,
         ...(currentData.paymentTiming?{paymentTiming:currentData.paymentTiming,visitDate:currentData.visitDate}:{}),
-        ...(text(objectValue(currentRecord?.data).procedureCorrectionRevision) ? { recordProcedureCorrection: true } : {}),
+        ...(text(objectValue(currentRecord?.data).procedureSetCorrectionRevision) ? { recordProcedureCorrection: true } : {}),
       };
       nextEntries = components.map((entry) => ({ ...entry, direction: 'IN', economicType: entry.component === 'tips' ? 'TIPS' : prepayment?'SERVICE_PREPAYMENT':'SERVICE_REVENUE' }));
     } else if (current.kind === 'refund') {
