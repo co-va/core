@@ -1,0 +1,29 @@
+name: Verify production warehouse catalog route
+on:
+  push:
+    branches: [verify/warehouse-catalog-production-20261228]
+    paths: [.github/workflows/verify-warehouse-catalog-core.yml]
+permissions:
+  contents: read
+jobs:
+  public-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Confirm database health and new authenticated catalog route exists
+        run: |
+          set -euo pipefail
+          base=https://api.va-tools.ru
+          for i in $(seq 1 36); do
+            if curl -fsS --connect-timeout 8 --max-time 12 "$base/health" -o /tmp/health.json && jq -e '.status == "ok" and .database == "ok" and .businessStorage == "ok"' /tmp/health.json >/dev/null; then
+              code="$(curl -sS --connect-timeout 8 --max-time 12 -o /tmp/catalog.json -w '%{http_code}' "$base/inventory/consumables-catalog" || true)"
+              pricing="$(curl -sS --connect-timeout 8 --max-time 12 -o /tmp/pricing.json -w '%{http_code}' "$base/inventory/consumables-catalog?pricing=1" || true)"
+              echo "Warehouse catalog: $code ; pricing: $pricing"
+              if [ "$code" = 401 ] && [ "$pricing" = 401 ]; then
+                echo "PASS: production database healthy; newly deployed catalog and pricing require authentication"
+                exit 0
+              fi
+            fi
+            sleep 10
+          done
+          exit 1
