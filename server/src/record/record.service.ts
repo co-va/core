@@ -774,15 +774,20 @@ export class RecordService {
     return {recordId,...written.recipe};
   }
 
-  /** Replace the identity of one performed service while keeping the visit's
-   * financial, inventory and lifecycle facts. The owner selects the exact pair. */
+  /** The existing service selector owns the entire selected set. Retain the
+   * performed visit, real money and real stock; only its service classification
+   * and obligation change. The old one-for-one command remains compatible. */
   async correctProcedure(tenantId: string, recordId: string, body: unknown,
     actor: { platformAccountId: string; role: string }) {
     const input = objectValue(body);
     const id = text(recordId), oldId = text(input.fromProcedureId), nextId = text(input.toProcedureId);
-    const requestId = text(input.requestId);
-    if (!id || !oldId || !nextId || oldId === nextId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId))
-      throw new BadRequestException('Укажите прежнюю и новую услугу.');
+    const requestId = text(input.requestId), setEdit = Array.isArray(input.procedureIds);
+    const setIds = (value: unknown) => Array.isArray(value) ? value.map(text) : [];
+    const expected = setIds(input.expectedProcedureIds), requested = setIds(input.procedureIds);
+    const validIds = (ids: string[]) => ids.length > 0 && ids.length <= 100 && ids.every(Boolean) && new Set(ids).size === ids.length;
+    if (!id || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestId) ||
+      (setEdit ? !validIds(expected) || !validIds(requested) : !oldId || !nextId || oldId === nextId))
+      throw new BadRequestException('Выберите хотя бы одну услугу и сохраните изменённый список.');
     return this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM "BusinessRecord" WHERE "tenantId"=${tenantId} AND "recordId"=${id} FOR UPDATE`;
       const where = { tenantId_recordId: { tenantId, recordId: id } };
@@ -794,8 +799,9 @@ export class RecordService {
       const settlementWhere = { tenantId_sourceType_sourceId: { tenantId, sourceType: 'record', sourceId: id } };
       if (previous) {
         const event = objectValue(previous.data), payload = objectValue(event.payload);
-        if (previous.recordId !== id || event.type !== 'procedure-corrected' ||
-            text(payload.before?.id) !== oldId || text(payload.after?.id) !== nextId ||
+        const matches = setEdit ? sameJson(payload.beforeProcedureIds, expected) && sameJson(payload.afterProcedureIds, requested)
+          : text(payload.before?.id) === oldId && text(payload.after?.id) === nextId;
+        if (previous.recordId !== id || event.type !== 'procedure-corrected' || !matches ||
             text(current.procedureCorrectionRevision) !== requestId)
           throw new ConflictException('Запись уже изменена. Обновите её.');
         const settlement = await tx.financeSettlement.findUnique({ where: settlementWhere });
@@ -805,46 +811,104 @@ export class RecordService {
       const lifecycle = this.projectLifecycle(current, events.map(event => objectValue(event.data)));
       if (lifecycle.status === 'cancelled')
         throw new BadRequestException('Отменённую запись нельзя исправить.');
-      // Keep the actual duration, recipe and other visit facts. Only the new
-      // catalog identity and its available price replace the incorrect service.
-      const [catalogItem] = await this.procedures.snapshots(tenantId, text(current.workplaceId), [nextId]);
-      const next = { id: nextId, name: text(catalogItem?.name) };
-      if (!next.name) throw new BadRequestException('Услуга не найдена.');
-      const before = arrayValue(current.procedures).find(item => text(item?.id) === oldId);
-      const corrected = remapRecordProcedure(current, oldId, next);
-      const targetMovement = await tx.inventoryMovement.findFirst({ where: { tenantId, sourceType: 'record-consumption',
-        sourceId: id, procedureKey: nextId }, select: { id: true } });
-      if (targetMovement) throw new ConflictException('У новой услуги уже есть сохранённый расход. Обновите запись.');
+      const original = arrayValue(current.procedures).map(objectValue), originalIds = original.map(item => text(item.id));
+      if (!validIds(originalIds) || (setEdit ? !sameJson(expected, originalIds) : !originalIds.includes(oldId) || originalIds.includes(nextId)))
+        throw new ConflictException('Список услуг уже изменился. Обновите запись.');
+      const selected = setEdit ? requested : originalIds.map(value => value === oldId ? nextId : value);
+      const addedIds = selected.filter(value => !originalIds.includes(value));
+      const removedIds = originalIds.filter(value => !selected.includes(value));
+      if (!addedIds.length && !removedIds.length) throw new BadRequestException('Список услуг не изменён.');
+      const catalog = addedIds.length ? await this.procedures.snapshots(tenantId, text(current.workplaceId), addedIds) : [];
+      const catalogById = new Map(catalog.map(item => [text(item.id), item]));
+      const recordedMovements = await tx.inventoryMovement.findMany({ where: { tenantId, sourceType: 'record-consumption',
+        sourceId: id }, select: { procedureKey: true } });
+      const movedIds = new Set(recordedMovements.map(item => text(item.procedureKey)));
+      const archive = arrayValue(current.historicalProcedures).map(objectValue);
+      const attached = (value: string) => movedIds.has(value) ||
+        arrayValue(current.consumableTemplates).some(item => text(item.procedureId) === value) ||
+        arrayValue(current.consumptionGroupExpenses).some(item => text(item.procedureId) === value);
+      // A one-for-one choice is the previous exact correction contract.
+      // Re-selecting an older archived service must not merge two recipes.
+      const pair = removedIds.length === 1 && addedIds.length === 1 &&
+        !archive.some(item => text(item.id) === addedIds[0]) && !attached(addedIds[0]);
+      if (!setEdit && !pair) throw new ConflictException('У новой услуги уже есть сохранённый расход. Обновите запись.');
+      let corrected: JsonObject = clone(current);
+      const old = pair ? original.find(item => text(item.id) === removedIds[0]) : null;
+      const target = pair ? catalogById.get(addedIds[0]) : null;
+      const next = target ? { id: text(target.id), name: text(target.name) } : null;
       const settlementRow = await tx.financeSettlement.findUnique({ where: settlementWhere });
-      const currentSettlement = settlementRow?.data ?? await this.bookingSettlement(tenantId, objectValue(current.person),
-        current.date, arrayValue(current.procedures), arrayValue(current.products), current.loyaltyProgram, text(current.source) === 'account-journal');
-      const linked = objectValue(remapRecordSettlement(currentSettlement, oldId, next));
-      const priorItem = arrayValue(linked.items).find(item =>
-        text(item.sourceType || 'procedure') === 'procedure' && text(item.sourceId || item.id) === nextId);
-      if (!priorItem) throw new ConflictException('Не удалось однозначно определить расчёт прежней услуги.');
-      // A variable-price service has no catalog price: retain the known visit
-      // price until explicitly corrected in the ordinary price editor.
-      const catalogPrice = catalogItem.cost === '' || catalogItem.cost == null ? NaN : Number(catalogItem.cost);
-      const price = Number.isFinite(catalogPrice) ? catalogPrice : priorItem.price;
-      corrected.procedures = arrayValue(corrected.procedures).map(item => text(item.id) === nextId
-        ? { ...item, cost: price, ...(Number.isFinite(catalogPrice) ? { priceText: catalogItem.priceText } : {}) } : item);
-      // Reprice exactly one matched line using the existing Professional
-      // planner and its saved discount; unaffected settlement lines stay facts.
-      const repriced = await this.finance.repriceSettlement([{ sourceType: 'procedure', sourceId: nextId,
-        name: next.name, cost: price }], { ...linked, items: [priorItem] }, priorItem.pricePercent ?? 0);
-      if (repriced.items?.length !== 1) throw new ConflictException('Не удалось пересчитать стоимость услуги.');
-      const settlement = await this.finance.prepareRecordSettlement({ ...linked, items: arrayValue(linked.items).map(item =>
-        text(item.sourceType || 'procedure') === 'procedure' && text(item.sourceId || item.id) === nextId ? repriced.items[0] : item) });
-      const operations = await tx.financeOperation.findMany({ where: { tenantId, sourceType: 'record', sourceId: id,
-        kind: { in: ['payment', 'refund'] } } });
-      const operationLinks = operations.map(operation => ({ operation,
-        data: remapRecordFinanceOperation(operation.data, oldId, next) }));
+      const oldSettlement = settlementRow?.data ?? await this.bookingSettlement(tenantId, objectValue(current.person),
+        current.date, original, arrayValue(current.products), current.loyaltyProgram, text(current.source) === 'account-journal');
+      let linked = objectValue(oldSettlement);
+      if (pair && old && next && target) {
+        corrected = remapRecordProcedure(current, text(old.id), next);
+        linked = objectValue(remapRecordSettlement(oldSettlement, text(old.id), next));
+        const priorItem = arrayValue(linked.items).find(item =>
+          text(item.sourceType || 'procedure') === 'procedure' && text(item.sourceId || item.id) === next.id);
+        if (!priorItem) throw new ConflictException('Не удалось однозначно определить расчёт прежней услуги.');
+        const catalogPrice = target.cost === '' || target.cost == null ? NaN : Number(target.cost);
+        const price = Number.isFinite(catalogPrice) ? catalogPrice : priorItem.price;
+        corrected.procedures = arrayValue(corrected.procedures).map(item => text(item.id) === next.id
+          ? { ...item, cost: price, ...(Number.isFinite(catalogPrice) ? { priceText: target.priceText } : {}) } : item);
+        const repriced = await this.finance.repriceSettlement([{ sourceType: 'procedure', sourceId: next.id,
+          name: next.name, cost: price }], { ...linked, items: [priorItem] }, priorItem.pricePercent ?? 0);
+        if (repriced.items?.length !== 1) throw new ConflictException('Не удалось пересчитать стоимость услуги.');
+        linked = { ...linked, items: arrayValue(linked.items).map(item =>
+          text(item.sourceType || 'procedure') === 'procedure' && text(item.sourceId || item.id) === next.id ? repriced.items[0] : item) };
+      }
+      const byId = new Map(arrayValue(corrected.procedures).map(item => [text(item.id), item]));
+      const durations = objectValue(input.addedDurations);
+      corrected.procedures = selected.map(value => {
+        if (byId.has(value)) return byId.get(value);
+        const item = catalogById.get(value);
+        if (!item || !text(item.name)) throw new BadRequestException('Услуга не найдена.');
+        const supplied = Object.hasOwn(durations, value) ? Number(durations[value]) : Number(item.duration);
+        const duration = Number.isFinite(supplied) && supplied > 0 ? Math.round(supplied) : 0;
+        if (!duration) throw new BadRequestException('Укажите длительность добавленной услуги.');
+        return { ...item, duration };
+      });
+      // Actual receipts/recipes with no exact replacement remain attached to
+      // the original visit under their old classification, never returned
+      // by guesswork. They are not active, billable procedures.
+      const historical = archive.filter(item => !selected.includes(text(item.id)));
+      if (!pair) for (const item of original) if (removedIds.includes(text(item.id)) && attached(text(item.id)) &&
+        !historical.some(saved => text(saved.id) === text(item.id))) historical.push({ ...item, removedAt: new Date().toISOString() });
+      if (historical.length || Array.isArray(current.historicalProcedures)) corrected.historicalProcedures = historical;
+      const currentSources = this.settlementSources(arrayValue(corrected.procedures), arrayValue(current.products));
+      const savedItems = arrayValue(linked.items);
+      const sourceKeyOf = (item: JsonObject) => text(item.sourceType || 'procedure') + ':' + text(item.sourceId || item.id);
+      const savedByKey = new Map(savedItems.map(item => [sourceKeyOf(item), item]));
+      const newSources = currentSources.filter(item => !savedByKey.has(sourceKeyOf(item)));
+      let freshItems: JsonObject[] = [];
+      if (newSources.length) {
+        // A newly selected line gets the ordinary dated visit conditions; a
+        // saved selected-program percentage remains authoritative on this visit.
+        const programPercent = Number(linked.pricePercent);
+        const defaultSettlement = Number.isFinite(programPercent) && programPercent > 0
+          ? await this.finance.calculateSettlement(newSources, programPercent)
+          : await this.bookingSettlement(tenantId, objectValue(current.person), current.date,
+            newSources.filter(item => item.sourceType === 'procedure'), newSources.filter(item => item.sourceType === 'product'),
+            current.loyaltyProgram, text(current.source) === 'account-journal');
+        freshItems = arrayValue(defaultSettlement.items);
+      }
+      const freshByKey = new Map(freshItems.map(item => [sourceKeyOf(item), item]));
+      const items = currentSources.map(item => savedByKey.get(sourceKeyOf(item)) ?? freshByKey.get(sourceKeyOf(item)));
+      if (items.some(item => !item)) throw new ConflictException('Не удалось пересчитать состав услуг.');
+      const settlement = await this.finance.prepareRecordSettlement({ ...linked, items });
+      const operations = pair ? await tx.financeOperation.findMany({ where: { tenantId, sourceType: 'record', sourceId: id,
+        kind: { in: ['payment', 'refund'] } } }) : [];
+      const operationLinks = pair && old && next ? operations.map(operation => ({ operation,
+        data: remapRecordFinanceOperation(operation.data, text(old.id), next) })) : [];
       const at = new Date().toISOString();
       const stored = { ...corrected, updatedAt: at, procedureCorrectionRevision: requestId };
       const event = { id: requestId, recordId: id, type: 'procedure-corrected', category: 'action', at,
         source: 'professional', actor: { type: 'professional', accountId: actor.platformAccountId, profileId: '' },
         subject: this.subject(objectValue(current.person)),
-        payload: { before: { id: oldId, name: text(before?.name), price: before?.cost ?? null }, after: { ...next, price } } };
+        payload: { beforeProcedureIds: originalIds, afterProcedureIds: selected,
+          removed: original.filter(item => removedIds.includes(text(item.id))),
+          added: arrayValue(corrected.procedures).filter(item => addedIds.includes(text(item.id))),
+          ...(pair && old && next ? { before: { id: text(old.id), name: text(old.name), price: old.cost ?? null },
+            after: { ...next, price: arrayValue(corrected.procedures).find(item => text(item.id) === next.id)?.cost ?? null } } : {}) } };
       await tx.record.update({ where, data: { data: json(stored) } });
       await this.finance.persistPreparedRecordSettlement(tx, tenantId, id, settlement);
       const performed = lifecycle.attendance !== 'no-show' && (lifecycle.attendance === 'arrived' || events.some(entry => text(objectValue(entry.data).type) === 'completed'));
@@ -853,10 +917,8 @@ export class RecordService {
         if (!sameJson(operation.data, data))
           await tx.financeOperation.update({ where: { id: operation.id }, data: { data: json(data) } });
       }
-      // The physical ledger and quantities are not touched. Re-attribute the
-      // exact previous consumption/correction documents, including their date.
-      await tx.inventoryMovement.updateMany({ where: { tenantId, sourceType: 'record-consumption',
-        sourceId: id, procedureKey: oldId }, data: { procedureKey: nextId } });
+      if (pair && old && next) await tx.inventoryMovement.updateMany({ where: { tenantId, sourceType: 'record-consumption',
+        sourceId: id, procedureKey: text(old.id) }, data: { procedureKey: next.id } });
       await tx.recordEvent.create({ data: { tenantId, eventId: requestId, recordId: id,
         position: Math.max(0, ...events.map(entry => entry.position)) + 1, data: json(event) } });
       return { record: stored, event, settlement };
@@ -919,7 +981,9 @@ export class RecordService {
     const derivedTo = totalDuration > 0 && startMinutes != null
       ? this.time.minutesToTime(startMinutes + totalDuration)
       : '';
-    const to = derivedTo || text(incoming.to);
+    // Correcting service membership must not silently shorten or extend the recorded visit on a later save.
+    const suppliedTo = text(incoming.to);
+    const to = text(current.procedureCorrectionRevision) && this.time.timeToMinutes(suppliedTo) != null ? suppliedTo : derivedTo || suppliedTo;
 
     const scheduleChanged = dateValue(current.date) !== date
       || workplaceChanged
@@ -1019,7 +1083,7 @@ export class RecordService {
       if (text(saved.procedureCorrectionRevision) && (text(incoming.procedureCorrectionRevision) !== text(saved.procedureCorrectionRevision) || text(current.procedureCorrectionRevision) !== text(saved.procedureCorrectionRevision)))
         throw new ConflictException('Услуга записи уже исправлена. Обновите запись.');
       if (Array.isArray(saved.consumableTemplates)) {
-        const ids = new Set(procedures.map(p => text(p.id)));
+        const ids = new Set([...procedures, ...arrayValue(saved.historicalProcedures)].map(p => text(p.id)));
         if (saved.consumableTemplates.some((template: JsonObject) => !ids.has(text(template.procedureId))))
           throw new BadRequestException('Сначала удалите расход исключаемой услуги.');
         if (saved.consumableTemplates.length && personChanged)
@@ -1028,6 +1092,7 @@ export class RecordService {
       }
       // Preserve the note read under the same lock, even on an empty recipe.
       if (typeof saved.consumablesNote === 'string') Object.assign(stored, { consumablesNote: saved.consumablesNote });
+      if (Array.isArray(saved.historicalProcedures)) Object.assign(stored, { historicalProcedures: saved.historicalProcedures });
       if (productsChanged) await this.inventory.syncRecordSalesInTx(tx, tenantId, id, products, {
         personKey: text(person.key), workplaceKey: incomingWorkplaceId,
       });
