@@ -112,6 +112,7 @@ class Codec {
       serviceAmount:finite(data.serviceAmount), tips:finite(data.tips),
       personalAccountAmount:finite(data.personalAccountAmount),personalAccountRestored:finite(data.personalAccountRestored),
       paymentTiming:kind(data.paymentTiming),
+      ...(data.recordProcedureCorrection===true?{recordProcedureCorrection:true}:{}),
       settlement:{pricePercentTotal:finite(settlement.pricePercentTotal),items:rows(settlement.items).map(row=>{
         const id=row.sourceId||row.id;
         return {sourceType:kind(row.sourceType||'procedure'),sourceId:this.ref('i',id),

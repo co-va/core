@@ -1535,6 +1535,7 @@ export class FinanceService {
       ({ data:nextData, entries:nextEntries }=await this.prepareSpecialFinance(tenantId,{...input,kind:current.kind},currentData,true));
     } else if (current.kind === 'payment') {
       const currentSourceSettlement = current.sourceType === 'record' ? await this.prisma.financeSettlement.findUnique({ where: { tenantId_sourceType_sourceId: { tenantId, sourceType: current.sourceType, sourceId: current.sourceId } } }) : null;
+      const currentRecord = current.sourceType === 'record' ? await this.prisma.record.findUnique({ where: { tenantId_recordId: { tenantId, recordId: current.sourceId } } }) : null;
       const settlement = await validSettlement(currentSourceSettlement?.data ?? currentData.settlement);
       if (!settlement) throw new BadRequestException('У оплаты отсутствует расчёт');
       const { allocations, cashAllocated, cashServiceAmount, serviceAmount, tips } = await planProfessionalPaymentFunding({
@@ -1556,6 +1557,7 @@ export class FinanceService {
         workplace: text(currentData.workplace), person: clone(objectValue(currentData.person)), allocations, depositAllocations: [],
         cashTotal: cashAllocated, cashServiceAmount, total: money(serviceAmount + tips), serviceAmount, tips, settlement,
         ...(currentData.paymentTiming?{paymentTiming:currentData.paymentTiming,visitDate:currentData.visitDate}:{}),
+        ...(text(objectValue(currentRecord?.data).procedureSetCorrectionRevision) ? { recordProcedureCorrection: true } : {}),
       };
       nextEntries = components.map((entry) => ({ ...entry, direction: 'IN', economicType: entry.component === 'tips' ? 'TIPS' : prepayment?'SERVICE_PREPAYMENT':'SERVICE_REVENUE' }));
     } else if (current.kind === 'refund') {

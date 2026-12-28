@@ -71,9 +71,10 @@ export async function readProfessionalRecordStockFacts(
   const payload={
     record:{id:recordId,date:record.date,from:record.from,workplaceId:workplaceKey,
       historicalVisit:record.historicalVisit,historicalAction:record.historicalAction,
-      procedures:arr(record.procedures).map(p=>({id:obj(p).id})),
+      procedures:[...arr(record.procedures),...arr(record.historicalProcedures)].map(p=>({id:obj(p).id})),
+      historicalProcedureIds:arr(record.historicalProcedures).map(p=>text(obj(p).id)),
       personKey:text(obj(record.person).key)||text(obj(record.person).id),
-      consumableTemplates:arr(record.consumableTemplates),consumablesPosted:record.consumablesPosted===true,
+      consumableTemplates:arr(record.consumableTemplates),consumptionGroupExpenses:arr(record.consumptionGroupExpenses),consumablesPosted:record.consumablesPosted===true,
       consumablesNote:typeof record.consumablesNote==='string'?record.consumablesNote:''},
     events:events.map(event=>event.data),timeZone:workplace?.timeZone??null,items,movements,salesMovements,
     settlement:settlement?{planTotal:obj(settlement.data).planTotal}:null,
