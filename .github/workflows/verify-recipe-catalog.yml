@@ -1,0 +1,39 @@
+name: Verify authenticated warehouse and recipe catalogue on PostgreSQL
+on:
+  push:
+    branches: [verify/recipe-catalog-20261228]
+    paths: [.github/workflows/verify-recipe-catalog.yml]
+permissions:
+  contents: read
+jobs:
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: book
+          POSTGRES_PASSWORD: isolated_recipe_test
+          POSTGRES_DB: book_staging
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U book -d book_staging"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgresql://book:isolated_recipe_test@127.0.0.1:54329/book_staging?schema=public
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --prefix server --no-audit --no-fund
+      - run: npm run prisma:generate --prefix server && npm run build --prefix server
+      - run: cd server && npx prisma migrate deploy
+      - name: Test stock and catalogue entry points with real authenticated requests
+        run: node --test tests/recipe-catalog-postgres.test.mjs
+      - name: Simulate constrained read pool and failing warehouse history
+        run: node tests/inventory-receipt-supplier-runtime.test.mjs
