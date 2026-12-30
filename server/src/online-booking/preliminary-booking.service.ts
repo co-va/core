@@ -14,7 +14,7 @@ const obj = (v: unknown): Record<string,any> => v && typeof v === 'object' && !A
 const arr = (v: unknown): any[] => Array.isArray(v) ? v : [];
 const json = (v: unknown) => v as Prisma.InputJsonValue;
 const safeToken = (v: unknown) => /^[A-Za-z0-9_-]{43}$/.test(text(v));
-const template = (value: string, context: Record<string,any>) => value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m,path) => text(path.split('.').reduce<any>((value:any,key:string)=>obj(value)[key], context)));
+const template = (value: string, context: Record<string,any>) => value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m,path:string) => text(path.split('.').reduce<any>((value:any,key:string)=>obj(value)[key], context)));
 // Do not accept an origin or return URL from the public booking request.
 const invitationLink = (tenantId:string, workplaceKey:string, token:string) => `https://prof.va-tools.ru/booking?booking=${encodeURIComponent(tenantId)}&workplace=${encodeURIComponent(workplaceKey)}#preliminary=${encodeURIComponent(token)}`;
 
