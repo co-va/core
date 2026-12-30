@@ -1,4 +1,4 @@
-name: Verify public warehouse and mini-card release
+name: Verify public Professional packing release
 on:
   push:
     branches: [verify/warehouse-catalog-production-20261228]
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: co-va/professional
-          ref: c97ee2326247b0634acfd864711831c2ff750c79
+          ref: 7da6a20b0508fac113633542092b2f58c3a31111
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           base=https://professional-volokovykh.msk1.amvera.tech
-          expected=c97ee2326247b0634acfd864711831c2ff750c79
+          expected=7da6a20b0508fac113633542092b2f58c3a31111
           for i in $(seq 1 32); do
             current="$(curl -fsS --connect-timeout 8 --max-time 12 "$base/__preview_revision" || true)"
             if [ "$current" = "$expected" ] && curl -fsS -D /tmp/headers --connect-timeout 8 --max-time 12 "$base/" -o /tmp/page && grep -qi '^x-co-va-preview: staging' /tmp/headers; then
