@@ -100,9 +100,10 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     const claimed=await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:'PROCESSING'}});
     if(!claimed.count)return;
     try {
-      let body=template(text(policy.bodyTemplate),ctx);
+      const guestContext={...ctx,person:{name:text(booker.name),surname:''}};
+      let body=template(text(policy.bodyTemplate),guestContext);
       if(invited&&!body.includes(ctx.link))body+='\n'+ctx.link;
-      const outcome=await this.email.sendMessage(row.tenantId,{phone:booker.phone,expectedEmail:address,subject:template(text(policy.titleTemplate),ctx),body,purpose:'SERVICE'});
+      const outcome=await this.email.sendMessage(row.tenantId,{phone:booker.phone,expectedEmail:address,subject:template(text(policy.titleTemplate),guestContext),body,purpose:'SERVICE'}, {personKey:row.personKey,email:address});
       await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PROCESSING'},data:{[field]:outcome.status==='sent'?'SENT':outcome.status==='failed'?'FAILED':'UNKNOWN'}});
     } catch {await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PROCESSING'},data:{[field]:'UNKNOWN'}});this.logger.warn('Preliminary booking guest email was not confirmed');}
   }

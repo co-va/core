@@ -61,13 +61,14 @@ export class EmailChannelService implements OnModuleInit, OnModuleDestroy {
   async sendMessage(
     tenantId: string,
     input: { phone?: unknown; uei?: unknown; subject?: unknown; body?: unknown; purpose?: unknown; expectedEmail?:unknown },
+    requestedRecipient?: { personKey: string; email: string },
   ) {
     const body = text(input?.body);
     if (!body) throw new BadRequestException('Пустое сообщение');
     const purpose = normalizeMessagePurpose(input?.purpose);
     if (!purpose) throw new BadRequestException('Не указан purpose сообщения');
 
-    const identity = await this.communications.emailIdentity(tenantId, input || {});
+    const identity = await this.communications.emailIdentity(tenantId, input || {}, requestedRecipient);
     if (!identity) throw new BadRequestException('Email у человека не указан или неоднозначен');
     if(text(input.expectedEmail)&&text(input.expectedEmail).toLowerCase()!==identity.externalUserId)throw new BadRequestException('Email получателя изменился');
 

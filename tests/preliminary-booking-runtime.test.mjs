@@ -4,6 +4,9 @@ const require=createRequire(new URL('../server/package.json',import.meta.url));
 const {PreliminaryBookingService}=require('./dist/online-booking/preliminary-booking.service.js');
 const {RecordService}=require('./dist/record/record.service.js');
 const {BookingFlowService}=require('./dist/online-booking/booking-flow.service.js');
+const {CommunicationService}=require('./dist/communication/communication.service.js');
+const {EmailChannelService}=require('./dist/communication/email-channel.service.js');
+const {TimeService}=require('./dist/time/time.service.js');
 const tenantId='tenant-a';let row=null, schedule=[];const notices=[];
 const workplace={key:'w',visibleInPublicBooking:true,from:'10:00',to:'18:00',timeZone:'Europe/Moscow',name:'Анапа'};
 const whereMatches=where=>Object.entries(where).every(([key,value])=>row?.[key]===value);
@@ -55,3 +58,53 @@ assert.equal(persistCount,1);assert.deepEqual(row.recordIds,['record-a']);assert
 await assert.rejects(records.createBookingGroup(tenantId,[{}],{preliminaryId:created.id}),/уже подтверждена/);assert.equal(persistCount,1);
 assert.deepEqual((await service.list(tenantId)).items,[]);
 console.log('PASS: preliminary request, no time reservation, idempotency, notices, opening date range, resume and atomic conversion');
+
+// Exercise actual recipient selection and Email channel with a synthetic outbox:
+// no SMTP or external customer is contacted. The selected address must be the one
+// the guest supplied, not a different first address on the same unique card.
+for (const primaryAddress of ['fixture@example.invalid','old@example.invalid']) {
+ row=null; schedule=[];
+ const person={key:'person-a',name:'Existing private card name',phones:[booker.phone],emails:[primaryAddress],consentState:{pdnActive:true}};
+ const people=[person]; const inbox=[]; const attempts=[];
+ const business={get:async()=>({people}),upsertPerson:async (_tenant,key,{person:next})=>{assert.equal(key,person.key);Object.assign(person,next);}};
+ const communication=new CommunicationService({},business,{});
+ db.person.findFirst=async()=>({data:person});
+ Object.assign(flow,{businessState:business,resolvePerson:BookingFlowService.prototype.resolvePerson,personByKey:BookingFlowService.prototype.personByKey,ensureLegalState:BookingFlowService.prototype.ensureLegalState,time:new TimeService()});
+ flow.time.isPastZonedStart=()=>false;
+ flow.procedures.snapshots=async (_tenant,_workplace,ids)=>ids.map(id=>({id,name:id==='a'?'Стрижка':'Окраска',duration:60}));
+ flow.records=records;
+ communication.submitExternalMessage=async (_tenant,input,send)=>{attempts.push(input);const id=await send();return {status:'sent',externalMessageId:id};};
+ const provider={send:async (_tenant,input)=>{inbox.push(input);return {messageId:'synthetic-'+inbox.length};}};
+ const consent={contactPointConsentState:async()=>({allowed:true})};
+ const notification={resolveEventAccount:async()=>null,getRoutingPolicy:async()=>({channels:['EMAIL']})};
+ const channel=new EmailChannelService({},communication,consent,notification,provider);
+ const guestEvents={getPolicy:async (_tenant,type)=>({enabled:true,titleTemplate:type,bodyTemplate:'{{person.name}} {{date}} {{link}}'})};
+ const guest=new PreliminaryBookingService(db,guestEvents,notification,channel,consent,access);
+ const scan=guest.scan.bind(guest);guest.scan=async()=>{};flow.preliminary=guest;
+ const result=await flow.createPreliminary(tenantId,request);guest.scan=scan;
+ await guest.scan(new Date('2026-12-30T12:00Z'));
+ assert.equal(inbox.length,1);assert.equal(inbox[0].to,booker.email);assert.equal(row.receivedNotice,'SENT');
+ assert.ok(!inbox[0].text.includes(person.name),'do not leak the name on the saved card');
+ schedule=[{workplaceId:'w',date:'2027-01-05',from:'10:00',to:'18:00'}];
+ await guest.scan(new Date('2026-12-30T12:01Z'));await guest.scan(new Date('2026-12-30T12:02Z'));
+ assert.equal(inbox.length,2);assert.equal(inbox[1].to,booker.email);assert.equal(row.invitedNotice,'SENT');
+ const link=inbox[1].text.match(/https:\/\/[^\s]+/)[0];
+ const receivedToken=new URL(link).hash.slice('#preliminary='.length);
+ const resume=await guest.resume(tenantId,receivedToken);
+ assert.deepEqual(resume.participants[0].procedureIds,['a']);
+ const edited={...resume.participants[0],procedureIds:['a','b']};
+ const before=persistCount;
+ records.prepareCreate=async (_tenant,input)=>{assert.deepEqual(input.procedureIds,['a','b']);assert.equal(input.date,'2027-01-05');assert.equal(input.from,'10:00');assert.equal(input.to,'12:00');return {plan:{}};};
+ const confirmation={...request,date:'2027-01-05',from:'10:00',participants:[edited],preliminaryToken:receivedToken};
+ assert.equal((await flow.confirm(tenantId,confirmation)).records.length,1);
+ assert.equal(persistCount,before+1);
+ await assert.rejects(flow.confirm(tenantId,confirmation),/уже подтверждена/);
+ assert.equal(persistCount,before+1);
+ assert.equal((await guest.list(tenantId)).items.length,0);
+ // No general identity change: primary remains intact and unlisted/mismatched addresses cannot be selected.
+ assert.equal((await communication.emailIdentity(tenantId,{phone:booker.phone})).externalUserId,primaryAddress);
+ await assert.rejects(channel.sendMessage(tenantId,{phone:booker.phone,body:'test',purpose:'SERVICE',expectedEmail:'removed@example.invalid'},{personKey:person.key,email:'removed@example.invalid'}));
+ await assert.rejects(channel.sendMessage(tenantId,{phone:booker.phone,body:'test',purpose:'SERVICE',expectedEmail:booker.email},{personKey:'wrong-card',email:booker.email}));
+ assert.equal(inbox.length,2);assert.equal(attempts.length,2);
+}
+console.log('PASS: guest acknowledgement and invitation via actual email routing, primary and alternate submitted addresses, received URL and conversion, recipient safety');
