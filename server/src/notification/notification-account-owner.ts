@@ -25,6 +25,7 @@ export function notificationSourceGone(alias:'n') {
   return Prisma.sql`(
     (${tbl}."entityType"='record' AND COALESCE(${tbl}."entityId",'')<>'' AND ${tbl}."type"<>'booking.deleted'
       AND NOT EXISTS(SELECT 1 FROM "BusinessRecord" r WHERE r."tenantId"=${tbl}."tenantId" AND r."recordId"=${tbl}."entityId"))
+    OR (${tbl}."entityType"='preliminary-booking' AND NOT EXISTS(SELECT 1 FROM "PreliminaryBooking" p WHERE p."tenantId"=${tbl}."tenantId" AND p.id=${tbl}."entityId" AND p."convertedAt" IS NULL))
     OR (${tbl}."entityType"='finance-operation' AND COALESCE(${tbl}."entityId",'')<>''
       AND NOT EXISTS(SELECT 1 FROM "FinanceOperation" f WHERE f."tenantId"=${tbl}."tenantId" AND f."operationId"=${tbl}."entityId"))
     OR (${tbl}."entityType"=\'chat-message\' AND NOT EXISTS(SELECT 1 FROM "CommunicationMessage" m

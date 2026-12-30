@@ -656,11 +656,13 @@ export class NotificationService {
         phone: text(person.phone),
       },
     };
+    let body=renderTemplate(policy.bodyTemplate, context);
+    if(type==='booking.preliminary-dates-opened'&&text(objectValue(input.context).link)&&!body.includes(text(objectValue(input.context).link)))body+='\n'+text(objectValue(input.context).link);
     const notification = {
       purpose: definition.purpose,
       type,
       title: renderTemplate(policy.titleTemplate, context),
-      body: renderTemplate(policy.bodyTemplate, context),
+      body,
       entityType: text(input?.entityType),
       entityId: text(input?.entityId),
     };

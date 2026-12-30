@@ -28,6 +28,18 @@ export const NOTIFICATION_EVENT_CATALOG: readonly NotificationEventDefinition[] 
     variables: ['date', 'time', 'workplace', 'person.name', 'person.surname'],
   }),
   serviceEvent({
+    type: 'booking.preliminary-created', group: 'Запись', title: 'Предварительная запись',
+    description: 'После предварительной записи без времени', defaultTitle: 'Предварительная запись принята',
+    defaultBody: 'Вы предварительно записались на {{date}}. Когда рабочие даты откроются, мы пришлём приглашение выбрать дату и время.',
+    variables: ['date','workplace','person.name','person.surname'],
+  }),
+  serviceEvent({
+    type: 'booking.preliminary-dates-opened', group: 'Запись', title: 'Рабочие даты открыты',
+    description: 'Когда опубликованы рабочие даты для предварительной записи', defaultTitle: 'Рабочие даты открыты',
+    defaultBody: 'Вы предварительно записывались. Рабочие даты открыты — выберите удобную дату и время: {{link}}',
+    variables: ['date','workplace','link','person.name','person.surname'],
+  }),
+  serviceEvent({
     type: 'booking.rescheduled',
     group: 'Запись',
     title: 'Запись перенесена',

@@ -1,4 +1,7 @@
-import { Body, Controller, Param, Post } from '@nestjs/common';
+import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { PreliminaryBookingService } from './preliminary-booking.service';
+import type { Request } from 'express';
+import { Body, Controller, Param, Post, Get, Req, UseGuards } from '@nestjs/common';
 import { NotificationEventService } from '../notification/notification-event.service';
 import { BookingFlowService } from './booking-flow.service';
 
@@ -7,11 +10,28 @@ export class BookingFlowController {
   constructor(
     private readonly flow: BookingFlowService,
     private readonly notifications: NotificationEventService,
+    private readonly preliminary: PreliminaryBookingService,
   ) {}
 
   @Post(':tenantId/booking-state')
   bookingState(@Param('tenantId') tenantId: string, @Body() body: Record<string, any>) {
     return this.flow.bookingState(tenantId, body || {});
+  }
+
+  @Post(':tenantId/preliminary')
+  createPreliminary(@Param('tenantId') tenantId:string,@Body() body:Record<string,any>) {
+    return this.flow.createPreliminary(tenantId,body||{});
+  }
+
+  @Post(':tenantId/preliminary/resume')
+  resumePreliminary(@Param('tenantId') tenantId:string,@Body() body:Record<string,any>) {
+    return this.preliminary.resume(tenantId,body?.token);
+  }
+
+  @Get('owner/preliminary')
+  @UseGuards(JwtAuthGuard)
+  listPreliminary(@Req() request:Request & {auth?:{tenantId:string}}) {
+    return this.preliminary.list(request.auth!.tenantId);
   }
 
   @Post(':tenantId/confirm')

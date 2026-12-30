@@ -1,3 +1,4 @@
+import { PreliminaryBookingService } from './preliminary-booking.service';
 import { Module } from '@nestjs/common';
 import { AccountContactRecordService } from '../account/account-contact-record.service';
 import { AccountGuard as CanonicalAccountGuard } from '../account/account.guard';
@@ -46,6 +47,6 @@ import { SaasAccessModule } from '../saas-access/saas-access.module';
 @Module({
   imports: [AuthModule, HistoryModule, BusinessStateModule, CommunicationModule, DocumentRegistryModule, EmailVerificationModule, EventModule, NoteModule, TenantDocumentArchiveModule, NotificationModule, ProfileModule, TimeModule, RecordModule, ProcedureModule, FinanceModule, LoyaltyModule, SaasAccessModule],
   controllers: [AccountRuntimeController, OnlineBookingController, BookingFlowController, AccountBookingTargetsController, AccountCalendarController, AccountEmailVerificationController, ProfessionalAccountEmailVerificationController, AccountEventController, AccountNoteController, BookingConsentController, AccountSettingsController, AccountDepositController, AccountPersonalAccountController, AccountPushController],
-  providers: [OnlineBookingService, BookingFlowService, AccountRecordService, AccountContactRecordService, AccountCalendarService, AccountCalendarGoogleAdapter, AccountCalendarYandexAdapter, AccountGuard, CanonicalAccountGuard, BookingPdnConsentGuard, PersonIdentityService, PrismaService],
+  providers: [OnlineBookingService, BookingFlowService, PreliminaryBookingService, AccountRecordService, AccountContactRecordService, AccountCalendarService, AccountCalendarGoogleAdapter, AccountCalendarYandexAdapter, AccountGuard, CanonicalAccountGuard, BookingPdnConsentGuard, PersonIdentityService, PrismaService],
 })
 export class OnlineBookingModule {}

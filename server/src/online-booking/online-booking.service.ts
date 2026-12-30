@@ -1,3 +1,4 @@
+import { preliminaryDates } from './preliminary-rules';
 import {bindStableLegacyRecordBookersInTx} from '../record/record-booker-ownership';
 import {bindStableLegacyCommunicationInTx} from '../communication/communication-account-owner';
 import { bindStableLegacyNotificationsInTx } from '../notification/notification-account-owner';
@@ -517,6 +518,7 @@ export class OnlineBookingService {
       revision: 0,
       settings: objectValue(operational.bookingSettings),
       directWorkplaceAccess,
+      preliminaryDates: Object.fromEntries(workplaces.map(w=>[w.key,preliminaryDates(operational.bookingSettings,days,w)])),
       workplaces: bookingWorkplaces,
       procedures,
       days,
