@@ -2,6 +2,7 @@ import { PreliminaryBookingService } from './preliminary-booking.service';
 import { preliminaryPeriod, publishedDates, validBookingDate } from './preliminary-rules';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import type { Prisma } from '@prisma/client';
 import { BusinessStateService } from '../business-state/business-state.service';
 import { ConsentPolicyService } from '../tenant-document-archive/consent-policy.service';
 import { RecordService } from '../record/record.service';
@@ -445,7 +446,7 @@ export class BookingFlowService {
     }
     const records = await this.records.createBookingGroup(tenantId, inputs, {
       allowDirectWorkplaceLink: context.directWorkplaceAccess === true,
-      ...(preliminary?{preliminaryId:preliminary.id}:{}),
+      ...(preliminary?{preliminaryId:preliminary.id,preliminarySnapshot:preliminary.snapshot as Prisma.InputJsonValue}:{}),
     });
 
     return {

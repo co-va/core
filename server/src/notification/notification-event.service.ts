@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma.service';
@@ -273,7 +274,7 @@ export class NotificationEventService {
       if(!record)return {blocked:'SOURCE_DELETED'};
     }
     if(job.entityType==='preliminary-booking'){
-      const row=await this.prisma.preliminaryBooking.findFirst({where:{tenantId:job.tenantId,id:job.entityId,convertedAt:null},select:{id:true}});
+      const row=await this.prisma.preliminaryBooking.findFirst({where:{tenantId:job.tenantId,id:job.entityId,convertedAt:null,snapshot:{path:['deletedAt'],equals:Prisma.AnyNull}},select:{id:true}});
       if(!row)return {blocked:'SOURCE_DELETED'};
     }
     if(job.entityType==='finance-operation'){
