@@ -5,7 +5,6 @@ import { EmailVerificationService } from '../email-verification/email-verificati
 import { HistoryService } from '../history/history.service';
 import { loginContextFromRequest } from '../history/login-audit';
 import { WebPushService } from '../notification/web-push.service';
-import { PreliminaryBookingService } from '../online-booking/preliminary-booking.service';
 import { OnlineBookingService } from '../online-booking/online-booking.service';
 import { AccountContactRecordService } from './account-contact-record.service';
 import { AccountGuard } from './account.guard';
@@ -23,7 +22,6 @@ export class AccountRuntimeController {
     private readonly emailVerification: EmailVerificationService,
     private readonly webPush: WebPushService,
     private readonly history: HistoryService,
-    private readonly preliminary: PreliminaryBookingService,
   ) {}
 
   @Get('terms')
@@ -121,12 +119,6 @@ export class AccountRuntimeController {
   @Get('records')
   accountRecords(@Req() request: AccountRequest) {
     return this.account.globalAccountRecords(request.accountAuth!.accountId);
-  }
-
-  @UseGuards(AccountGuard)
-  @Get('preliminary-bookings')
-  preliminaryBookings(@Req() request: AccountRequest) {
-    return this.preliminary.listForAccount(request.accountAuth!.accountId);
   }
 
   @Post('email-verification/confirm')
