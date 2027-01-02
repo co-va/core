@@ -122,7 +122,7 @@ const {ConsentPolicyService}=require('./dist/tenant-document-archive/consent-pol
  $queryRaw:async (_strings,tenant,subjectType,subjectKey,documentId)=>events.filter(e=>e.tenantId===tenant&&e.subjectType===subjectType&&e.subjectKey===subjectKey&&e.documentId===documentId).sort((a,b)=>b.occurredAt-a.occurredAt).slice(0,1)};
  const policy=new ConsentPolicyService({get:async()=>({data:{documents:[{id:'pdn-consent',personConsent:true,version},{id:'messages-consent',personConsent:true,version}]}})},fixtureDB,{});
  policy.acceptContactPointConsent=async(...args)=>{writes.push(args);events.push(event(args[0],'CONTACT_POINT',phoneKey,args[3],'accepted','2026-12-31T12:00Z',version));};
- const publicFlow=Object.create(BookingFlowService.prototype);Object.assign(publicFlow,{businessState:{get:async()=>({people})},consentPolicy:policy});
+ const publicFlow=Object.create(BookingFlowService.prototype);Object.assign(publicFlow,{businessState:{get:async()=>({people})},consentPolicy:policy,preliminary:{savedBookerEmail:async()=>''}});
  events.push(event(tenantId,'ACCOUNT','account-a','pdn-consent','accepted',now));
  assert.deepEqual((await publicFlow.bookingState(tenantId,booker)).legalState,{pdnActive:true,marketingActive:false});
  // The same server state is used by both preliminary and ordinary confirmation.
@@ -140,3 +140,65 @@ const {ConsentPolicyService}=require('./dist/tenant-document-archive/consent-pol
  assert.equal((await publicFlow.bookingState(tenantId,booker)).legalState.pdnActive,false,'shared phone must not borrow a different card’s account consent');
 }
 console.log('PASS: professional-scoped account and public booking consent, other professional, revocation, current document version, conflicting identity and optional marketing');
+
+// Single and joint requests reuse only the booker's existing address. The
+// address stays internal, including the public lookup and invitation resume.
+for(const mode of ['self','joint']){
+ for(const scenario of ['card','account','missing']){
+  row=null;schedule=[];
+  const saved='stored@example.invalid';
+  const person={key:'person-a',name:booker.name,phones:[booker.phone],emails:scenario==='card'?[saved]:[],accounts:scenario==='account'?['account-a']:[],consentState:{pdnActive:true}};
+  const people=[person];const inbox=[],accountNotices=[];let writes=0;
+  const business={get:async()=>({people}),upsertPerson:async(_tenant,key,{person:next})=>{assert.equal(key,person.key);writes++;Object.assign(person,next);}};
+  const communication=new CommunicationService({},business,{});
+  const provider={send:async(_tenant,input)=>{inbox.push(input);return {messageId:'synthetic-'+inbox.length};}};
+  communication.submitExternalMessage=async(_tenant,_input,send)=>({status:'sent',externalMessageId:await send()});
+  const consent={contactPointConsentState:async()=>({allowed:true})};
+  const notification={
+   resolveEventAccount:async()=>scenario==='account'?'account-a':'',
+   accountIdentity:async()=>({personKeys:['person-a'],email:saved}),
+   getRoutingPolicy:async()=>({channels:['EMAIL','PUSH']}),
+  };
+  const notices={getPolicy:async()=>({enabled:true,titleTemplate:'Уведомление',bodyTemplate:'{{link}}'}),createEventForPerson:async(_tenant,_person,input)=>{accountNotices.push(input);return {notification:{id:input.factKey}};}};
+  const channel=new EmailChannelService({},communication,consent,notification,provider);
+  const guest=new PreliminaryBookingService(db,notices,notification,channel,consent,access);
+  const scan=guest.scan.bind(guest);guest.scan=async()=>{};
+  db.person.findFirst=async()=>({data:person});
+  Object.assign(flow,{businessState:business,preliminary:guest,consentPolicy:{publicBookingConsentState:async()=>({pdnActive:true,marketingActive:false})}});
+  const blankBooker={...booker,email:''};
+  const participants=[{...participant,email:''},...(mode==='joint'?[{id:'other',name:'Другой участник',phone:'',email:'other@example.invalid',procedureIds:['b']}]:[])];
+  const input={...request,booker:blankBooker,participants,mode};
+  const lookup=await flow.bookingState(tenantId,blankBooker);
+  assert.equal(lookup.savedEmailAvailable,scenario!=='missing');
+  assert.ok(!JSON.stringify(lookup).includes(saved),'the public phone lookup must never return the address');
+  if(scenario==='missing'){
+   await assert.rejects(flow.createPreliminary(tenantId,input),/Укажите Email/);
+   assert.equal(writes,0,'do not create/update a card just to ask for missing Email');assert.equal(row,null);
+   input.booker={...blankBooker,email:'entered@example.invalid'};
+  }
+  const created=await flow.createPreliminary(tenantId,input);
+  assert.equal(created.preliminary,true);
+  assert.equal((await guest.list(tenantId)).items[0].participants.length,participants.length);
+  assert.equal(row.snapshot.booker.email,scenario==='missing'?'entered@example.invalid':'');
+  assert.equal(row.snapshot.deliveryEmail,scenario==='missing'?'entered@example.invalid':saved);
+  assert.ok(!JSON.stringify(created).includes(saved));guest.scan=scan;
+  await guest.scan(new Date('2026-12-30T12:00Z'));
+  schedule=[{workplaceId:'w',date:'2027-01-05',from:'10:00',to:'18:00'}];
+  await guest.scan(new Date('2026-12-30T12:01Z'));await guest.scan(new Date('2026-12-30T12:02Z'));
+  if(scenario==='account'){
+   assert.deepEqual(accountNotices.map(n=>n.type),['booking.preliminary-created','booking.preliminary-dates-opened']);
+   assert.equal(inbox.length,0,'linked accounts keep existing Push/Email routing');
+   assert.equal(row.receivedNotice,'QUEUED');assert.equal(row.invitedNotice,'QUEUED');
+  }else{
+   assert.equal(inbox.length,2);
+   assert.ok(inbox.every(m=>m.to===(scenario==='missing'?'entered@example.invalid':saved)));
+   assert.equal(row.receivedNotice,'SENT');assert.equal(row.invitedNotice,'SENT');
+  }
+  const resumed=await guest.resume(tenantId,row.resumeToken);
+  assert.equal(resumed.booker.email,scenario==='missing'?'entered@example.invalid':'');
+  assert.ok(!JSON.stringify(resumed).includes(saved),'stored delivery address is not a public field');
+  assert.equal(resumed.participants.length,participants.length);
+  assert.deepEqual(person.emails,scenario==='card'?[saved]:scenario==='missing'?['entered@example.invalid']:[]);
+ }
+}
+console.log('PASS: single and joint preliminary booking uses private saved Email, prompts only when unavailable, and preserves account Push/Email routing');

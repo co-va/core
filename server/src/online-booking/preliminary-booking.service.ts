@@ -43,6 +43,23 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     return { preliminary:true, id:row.id, workplaceKey:row.workplaceKey, date:row.date };
   }
 
+  // A phone lookup can decide whether an address exists, but the address
+  // itself stays on the server. Only a uniquely resolved Person may reuse it.
+  async savedBookerEmail(tenantId:string, personValue:unknown, phone:string) {
+    const person=obj(personValue);
+    if(!text(person.key))return '';
+    const valid=(value:unknown)=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text(value));
+    const saved=[...arr(person.emails),person.email].map(value=>text(value).toLowerCase()).find(valid);
+    if(saved)return saved;
+    // A linked User may have a verified account Email not copied onto the card.
+    try {
+      const accountId=await this.notifications.resolveEventAccount(tenantId,{...person,phone});
+      if(!accountId)return '';
+      const identity=await this.notifications.accountIdentity(tenantId,accountId);
+      return arr(identity.personKeys).includes(text(person.key))&&valid(identity.email)?text(identity.email).toLowerCase():'';
+    } catch {return '';}
+  }
+
   async list(tenantId:string) {
     await this.access.assertRealOperationsAllowed(tenantId);
     const rows=await this.prisma.preliminaryBooking.findMany({where:{tenantId,convertedAt:null},orderBy:[{date:'asc'},{createdAt:'asc'}]});
@@ -87,9 +104,10 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
       await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:result.blocked?'SKIPPED':'QUEUED'}});
       return;
     }
-    // A guest has explicitly supplied a contact email for the requested service.
-    // Use the existing professional Email channel, scoped current identity and consent, never a guessed address.
-    const address=text(booker.email).toLowerCase();
+    // A guest may supply an optional Email, or the resolved contact may already
+    // have one. Use the existing channel with the same current-recipient guard.
+    // Never invent or disclose an address for a legacy request.
+    const address=text(obj(row.snapshot).deliveryEmail||booker.email).toLowerCase();
     const routing=await this.notifications.getRoutingPolicy(row.tenantId,'__delivery__');
     const consentState=await this.consent.contactPointConsentState(row.tenantId,'PHONE',booker.phone,'pdn-consent');
     const pdn=consentState.allowed||(!consentState.event&&obj(person.consentState).pdnActive===true);
