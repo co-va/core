@@ -86,14 +86,6 @@ function samePhone(left: unknown, right: unknown) {
   return Boolean(a && b && a === b);
 }
 
-function currentConsentState(person: unknown) {
-  const state = objectValue(objectValue(person).consentState);
-  return {
-    pdnActive: state.pdnActive === true,
-    marketingActive: state.marketingActive === true,
-  };
-}
-
 function normalizeParticipant(value: unknown, index: number): BookingParticipant {
   const source = objectValue(value);
   return {
@@ -155,7 +147,7 @@ export class BookingFlowService {
 
     const people = await this.personMatches(tenantId, phone);
     const resolved = this.resolveKnownPerson(people, source.name);
-    const legalState = currentConsentState(resolved);
+    const legalState = await this.consentPolicy.publicBookingConsentState(tenantId, phone, resolved, people.length <= 1);
 
     return {
       person: resolved ? {
@@ -266,7 +258,8 @@ export class BookingFlowService {
 
   private async ensureLegalState(tenantId: string, person: JsonObject, phone: string, inputFacts: unknown) {
     const facts = consentFacts(inputFacts);
-    const state = currentConsentState(person);
+    const matches = await this.personMatches(tenantId, phone);
+    const state = await this.consentPolicy.publicBookingConsentState(tenantId, phone, person, matches.length <= 1);
 
     if (!state.pdnActive) {
       const fact = facts.get(PDN_CONSENT_DOCUMENT_ID);
@@ -280,6 +273,7 @@ export class BookingFlowService {
         PDN_CONSENT_DOCUMENT_ID,
         'public-booking',
         text(person.key),
+        true, // Explicit consent after the shared current state was inactive.
       );
       state.pdnActive = true;
     }
@@ -292,6 +286,7 @@ export class BookingFlowService {
         MARKETING_CONSENT_DOCUMENT_ID,
         'public-booking',
         text(person.key),
+        true, // Explicit consent after the shared current state was inactive.
       );
       state.marketingActive = true;
     }

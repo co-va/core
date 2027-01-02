@@ -43,7 +43,8 @@ assert.match(booking, /async createRequest[\s\S]*hasActivePdnConsent\(tenantId, 
 assert.doesNotMatch(booking, /async createRequest[\s\S]*requiredConsentState\(tenantId, accountId\)/);
 
 const publicStateMethod = bookingFlow.match(/async bookingState\([\s\S]*?\n  private async resolvePerson/)?.[0] || '';
-assert.match(publicStateMethod, /currentConsentState\(resolved\)/, 'Public Booking must read ready Person consent state');
+assert.match(publicStateMethod, /consentPolicy\.publicBookingConsentState\(tenantId, phone, resolved, people\.length <= 1\)/, 'Public Booking must read the single professional-scoped consent policy');
+assert.match(policy, /async publicBookingConsentState\(/);
 assert.match(publicStateMethod, /legalState,[\s\S]*active: legalState\.pdnActive/, 'Public Booking must return ready legalState and expose PDN active state directly');
 assert.match(publicStateMethod, /active: legalState\.marketingActive/);
 assert.doesNotMatch(publicStateMethod, /getContext|documents|documentVersion|contactPointConsentState|latestEvent/, 'Public Booking state must not derive current consent from documents/history');
