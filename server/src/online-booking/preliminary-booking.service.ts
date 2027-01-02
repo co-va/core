@@ -14,6 +14,7 @@ const text = (v: unknown) => String(v ?? '').trim();
 const obj = (v: unknown): Record<string,any> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string,any> : {};
 const arr = (v: unknown): any[] => Array.isArray(v) ? v : [];
 const json = (v: unknown) => v as Prisma.InputJsonValue;
+const activeSnapshot = {path:['deletedAt'],equals:Prisma.AnyNull};
 const safeToken = (v: unknown) => /^[A-Za-z0-9_-]{43}$/.test(text(v));
 const template = (value: string, context: Record<string,any>) => value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m,path:string) => text(path.split('.').reduce<any>((value:any,key:string)=>obj(value)[key], context)));
 // Do not accept an origin or return URL from the public booking request.
@@ -41,6 +42,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     const data={bookerAccountId:owner?.accountId||null,id:randomUUID(), tenantId, requestKey:input.requestKey, workplaceKey:input.workplaceKey, date:input.date,
       periodFrom:input.period.from, periodTo:input.period.to, personKey:input.personKey, snapshot:json(input.snapshot), knownDates:json(input.knownDates), resumeToken:randomBytes(32).toString('base64url')};
     const row=await this.prisma.preliminaryBooking.upsert({where:{tenantId_requestKey:{tenantId,requestKey:input.requestKey}},create:data,update:{}});
+    if(obj(row.snapshot).deletedAt)throw new ConflictException('Предварительная запись удалена');
     if(row.workplaceKey!==input.workplaceKey || row.date!==input.date || row.personKey!==input.personKey || JSON.stringify(arr(obj(row.snapshot).participants).map(p=>[p.id,p.name,p.phone,arr(p.procedures).map(p=>p.id)]))!==JSON.stringify(arr(input.snapshot.participants).map(p=>[p.id,p.name,p.phone,arr(p.procedures).map(p=>p.id)]))) throw new ConflictException('Эта предварительная запись уже оформлена');
     // Notifications run on a durable persisted fact; failures never repeat submission.
     void this.scan().catch(()=>this.logger.warn('Preliminary booking notification scan failed'));
@@ -64,9 +66,46 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
 
   async list(tenantId:string) {
     await this.access.assertRealOperationsAllowed(tenantId);
-    const rows=await this.prisma.preliminaryBooking.findMany({where:{tenantId,convertedAt:null},orderBy:[{date:'asc'},{createdAt:'asc'}]});
+    const rows=await this.prisma.preliminaryBooking.findMany({where:{tenantId,convertedAt:null,snapshot:activeSnapshot},orderBy:[{date:'asc'},{createdAt:'asc'}]});
     return {items:rows.map(r=>({id:r.id,date:r.date,workplaceId:r.workplaceKey,createdAt:r.createdAt,
-      participants:arr(obj(r.snapshot).participants).map(p=>({name:text(p.name),phone:text(p.phone),person:obj(p.person),procedures:arr(p.procedures).map(p=>({id:text(p.id),name:text(p.name),duration:Number(p.duration)||0}))}))}))};
+      participants:arr(obj(r.snapshot).participants).map(p=>({id:text(p.id),name:text(p.name),phone:text(p.phone),person:obj(p.person),procedures:arr(p.procedures).map(p=>({id:text(p.id),name:text(p.name),duration:Number(p.duration)||0}))}))}))};
+  }
+
+  // Delete only the selected participant using a compare-and-swap on the
+  // existing request snapshot. The final removal leaves an explicit tombstone
+  // (not a converted visit), so stale submissions / invitations cannot revive it.
+  async removeParticipant(tenantId:string,idValue:string,participantValue:string) {
+    await this.access.assertRealOperationsAllowed(tenantId);
+    const id=text(idValue),participantId=text(participantValue);
+    if(!id||id.length>128||!participantId||participantId.length>128)throw new BadRequestException('Не указан участник предварительной записи');
+    return this.prisma.$transaction(async tx=>{
+      const row=await tx.preliminaryBooking.findFirst({where:{tenantId,id}});
+      if(!row)throw new NotFoundException('Предварительная запись не найдена');
+      if(row.convertedAt)throw new ConflictException('Предварительная запись уже подтверждена');
+      const saved=obj(row.snapshot),participants=arr(saved.participants),removed=arr(saved.removedParticipantIds).map(text);
+      if(removed.includes(participantId))return {id,participantId,remaining:participants.length,deleted:Boolean(saved.deletedAt)};
+      if(saved.deletedAt)throw new NotFoundException('Предварительная запись удалена');
+      if(!participants.some(p=>text(p.id)===participantId))throw new NotFoundException('Участник предварительной записи не найден');
+      const remaining=participants.filter(p=>text(p.id)!==participantId);
+      const hasBooker=remaining.some(p=>text(p.id)==='booker')||(saved.mode==='self'&&remaining.length===1);
+      const mode=hasBooker?(remaining.length>1?'joint':'self'):'other';
+      const deleted=!remaining.length;
+      const snapshot={...saved,mode,participants:remaining,removedParticipantIds:[...removed,participantId],...(deleted?{deletedAt:new Date().toISOString()}:{})};
+      const changed=await tx.preliminaryBooking.updateMany({
+        where:{tenantId,id,convertedAt:null,snapshot:{equals:json(row.snapshot)}},data:{snapshot:json(snapshot)}
+      });
+      if(!changed.count)throw new ConflictException('Предварительная запись изменилась. Откройте её повторно.');
+      if(deleted){
+        // Preserve previously sent history, stop new notifications and remove
+        // only the unread owner indicator for the deleted request.
+        for(const field of ['receivedNotice','invitedNotice','ownerNotice'] as const) {
+          await tx.preliminaryBooking.updateMany({where:{tenantId,id,[field]:'PENDING'},data:{[field]:'SKIPPED'}});
+        }
+        await tx.$executeRaw`UPDATE "ProfessionalServiceNotice" SET "readAt"=COALESCE("readAt",CURRENT_TIMESTAMP)
+          WHERE "tenantId"=${tenantId} AND "type"='booking.preliminary-received' AND "metadata"->>'entityId'=${id}`;
+      }
+      return {id,participantId,remaining:remaining.length,deleted};
+    });
   }
 
   // Only the authenticated organizer, resolved against the current exact
@@ -75,7 +114,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     const links=await this.prisma.accountTenantLink.findMany({where:{accountId},select:{tenantId:true}});
     const tenantIds=links.map(link=>link.tenantId);
     const rows=await this.prisma.preliminaryBooking.findMany({
-      where:{convertedAt:null,OR:[{bookerAccountId:accountId},{bookerAccountId:null,tenantId:{in:tenantIds}}]},
+      where:{convertedAt:null,snapshot:activeSnapshot,OR:[{bookerAccountId:accountId},{bookerAccountId:null,tenantId:{in:tenantIds}}]},
       orderBy:[{date:'asc'},{createdAt:'asc'}],
     });
     const items=[];
@@ -127,6 +166,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
   }
 
   private async deliverOwner(row:any) {
+    if(!(await this.prisma.preliminaryBooking.findFirst({where:{id:row.id,convertedAt:null,snapshot:activeSnapshot},select:{id:true}})))return;
     const workplace=await this.prisma.workplace.findUnique({where:{tenantId_key:{tenantId:row.tenantId,key:row.workplaceKey}}});
     const result=await this.events.createEventForTenantOwner(row.tenantId,{type:'booking.preliminary-received',entityType:'preliminary-booking',entityId:row.id,factKey:`preliminary:${row.id}:owner`,context:{date:row.date,workplace:workplace?.name||''},metadata:{date:row.date,workplaceKey:row.workplaceKey,source:'online-booking'}});
     await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,ownerNotice:'PENDING'},data:{ownerNotice:result.blocked?'SKIPPED':'QUEUED'}});
@@ -136,7 +176,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     if(!safeToken(token))throw new NotFoundException('Предварительная запись не найдена');
     await this.access.assertRealOperationsAllowed(tenantId);
     const row=await this.prisma.preliminaryBooking.findFirst({where:{tenantId,resumeToken:text(token)}});
-    if(!row)throw new NotFoundException('Предварительная запись не найдена');
+    if(!row||obj(row.snapshot).deletedAt)throw new NotFoundException('Предварительная запись удалена или не найдена');
     if(row.convertedAt)throw new ConflictException('Предварительная запись уже подтверждена');
     if(!row.invitedAt)throw new ConflictException('Рабочие даты пока не открыты');
     return row;
@@ -150,6 +190,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
   }
 
   private async deliver(row:any, invited:boolean) {
+    if(!(await this.prisma.preliminaryBooking.findFirst({where:{id:row.id,convertedAt:null,snapshot:activeSnapshot},select:{id:true}})))return;
     const field=invited?'invitedNotice':'receivedNotice';
     const type=invited?'booking.preliminary-dates-opened':'booking.preliminary-created';
     const policy=await this.events.getPolicy(row.tenantId,type) as {enabled?:boolean;bodyTemplate:string;titleTemplate:string};
@@ -180,7 +221,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
       await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:'SKIPPED'}});return;
     }
     // Claim once across replicas; an uncertain SMTP outcome must not send a duplicate.
-    const claimed=await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:'PROCESSING'}});
+    const claimed=await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,snapshot:activeSnapshot,[field]:'PENDING'},data:{[field]:'PROCESSING'}});
     if(!claimed.count)return;
     try {
       const guestContext={...ctx,person:{name:text(booker.name),surname:''}};
@@ -195,9 +236,9 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     if(this.busy)return;this.busy=true;
     try {
       const minDate=new Date(now.getTime()-86400000).toISOString().slice(0,10);
-      await this.prisma.preliminaryBooking.updateMany({where:{convertedAt:null,invitedNotice:'PENDING',periodTo:{lt:minDate}},data:{invitedNotice:'EXPIRED'}});
-      await this.prisma.preliminaryBooking.updateMany({where:{convertedAt:null,ownerNotice:'PENDING',periodTo:{lt:minDate}},data:{ownerNotice:'EXPIRED'}});
-      const rows=await this.prisma.preliminaryBooking.findMany({where:{convertedAt:null,OR:[{receivedNotice:'PENDING'},{invitedNotice:'PENDING'},{ownerNotice:'PENDING'}]},orderBy:{createdAt:'asc'}});
+      await this.prisma.preliminaryBooking.updateMany({where:{convertedAt:null,snapshot:activeSnapshot,invitedNotice:'PENDING',periodTo:{lt:minDate}},data:{invitedNotice:'EXPIRED'}});
+      await this.prisma.preliminaryBooking.updateMany({where:{convertedAt:null,snapshot:activeSnapshot,ownerNotice:'PENDING',periodTo:{lt:minDate}},data:{ownerNotice:'EXPIRED'}});
+      const rows=await this.prisma.preliminaryBooking.findMany({where:{convertedAt:null,snapshot:activeSnapshot,OR:[{receivedNotice:'PENDING'},{invitedNotice:'PENDING'},{ownerNotice:'PENDING'}]},orderBy:{createdAt:'asc'}});
       const context=new Map<string,any>();
       for(const row of rows) {
         try {
@@ -211,7 +252,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
           if(!context.has(row.tenantId))context.set(row.tenantId,obj((await this.prisma.businessOperationalState.findUnique({where:{tenantId:row.tenantId}}))?.data));
           const dates=publishedDates(context.get(row.tenantId).days,workplace,now).filter(d=>d>=row.periodFrom&&d<=row.periodTo&&!arr(row.knownDates).includes(d));
           if(!dates.length)continue;
-          const claim=await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,convertedAt:null,invitedAt:null},data:{invitedAt:now}});
+          const claim=await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,convertedAt:null,snapshot:activeSnapshot,invitedAt:null},data:{invitedAt:now}});
           if(claim.count)await this.deliver({...row,invitedAt:now},true);
         } catch {this.logger.warn('Preliminary booking notification pending');}
       }

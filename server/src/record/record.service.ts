@@ -364,15 +364,15 @@ export class RecordService {
     return this.prisma.$transaction(tx => this.persistCreate(tx, tenantId, plan));
   }
 
-  async createBookingGroup(tenantId: string, inputs: JsonObject[], options: { allowDirectWorkplaceLink?: boolean; preliminaryId?: string }) {
+  async createBookingGroup(tenantId: string, inputs: JsonObject[], options: { allowDirectWorkplaceLink?: boolean; preliminaryId?: string; preliminarySnapshot?: Prisma.InputJsonValue }) {
     // Resolve every participant's authoritative price before the transaction;
     // persistence for the entire booking succeeds or rolls back as one unit.
     const prepared: Array<{ existing: JsonObject | null; plan: RecordCreatePlan | null }> = [];
     for (const input of inputs) prepared.push(await this.prepareCreate(tenantId, input, undefined, options));
     return this.prisma.$transaction(async tx => {
       if(options.preliminaryId) {
-        const claim=await tx.preliminaryBooking.updateMany({where:{tenantId,id:options.preliminaryId,convertedAt:null},data:{convertedAt:new Date()}});
-        if(!claim.count)throw new ConflictException('Предварительная запись уже подтверждена');
+        const claim=await tx.preliminaryBooking.updateMany({where:{tenantId,id:options.preliminaryId,convertedAt:null,snapshot:options.preliminarySnapshot!==undefined?{equals:options.preliminarySnapshot}:{path:['deletedAt'],equals:Prisma.AnyNull}},data:{convertedAt:new Date()}});
+        if(!claim.count)throw new ConflictException('Предварительная запись уже подтверждена, удалена или изменена');
       }
       const records = [];
       for (const item of prepared)

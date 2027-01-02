@@ -1,7 +1,7 @@
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { PreliminaryBookingService } from './preliminary-booking.service';
 import type { Request } from 'express';
-import { Body, Controller, Param, Post, Get, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Param, Post, Get, Delete, Req, UseGuards } from '@nestjs/common';
 import { NotificationEventService } from '../notification/notification-event.service';
 import { BookingFlowService } from './booking-flow.service';
 
@@ -32,6 +32,12 @@ export class BookingFlowController {
   @UseGuards(JwtAuthGuard)
   listPreliminary(@Req() request:Request & {auth?:{tenantId:string}}) {
     return this.preliminary.list(request.auth!.tenantId);
+  }
+
+  @Delete('owner/preliminary/:id/participants/:participantId')
+  @UseGuards(JwtAuthGuard)
+  removePreliminaryParticipant(@Req() request:Request & {auth?:{tenantId:string}},@Param('id') id:string,@Param('participantId') participantId:string) {
+    return this.preliminary.removeParticipant(request.auth!.tenantId,id,participantId);
   }
 
   @Post(':tenantId/confirm')

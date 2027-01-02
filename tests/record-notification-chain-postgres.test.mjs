@@ -306,6 +306,41 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   console.log('PASS preliminary service notice exact organizer unread API, background Push badge, exact read and conversion');
   }
 
+  {
+    const Preliminary=get('online-booking/preliminary-booking.service','PreliminaryBookingService');
+    const preliminary=new Preliminary(db,events,notifications,mail,consent,access,procedures);
+    const id=randomUUID(),token=Buffer.from(randomUUID()+randomUUID()).toString('base64url').slice(0,43);
+    const requestKey=randomUUID(),firstMember={id:'booker',name:'Organizer',phone:client.account.phone,email:client.account.email,procedures:[{id:'haircut',name:'Haircut',duration:60,cost:7000,priceText:'7 000 ₽'}]};
+    const secondMember={id:'recipient-1',name:'Guest',phone:'',email:'',procedures:[{id:'haircut',name:'Haircut',duration:60,cost:7000,priceText:'7 000 ₽'}]};
+    const snapshot={mode:'joint',booker:{name:client.account.name,phone:client.account.phone,email:client.account.email},participants:[firstMember,secondMember]};
+    await db.preliminaryBooking.create({data:{id,tenantId,workplaceKey:'studio',date:first,periodFrom:first,periodTo:second,personKey:client.person.key,requestKey,resumeToken:token,snapshot,knownDates:[],bookerAccountId:client.account.id,invitedAt:new Date()}});
+    await ownerNotices.createForTenantOwner(tenantId,{type:'booking.preliminary-received',title:'Fixture pending',metadata:{entityId:id,entityType:'preliminary-booking',workplaceKey:'studio'}});
+    assert.equal((await preliminary.list(tenantId)).items.find(v=>v.id===id).participants.length,2);
+    assert.equal((await preliminary.listForAccount(client.account.id)).items.find(v=>v.id===id).participants.length,2);
+    await assert.rejects(preliminary.removeParticipant(tenantId,id,'not-participant'),/не найден/);
+    const a=await preliminary.removeParticipant(tenantId,id,'recipient-1');
+    assert.deepEqual(a,{id,participantId:'recipient-1',remaining:1,deleted:false});
+    assert.deepEqual(await preliminary.removeParticipant(tenantId,id,'recipient-1'),a,'same exact delete is idempotent');
+    assert.deepEqual((await preliminary.list(tenantId)).items.find(v=>v.id===id).participants.map(v=>v.id),['booker']);
+    assert.equal((await preliminary.resume(tenantId,token)).mode,'self');
+    assert.deepEqual((await preliminary.listForAccount(client.account.id)).items.find(v=>v.id===id).participants.map(v=>v.id),['booker']);
+    await assert.rejects(records.createBookingGroup(tenantId,[],{preliminaryId:id,preliminarySnapshot:snapshot}),/изменена/);
+    const b=await preliminary.removeParticipant(tenantId,id,'booker');
+    assert.deepEqual(b,{id,participantId:'booker',remaining:0,deleted:true});
+    assert.deepEqual(await preliminary.removeParticipant(tenantId,id,'booker'),b);
+    assert.ok(!(await preliminary.list(tenantId)).items.some(v=>v.id===id));
+    assert.ok(!(await preliminary.listForAccount(client.account.id)).items.some(v=>v.id===id));
+    await assert.rejects(preliminary.resume(tenantId,token),/удалена/);
+    await assert.rejects(records.createBookingGroup(tenantId,[],{preliminaryId:id}),/удалена/);
+    const saved=await db.preliminaryBooking.findUnique({where:{id}});
+    assert.equal(saved.convertedAt,null,'Deletion is not conversion or actual Record creation');
+    assert.ok(saved.snapshot.deletedAt);
+    const notice=await db.$queryRaw`SELECT "readAt" FROM "ProfessionalServiceNotice" WHERE "tenantId"=${tenantId} AND "metadata"->>'entityId'=${id}`;
+    assert.ok(notice[0]?.readAt,'Deleted request no longer contributes to Professional unread indicator');
+    assert.equal(await ownerNotices.createForTenantOwner(tenantId,{type:'booking.preliminary-received',title:'Stale fixture',metadata:{entityId:id,entityType:'preliminary-booking'}}),null,'No new unread owner notice after deletion');
+    console.log('PASS preliminary exact participant removal, remaining mode, active User/Professional lists, stale conversion rejected, tombstone and owner notice');
+  }
+
  }finally{
   for(const {key,prior} of readinessBefore){
     if(prior)await db.$executeRaw`UPDATE "AdminToolReadiness" SET "status"=${prior.status},"updatedAt"=${prior.updatedAt} WHERE "key"=${key}`;

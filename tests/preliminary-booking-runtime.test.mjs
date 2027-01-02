@@ -9,11 +9,15 @@ const {EmailChannelService}=require('./dist/communication/email-channel.service.
 const {TimeService}=require('./dist/time/time.service.js');
 const tenantId='tenant-a';let row=null, schedule=[];const notices=[],ownerNotices=[];
 const workplace={profile:{name:'Александр',surname:'Тест',photo:''},city:'Анапа',address:'',key:'w',visibleInPublicBooking:true,from:'10:00',to:'18:00',timeZone:'Europe/Moscow',name:'Анапа'};
-const whereMatches=where=>Object.entries(where).every(([key,value])=>row?.[key]===value);
+const whereMatches=where=>Object.entries(where).every(([key,value])=>{
+ if(key==='snapshot'&&value?.path)return !row?.snapshot?.deletedAt;
+ if(key==='snapshot'&&value&&'equals' in value)return JSON.stringify(row?.snapshot)===JSON.stringify(value.equals);
+ return row?.[key]===value;
+});
 const db={
  preliminaryBooking:{
   upsert:async ({create})=>row||(row={...create,convertedAt:null,invitedAt:null,receivedNotice:'PENDING',invitedNotice:'PENDING',ownerNotice:'PENDING',createdAt:new Date('2026-12-30T12:00Z')}),
-  findMany:async ({where})=>row&&row.tenantId===(where.tenantId||tenantId)&&!row.convertedAt?[row]:[],
+  findMany:async ({where})=>row&&row.tenantId===(where.tenantId||tenantId)&&!row.convertedAt&&!row.snapshot?.deletedAt?[row]:[],
   findFirst:async ({where})=>whereMatches(where)?row:null,
   updateMany:async ({where,data})=>{if(!whereMatches(where))return {count:0};Object.assign(row,data);return {count:1};},
  },

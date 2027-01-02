@@ -116,8 +116,13 @@ export class ProfessionalServiceNoticeService {
       WITH notice AS (
         INSERT INTO "ProfessionalServiceNotice" (
           "id", "tenantId", "platformAccountId", "type", "title", "body", "metadata", "createdAt"
-        ) VALUES (
-          ${id}, ${tenantId}, ${membership.platformAccountId}, ${type}, ${title}, ${body}, ${JSON.stringify(metadata)}::jsonb, CURRENT_TIMESTAMP
+        )
+        SELECT ${id}, ${tenantId}, ${membership.platformAccountId}, ${type}, ${title}, ${body}, ${JSON.stringify(metadata)}::jsonb, CURRENT_TIMESTAMP
+        WHERE ${type} <> 'booking.preliminary-received' OR EXISTS (
+          SELECT 1 FROM "PreliminaryBooking" p
+          WHERE p."tenantId"=${tenantId} AND p.id=${String((metadata as any)?.entityId || '')}
+            AND p."convertedAt" IS NULL AND p."snapshot"->>'deletedAt' IS NULL
+          FOR SHARE
         )
         ON CONFLICT ("id") DO NOTHING
         RETURNING "id", "tenantId", "platformAccountId", "type", "title", "body", "metadata", "readAt", "createdAt"
