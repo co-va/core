@@ -272,6 +272,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   assert.equal((await mail.dispatchPendingNotifications()).sent,0);
   console.log('PASS actual deposit and PA funding → distinct paid/refund service events → fake Email and Professional audit, delayed PA payment skipped on exact permanent deletion with both balances restored and foreign User untouched');
 
+  {
   // Both the User unread API and a Push delivered while the PWA is closed
   // count the very same preliminary service notices. Use the existing exact
   // notice read route, not a synthetic timed Record or a new table.
@@ -303,6 +304,7 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   assert.equal((await unread.serviceUnseen(client.account.id)).total,baseline);
   assert.equal(await push.globalUnreadCount(client.account.id),baselinePush);
   console.log('PASS preliminary service notice exact organizer unread API, background Push badge, exact read and conversion');
+  }
 
  }finally{
   for(const {key,prior} of readinessBefore){
