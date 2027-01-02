@@ -1,3 +1,4 @@
+import { preliminaryDates, preliminaryPeriod, publishedDates } from '../server/src/online-booking/preliminary-rules.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -13,7 +14,7 @@ const end = online.indexOf('  async prepareAccount(', start);
 assert.ok(start >= 0 && end > start);
 const method = online.slice(start, end).replace(signature, "getContext(tenantId, workplaceKey = '', directRoute = {})");
 const ContextContract = new Function('text', 'objectValue', 'arrayValue',
-  'NotFoundException', 'BookingRequestStatus',
+  'NotFoundException', 'BookingRequestStatus', 'preliminaryDates',
   'return class ContextContract {' + method + '}',
 )(
   value => String(value ?? '').trim(),
@@ -21,6 +22,7 @@ const ContextContract = new Function('text', 'objectValue', 'arrayValue',
   value => Array.isArray(value) ? value : [],
   class NotFoundException extends Error {},
   { PENDING: 'PENDING' },
+  preliminaryDates,
 );
 const svc = new ContextContract();
 const tenantId = 'tenant-one';
@@ -75,3 +77,17 @@ assert.match(flow, /snapshots\(tenantId, workplaceKey, participant\.procedureIds
 assert.match(record, /allowDirectWorkplaceLink = false/);
 assert.match(record, /text\(input\.source\) === 'online-booking' && allowDirectWorkplaceLink/);
 console.log('PASS: individual verified workplace route, general public filtering, tenant isolation');
+
+const clock=new Date('2026-12-30T12:00:00Z');
+const config={workplaceRules:{public:{preliminaryEnabled:true,preliminaryFrom:'2027-01-05',preliminaryTo:'2027-01-16'},private:{preliminaryEnabled:true,preliminaryFrom:'2027-01-05',preliminaryTo:'2027-01-16'}}};
+const place={key:'public',visibleInPublicBooking:true,from:'10:00',to:'18:00',timeZone:'Europe/Moscow'};
+const schedule=[{workplaceId:'public',date:'2027-01-05',from:'10:00',to:'17:00'},{workplaceId:'public',date:'2027-01-08',from:'18:00',to:'17:00'},{workplaceId:'private',date:'2027-01-06'}];
+assert.deepEqual(publishedDates(schedule,place,clock),['2027-01-05']);
+assert.equal(preliminaryDates(config,schedule,place,clock).length,11);
+assert.ok(!preliminaryDates(config,schedule,place,clock).includes('2027-01-05'));
+assert.ok(preliminaryDates(config,schedule,place,clock).includes('2027-01-06'));
+assert.ok(!preliminaryDates(config,schedule,place,clock).includes('2027-02-01'));
+assert.deepEqual(preliminaryDates(config,schedule,{...place,key:'private',visibleInPublicBooking:false},clock),[]);
+assert.deepEqual(preliminaryDates({},schedule,place,clock),[]);
+assert.equal(preliminaryPeriod({workplaceRules:{public:{preliminaryEnabled:true,preliminaryFrom:'2027-02-31',preliminaryTo:'2027-03-10'}}},'public'),null);
+console.log('PASS: preliminary date window, working-date priority, cross-year calendar dates, hidden workspace and invalid period');

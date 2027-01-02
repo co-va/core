@@ -147,7 +147,7 @@ export class CommunicationService {
     };
   }
 
-  async emailIdentity(tenantId: string, input: { phone?: unknown; uei?: unknown }) {
+  async emailIdentity(tenantId: string, input: { phone?: unknown; uei?: unknown }, requestedRecipient?: { personKey: string; email: string }) {
     const personPhone = canonicalPhone(input?.phone);
     const requestedUei = text(input?.uei)==='0000'?'':text(input?.uei);
     if (!personPhone && !requestedUei) throw new BadRequestException('Не указан человек');
@@ -168,7 +168,12 @@ export class CommunicationService {
       if(owner.type==='person')person=matches.find(row=>text(row.key)===text(owner.id)&&members.includes('person:'+text(row.key)))||null;
     }
     if(!person)return null;
-    const email=(Array.isArray(person.emails)?person.emails:[]).map(canonicalEmail).find(Boolean)||'';
+    // An internal service request may use its explicitly submitted address only if
+    // the same uniquely resolved card still contains that address. Ordinary messages retain the primary address.
+    const emails=(Array.isArray(person.emails)?person.emails:[]).map(canonicalEmail).filter(Boolean);
+    const requestedEmail=canonicalEmail(requestedRecipient?.email);
+    if(requestedRecipient && (text(person.key)!==requestedRecipient.personKey || !requestedEmail || !emails.includes(requestedEmail)))return null;
+    const email=requestedRecipient?requestedEmail:emails[0]||'';
     if(!email)return null;
     const resolvedPhone=personPhone||(Array.isArray(person.phones)?person.phones:[]).map(canonicalPhone).find(Boolean)||'';
     const resolvedUei=ueiOf(person);

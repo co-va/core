@@ -1,3 +1,5 @@
+import { PreliminaryBookingService } from './preliminary-booking.service';
+import { preliminaryPeriod, publishedDates, validBookingDate } from './preliminary-rules';
 import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { BusinessStateService } from '../business-state/business-state.service';
@@ -126,6 +128,7 @@ export class BookingFlowService {
     private readonly procedures: ProcedureService,
     private readonly time: TimeService,
     private readonly access: SaasAccessService,
+    private readonly preliminary: PreliminaryBookingService,
   ) {}
 
   private async personMatches(tenantId: string, phoneValue: unknown) {
@@ -315,6 +318,35 @@ export class BookingFlowService {
     return { to, start };
   }
 
+  async createPreliminary(tenantId: string, input: unknown) {
+    await this.access.assertRealOperationsAllowed(tenantId);
+    const source=objectValue(input), workplaceKey=text(source.workplaceKey), date=validBookingDate(source.date);
+    const bookerSource=objectValue(source.booker), booker={name:text(bookerSource.name),phone:displayPhone(bookerSource.phone),email:canonicalEmail(bookerSource.email)};
+    const mode=text(source.mode), participants=arrayValue(source.participants).map(normalizeParticipant);
+    if(!/^[a-f0-9-]{36}$/i.test(text(source.requestKey)))throw new BadRequestException('Некорректный идентификатор предварительной записи');
+    if(!date||!workplaceKey||!booker.name||!/^\+\d{8,15}$/.test(booker.phone)||!/^\S+@\S+\.\S+$/.test(booker.email)||!['self','other','joint'].includes(mode))
+      throw new BadRequestException('Укажите имя, телефон, email и желаемую дату');
+    if(!participants.length||participants.length>20||participants.some(p=>!p.name||!p.procedureIds.length||p.procedureIds.length>50)||new Set(participants.map(p=>p.id)).size!==participants.length)
+      throw new BadRequestException('Укажите участников и услуги каждого участника');
+    const context=await this.online.getContext(tenantId,workplaceKey,objectValue(source.directRoute));
+    const workplace=arrayValue(context.workplaces).find(w=>text(w.key)===workplaceKey);
+    const period=preliminaryPeriod(context.settings,workplaceKey);
+    if(!workplace||!period||!arrayValue(objectValue(context.preliminaryDates)[workplaceKey]).includes(date))
+      throw new ConflictException('Предварительная запись на эту дату недоступна');
+    const prepared=[] as Array<Record<string,any>>;
+    for(const participant of participants) {
+      const snapshots=await this.procedures.snapshots(tenantId,workplaceKey,participant.procedureIds,true);
+      if(!snapshots.length||snapshots.reduce((sum,p)=>sum+Math.max(0,Number(p.duration)||0),0)<=0)throw new BadRequestException('Не удалось определить услуги');
+      prepared.push({...participant,procedures:snapshots.map(p=>({id:text(p.id),name:text(p.name),duration:Number(p.duration)||0}))});
+    }
+    const identity=await this.resolvePerson(tenantId,{...booker,id:'booker-contact',procedureIds:[]});
+    const person=await this.personByKey(tenantId,identity.key);
+    if(!person)throw new ConflictException('Не удалось определить контакт оформляющего запись');
+    await this.ensureLegalState(tenantId,person,booker.phone,source.consents);
+    return this.preliminary.create(tenantId,{requestKey:text(source.requestKey),workplaceKey,date,period,personKey:text(identity.key),
+      snapshot:{mode,booker,participants:prepared},knownDates:publishedDates(context.days,workplace)});
+  }
+
   async confirm(tenantId: string, input: unknown, options: BookingConfirmOptions = {}) {
     await this.access.assertRealOperationsAllowed(tenantId);
     const source = objectValue(input);
@@ -339,6 +371,12 @@ export class BookingFlowService {
       throw new BadRequestException('Укажите участников и услуги каждого участника');
     }
 
+    const preliminary = text(source.preliminaryToken) ? await this.preliminary.findResume(tenantId, source.preliminaryToken) : null;
+    if(preliminary) {
+      const saved=objectValue(preliminary.snapshot), savedBooker=objectValue(saved.booker);
+      if(preliminary.workplaceKey!==workplaceKey||date<preliminary.periodFrom||date>preliminary.periodTo||mode!==saved.mode||booker.phone!==savedBooker.phone||booker.email!==savedBooker.email||booker.name!==savedBooker.name||
+        JSON.stringify(participants.map(p=>[p.id,p.name,p.phone,p.email]))!==JSON.stringify(arrayValue(saved.participants).map(p=>[p.id,p.name,p.phone,p.email])))throw new BadRequestException('Данные предварительной записи изменились');
+    }
     const context = await this.online.getContext(tenantId, workplaceKey, objectValue(source.directRoute));
     const workplace = arrayValue(context.workplaces).find((item) => text(item?.key) === workplaceKey);
     if (!workplace) throw new BadRequestException('Рабочее пространство недоступно');
@@ -402,6 +440,7 @@ export class BookingFlowService {
     }
     const records = await this.records.createBookingGroup(tenantId, inputs, {
       allowDirectWorkplaceLink: context.directWorkplaceAccess === true,
+      ...(preliminary?{preliminaryId:preliminary.id}:{}),
     });
 
     return {

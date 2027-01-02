@@ -364,15 +364,20 @@ export class RecordService {
     return this.prisma.$transaction(tx => this.persistCreate(tx, tenantId, plan));
   }
 
-  async createBookingGroup(tenantId: string, inputs: JsonObject[], options: { allowDirectWorkplaceLink?: boolean }) {
+  async createBookingGroup(tenantId: string, inputs: JsonObject[], options: { allowDirectWorkplaceLink?: boolean; preliminaryId?: string }) {
     // Resolve every participant's authoritative price before the transaction;
     // persistence for the entire booking succeeds or rolls back as one unit.
     const prepared: Array<{ existing: JsonObject | null; plan: RecordCreatePlan | null }> = [];
     for (const input of inputs) prepared.push(await this.prepareCreate(tenantId, input, undefined, options));
     return this.prisma.$transaction(async tx => {
+      if(options.preliminaryId) {
+        const claim=await tx.preliminaryBooking.updateMany({where:{tenantId,id:options.preliminaryId,convertedAt:null},data:{convertedAt:new Date()}});
+        if(!claim.count)throw new ConflictException('Предварительная запись уже подтверждена');
+      }
       const records = [];
       for (const item of prepared)
         records.push(item.plan ? await this.persistCreate(tx, tenantId, item.plan) : item.existing!);
+      if(options.preliminaryId)await tx.preliminaryBooking.updateMany({where:{tenantId,id:options.preliminaryId},data:{recordIds:records.map(r=>text(r.id))}});
       return records;
     });
   }

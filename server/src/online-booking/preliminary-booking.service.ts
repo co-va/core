@@ -1,0 +1,135 @@
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma.service';
+import { NotificationEventService } from '../notification/notification-event.service';
+import { NotificationService } from '../notification/notification.service';
+import { EmailChannelService } from '../communication/email-channel.service';
+import { ConsentPolicyService } from '../tenant-document-archive/consent-policy.service';
+import { SaasAccessService } from '../saas-access/saas-access.service';
+import { publishedDates } from './preliminary-rules';
+
+const text = (v: unknown) => String(v ?? '').trim();
+const obj = (v: unknown): Record<string,any> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string,any> : {};
+const arr = (v: unknown): any[] => Array.isArray(v) ? v : [];
+const json = (v: unknown) => v as Prisma.InputJsonValue;
+const safeToken = (v: unknown) => /^[A-Za-z0-9_-]{43}$/.test(text(v));
+const template = (value: string, context: Record<string,any>) => value.replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m,path:string) => text(path.split('.').reduce<any>((value:any,key:string)=>obj(value)[key], context)));
+// Do not accept an origin or return URL from the public booking request.
+const invitationLink = (tenantId:string, workplaceKey:string, token:string) => `https://prof.va-tools.ru/booking?booking=${encodeURIComponent(tenantId)}&workplace=${encodeURIComponent(workplaceKey)}#preliminary=${encodeURIComponent(token)}`;
+
+@Injectable()
+export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy {
+  private timer: NodeJS.Timeout | null = null;
+  private busy = false;
+  private readonly logger = new Logger(PreliminaryBookingService.name);
+  constructor(private readonly prisma: PrismaService, private readonly events: NotificationEventService,
+    private readonly notifications: NotificationService, private readonly email: EmailChannelService,
+    private readonly consent: ConsentPolicyService, private readonly access: SaasAccessService) {}
+  onModuleInit() {
+    this.timer=setInterval(()=>void this.scan().catch(()=>this.logger.warn('Preliminary booking notification scan failed')), 15000);
+    this.timer.unref?.();
+  }
+  onModuleDestroy() { if(this.timer)clearInterval(this.timer); }
+
+  async create(tenantId:string, input: {requestKey:string; workplaceKey:string; date:string; period:{from:string;to:string}; personKey:string; snapshot:Record<string,any>; knownDates:string[]}) {
+    if(!/^[a-f0-9-]{36}$/i.test(input.requestKey)) throw new BadRequestException('Некорректный идентификатор предварительной записи');
+    const data={id:randomUUID(), tenantId, requestKey:input.requestKey, workplaceKey:input.workplaceKey, date:input.date,
+      periodFrom:input.period.from, periodTo:input.period.to, personKey:input.personKey, snapshot:json(input.snapshot), knownDates:json(input.knownDates), resumeToken:randomBytes(32).toString('base64url')};
+    const row=await this.prisma.preliminaryBooking.upsert({where:{tenantId_requestKey:{tenantId,requestKey:input.requestKey}},create:data,update:{}});
+    if(row.workplaceKey!==input.workplaceKey || row.date!==input.date || row.personKey!==input.personKey || JSON.stringify(arr(obj(row.snapshot).participants).map(p=>[p.id,p.name,p.phone,arr(p.procedures).map(p=>p.id)]))!==JSON.stringify(arr(input.snapshot.participants).map(p=>[p.id,p.name,p.phone,arr(p.procedures).map(p=>p.id)]))) throw new ConflictException('Эта предварительная запись уже оформлена');
+    // Notifications run on a durable persisted fact; failures never repeat submission.
+    void this.scan().catch(()=>this.logger.warn('Preliminary booking notification scan failed'));
+    return { preliminary:true, id:row.id, workplaceKey:row.workplaceKey, date:row.date };
+  }
+
+  async list(tenantId:string) {
+    await this.access.assertRealOperationsAllowed(tenantId);
+    const rows=await this.prisma.preliminaryBooking.findMany({where:{tenantId,convertedAt:null},orderBy:[{date:'asc'},{createdAt:'asc'}]});
+    return {items:rows.map(r=>({id:r.id,date:r.date,workplaceId:r.workplaceKey,createdAt:r.createdAt,
+      participants:arr(obj(r.snapshot).participants).map(p=>({name:text(p.name),phone:text(p.phone),person:obj(p.person),procedures:arr(p.procedures).map(p=>({id:text(p.id),name:text(p.name),duration:Number(p.duration)||0}))}))}))};
+  }
+
+  async findResume(tenantId:string, token:unknown) {
+    if(!safeToken(token))throw new NotFoundException('Предварительная запись не найдена');
+    await this.access.assertRealOperationsAllowed(tenantId);
+    const row=await this.prisma.preliminaryBooking.findFirst({where:{tenantId,resumeToken:text(token)}});
+    if(!row)throw new NotFoundException('Предварительная запись не найдена');
+    if(row.convertedAt)throw new ConflictException('Предварительная запись уже подтверждена');
+    if(!row.invitedAt)throw new ConflictException('Рабочие даты пока не открыты');
+    return row;
+  }
+  async resume(tenantId:string, token:unknown) {
+    const row=await this.findResume(tenantId,token);
+    const saved=obj(row.snapshot);
+    // The opaque capability grants access only to this request. Never expose a list or arbitrary tenant data.
+    return {workplaceKey:row.workplaceKey, date:row.date, periodFrom:row.periodFrom,periodTo:row.periodTo,
+      mode:saved.mode,booker:saved.booker,participants:arr(saved.participants).map(p=>({id:p.id,name:p.name,phone:p.phone,email:p.email,procedureIds:arr(p.procedures).map(s=>s.id)}))};
+  }
+
+  private async deliver(row:any, invited:boolean) {
+    const field=invited?'invitedNotice':'receivedNotice';
+    const type=invited?'booking.preliminary-dates-opened':'booking.preliminary-created';
+    const policy=await this.events.getPolicy(row.tenantId,type) as {enabled?:boolean;bodyTemplate:string;titleTemplate:string};
+    if(!policy.enabled) {await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:'SKIPPED'}});return;}
+    const personRow=await this.prisma.person.findFirst({where:{tenantId:row.tenantId,key:row.personKey}});
+    const person:Record<string,any>={...obj(personRow?.data),key:row.personKey};
+    const booker=obj(obj(row.snapshot).booker);
+    const workplace=await this.prisma.workplace.findUnique({where:{tenantId_key:{tenantId:row.tenantId,key:row.workplaceKey}}});
+    if(!personRow || (invited && (!workplace || workplace.deletedAt || workplace.visibleInPublicBooking===false))) {
+      await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:'SKIPPED'}});return;
+    }
+    const ctx={date:row.date, workplace:workplace?.name||'', link:invited?invitationLink(row.tenantId,row.workplaceKey,row.resumeToken):'', person:{name:text(person.name),surname:text(person.surname)}};
+    const accountId=await this.notifications.resolveEventAccount(row.tenantId, {...person,phone:booker.phone});
+    if(accountId) {
+      // Same account-scoped service routing and deduplication as ordinary booking notices.
+      const result:any=await this.events.createEventForPerson(row.tenantId,{...person,phone:booker.phone},{type,entityType:'preliminary-booking',entityId:row.id,factKey:`preliminary:${row.id}:${type}`,context:ctx});
+      await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:result.blocked?'SKIPPED':'QUEUED'}});
+      return;
+    }
+    // A guest has explicitly supplied a contact email for the requested service.
+    // Use the existing professional Email channel, scoped current identity and consent, never a guessed address.
+    const address=text(booker.email).toLowerCase();
+    const routing=await this.notifications.getRoutingPolicy(row.tenantId,'__delivery__');
+    const consentState=await this.consent.contactPointConsentState(row.tenantId,'PHONE',booker.phone,'pdn-consent');
+    const pdn=consentState.allowed||(!consentState.event&&obj(person.consentState).pdnActive===true);
+    if(!address || !pdn || !arr(routing.channels).includes('EMAIL')) {
+      await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:'SKIPPED'}});return;
+    }
+    // Claim once across replicas; an uncertain SMTP outcome must not send a duplicate.
+    const claimed=await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PENDING'},data:{[field]:'PROCESSING'}});
+    if(!claimed.count)return;
+    try {
+      const guestContext={...ctx,person:{name:text(booker.name),surname:''}};
+      let body=template(text(policy.bodyTemplate),guestContext);
+      if(invited&&!body.includes(ctx.link))body+='\n'+ctx.link;
+      const outcome=await this.email.sendMessage(row.tenantId,{phone:booker.phone,expectedEmail:address,subject:template(text(policy.titleTemplate),guestContext),body,purpose:'SERVICE'}, {personKey:row.personKey,email:address});
+      await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PROCESSING'},data:{[field]:outcome.status==='sent'?'SENT':outcome.status==='failed'?'FAILED':'UNKNOWN'}});
+    } catch {await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,[field]:'PROCESSING'},data:{[field]:'UNKNOWN'}});this.logger.warn('Preliminary booking guest email was not confirmed');}
+  }
+
+  async scan(now=new Date()) {
+    if(this.busy)return;this.busy=true;
+    try {
+      const minDate=new Date(now.getTime()-86400000).toISOString().slice(0,10);
+      await this.prisma.preliminaryBooking.updateMany({where:{convertedAt:null,invitedNotice:'PENDING',periodTo:{lt:minDate}},data:{invitedNotice:'EXPIRED'}});
+      const rows=await this.prisma.preliminaryBooking.findMany({where:{convertedAt:null,OR:[{receivedNotice:'PENDING'},{invitedNotice:'PENDING'}]},orderBy:{createdAt:'asc'}});
+      const context=new Map<string,any>();
+      for(const row of rows) {
+        try {
+          await this.access.assertRealOperationsAllowed(row.tenantId);
+          if(row.receivedNotice==='PENDING')await this.deliver(row,false);
+          if(row.invitedNotice!=='PENDING')continue;
+          if(row.invitedAt){await this.deliver(row,true);continue;}
+          const workplace=await this.prisma.workplace.findUnique({where:{tenantId_key:{tenantId:row.tenantId,key:row.workplaceKey}}});
+          if(!workplace||workplace.deletedAt||workplace.visibleInPublicBooking===false)continue;
+          if(!context.has(row.tenantId))context.set(row.tenantId,obj((await this.prisma.businessOperationalState.findUnique({where:{tenantId:row.tenantId}}))?.data));
+          const dates=publishedDates(context.get(row.tenantId).days,workplace,now).filter(d=>d>=row.periodFrom&&d<=row.periodTo&&!arr(row.knownDates).includes(d));
+          if(!dates.length)continue;
+          const claim=await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,convertedAt:null,invitedAt:null},data:{invitedAt:now}});
+          if(claim.count)await this.deliver({...row,invitedAt:now},true);
+        } catch {this.logger.warn('Preliminary booking notification pending');}
+      }
+    } finally {this.busy=false;}
+  }
+}

@@ -18,6 +18,7 @@ export type DelayedEventJob = {
 };
 
 const DELIVERY_POLICY_TYPE = '__delivery__';
+const preliminaryDefaultEnabled=(type:string)=>['booking.preliminary-created','booking.preliminary-dates-opened'].includes(type);
 
 function text(value: unknown) {
   return String(value ?? '').trim();
@@ -65,7 +66,7 @@ export class NotificationEventService {
     const enabledByType = new Map(enabledRows.map((row) => [row.eventType, Boolean(row.enabled)]));
     return eventTypes.map((eventType) => ({
       ...(byType.get(eventType) || { eventType }),
-      enabled: enabledByType.get(eventType) === true,
+      enabled: enabledByType.has(eventType) ? enabledByType.get(eventType) === true : preliminaryDefaultEnabled(eventType),
     }));
   }
 
@@ -82,7 +83,7 @@ export class NotificationEventService {
         LIMIT 1
       `,
     ]);
-    return { ...policy, enabled: rows[0]?.enabled === true };
+    return { ...policy, enabled: rows.length ? rows[0].enabled === true : preliminaryDefaultEnabled(type) };
   }
 
   async savePolicy(
@@ -270,6 +271,10 @@ export class NotificationEventService {
     if(job.entityType==='record'&&job.eventType!=='booking.deleted'){
       const record=await this.prisma.record.findUnique({where:{tenantId_recordId:{tenantId:job.tenantId,recordId:job.entityId}},select:{id:true}});
       if(!record)return {blocked:'SOURCE_DELETED'};
+    }
+    if(job.entityType==='preliminary-booking'){
+      const row=await this.prisma.preliminaryBooking.findFirst({where:{tenantId:job.tenantId,id:job.entityId,convertedAt:null},select:{id:true}});
+      if(!row)return {blocked:'SOURCE_DELETED'};
     }
     if(job.entityType==='finance-operation'){
       const operation=await this.prisma.financeOperation.findUnique({where:{tenantId_operationId:{tenantId:job.tenantId,operationId:job.entityId}},select:{id:true}});
