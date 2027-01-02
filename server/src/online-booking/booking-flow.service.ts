@@ -148,8 +148,10 @@ export class BookingFlowService {
     const people = await this.personMatches(tenantId, phone);
     const resolved = this.resolveKnownPerson(people, source.name);
     const legalState = await this.consentPolicy.publicBookingConsentState(tenantId, phone, resolved, people.length <= 1);
+    const savedEmailAvailable=people.length===1&&Boolean(await this.preliminary.savedBookerEmail(tenantId,resolved,phone));
 
     return {
+      savedEmailAvailable,
       person: resolved ? {
         key: text(resolved.key),
         name: text(resolved.name),
@@ -319,8 +321,13 @@ export class BookingFlowService {
     const bookerSource=objectValue(source.booker), booker={name:text(bookerSource.name),phone:displayPhone(bookerSource.phone),email:canonicalEmail(bookerSource.email)};
     const mode=text(source.mode), participants=arrayValue(source.participants).map(normalizeParticipant);
     if(!/^[a-f0-9-]{36}$/i.test(text(source.requestKey)))throw new BadRequestException('Некорректный идентификатор предварительной записи');
-    if(!date||!workplaceKey||!booker.name||!/^\+\d{8,15}$/.test(booker.phone)||!/^\S+@\S+\.\S+$/.test(booker.email)||!['self','other','joint'].includes(mode))
-      throw new BadRequestException('Укажите имя, телефон, email и желаемую дату');
+    if(!date||!workplaceKey||!booker.name||!/^\+\d{8,15}$/.test(booker.phone)||!['self','other','joint'].includes(mode))
+      throw new BadRequestException('Укажите имя, телефон и желаемую дату');
+    if(booker.email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(booker.email))throw new BadRequestException('Проверьте Email');
+    const matching=booker.email?[]:await this.personMatches(tenantId,booker.phone);
+    const savedPerson=matching.length===1?matching[0]:null;
+    const deliveryEmail=booker.email||(savedPerson?await this.preliminary.savedBookerEmail(tenantId,savedPerson,booker.phone):'');
+    if(!deliveryEmail)throw new BadRequestException('Укажите Email, чтобы получить приглашение после открытия дат');
     if(!participants.length||participants.length>20||participants.some(p=>!p.name||!p.procedureIds.length||p.procedureIds.length>50)||new Set(participants.map(p=>p.id)).size!==participants.length)
       throw new BadRequestException('Укажите участников и услуги каждого участника');
     const context=await this.online.getContext(tenantId,workplaceKey,objectValue(source.directRoute));
@@ -335,11 +342,14 @@ export class BookingFlowService {
       prepared.push({...participant,procedures:snapshots.map(p=>({id:text(p.id),name:text(p.name),duration:Number(p.duration)||0}))});
     }
     const identity=await this.resolvePerson(tenantId,{...booker,id:'booker-contact',procedureIds:[]});
+    if(savedPerson&&text(savedPerson.key)!==text(identity.key))throw new BadRequestException('Укажите Email, чтобы получить приглашение после открытия дат');
     const person=await this.personByKey(tenantId,identity.key);
     if(!person)throw new ConflictException('Не удалось определить контакт оформляющего запись');
     await this.ensureLegalState(tenantId,person,booker.phone,source.consents);
+    // The delivery address is private. Preserve only the actually entered
+    // email in the public snapshot fields and reuse the saved address server-side.
     return this.preliminary.create(tenantId,{requestKey:text(source.requestKey),workplaceKey,date,period,personKey:text(identity.key),
-      snapshot:{mode,booker,participants:prepared},knownDates:publishedDates(context.days,workplace)});
+      snapshot:{mode,booker,participants:prepared,deliveryEmail},knownDates:publishedDates(context.days,workplace)});
   }
 
   async confirm(tenantId: string, input: unknown, options: BookingConfirmOptions = {}) {
