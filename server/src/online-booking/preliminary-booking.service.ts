@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma.service';
@@ -34,7 +34,9 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
 
   async create(tenantId:string, input: {requestKey:string; workplaceKey:string; date:string; period:{from:string;to:string}; personKey:string; snapshot:Record<string,any>; knownDates:string[]}) {
     if(!/^[a-f0-9-]{36}$/i.test(input.requestKey)) throw new BadRequestException('Некорректный идентификатор предварительной записи');
-    const data={id:randomUUID(), tenantId, requestKey:input.requestKey, workplaceKey:input.workplaceKey, date:input.date,
+    const personRow=await this.prisma.person.findFirst({where:{tenantId,key:input.personKey}});
+    const owner=personRow?await this.notifications.bookingAccountForPerson(tenantId,{...obj(personRow.data),key:input.personKey}).catch(()=>null):null;
+    const data={bookerAccountId:owner?.accountId||null,id:randomUUID(), tenantId, requestKey:input.requestKey, workplaceKey:input.workplaceKey, date:input.date,
       periodFrom:input.period.from, periodTo:input.period.to, personKey:input.personKey, snapshot:json(input.snapshot), knownDates:json(input.knownDates), resumeToken:randomBytes(32).toString('base64url')};
     const row=await this.prisma.preliminaryBooking.upsert({where:{tenantId_requestKey:{tenantId,requestKey:input.requestKey}},create:data,update:{}});
     if(row.workplaceKey!==input.workplaceKey || row.date!==input.date || row.personKey!==input.personKey || JSON.stringify(arr(obj(row.snapshot).participants).map(p=>[p.id,p.name,p.phone,arr(p.procedures).map(p=>p.id)]))!==JSON.stringify(arr(input.snapshot.participants).map(p=>[p.id,p.name,p.phone,arr(p.procedures).map(p=>p.id)]))) throw new ConflictException('Эта предварительная запись уже оформлена');
@@ -63,6 +65,40 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     const rows=await this.prisma.preliminaryBooking.findMany({where:{tenantId,convertedAt:null},orderBy:[{date:'asc'},{createdAt:'asc'}]});
     return {items:rows.map(r=>({id:r.id,date:r.date,workplaceId:r.workplaceKey,createdAt:r.createdAt,
       participants:arr(obj(r.snapshot).participants).map(p=>({name:text(p.name),phone:text(p.phone),person:obj(p.person),procedures:arr(p.procedures).map(p=>({id:text(p.id),name:text(p.name),duration:Number(p.duration)||0}))}))}))};
+  }
+
+  // Only the authenticated organizer, resolved against the current exact
+  // Person/Account relationship, may see a request. No public phone lookup.
+  async listForAccount(accountId:string, now=new Date()) {
+    const links=await this.prisma.accountTenantLink.findMany({where:{accountId},select:{tenantId:true}});
+    const tenantIds=links.map(link=>link.tenantId);
+    const rows=await this.prisma.preliminaryBooking.findMany({
+      where:{convertedAt:null,OR:[{bookerAccountId:accountId},{bookerAccountId:null,tenantId:{in:tenantIds}}]},
+      orderBy:[{date:'asc'},{createdAt:'asc'}],
+    });
+    const items=[];
+    for(const row of rows) {
+      try {await this.access.assertRealOperationsAllowed(row.tenantId);}
+      catch(error){if(error instanceof ForbiddenException||error instanceof NotFoundException)continue;throw error;}
+      const person=await this.prisma.person.findFirst({where:{tenantId:row.tenantId,key:row.personKey}});
+      if(!person)continue;
+      const owner=await this.notifications.bookingAccountForPerson(row.tenantId,{...obj(person.data),key:row.personKey}).catch(()=>null);
+      if(owner?.accountId!==accountId)continue;
+      const workplace=await this.prisma.workplace.findUnique({where:{tenantId_key:{tenantId:row.tenantId,key:row.workplaceKey}},include:{profile:{select:{name:true,surname:true,photo:true}}}});
+      if(!workplace||workplace.deletedAt)continue;
+      const localDate=new Intl.DateTimeFormat('sv-SE',{timeZone:workplace.timeZone||'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
+      if(row.periodTo<localDate)continue;
+      items.push({id:row.id,tenantId:row.tenantId,workplaceKey:row.workplaceKey,date:row.date,periodFrom:row.periodFrom,periodTo:row.periodTo,
+        professional:workplace.profile,workplace:{name:workplace.name,city:workplace.city,address:workplace.address},
+        participants:arr(obj(row.snapshot).participants).map(p=>({name:text(p.name),procedures:arr(p.procedures).map(s=>({id:text(s.id),name:text(s.name),duration:Number(s.duration)||0}))}))});
+    }
+    return {items};
+  }
+
+  private async deliverOwner(row:any) {
+    const workplace=await this.prisma.workplace.findUnique({where:{tenantId_key:{tenantId:row.tenantId,key:row.workplaceKey}}});
+    const result=await this.events.createEventForTenantOwner(row.tenantId,{type:'booking.preliminary-received',entityType:'preliminary-booking',entityId:row.id,factKey:`preliminary:${row.id}:owner`,context:{date:row.date,workplace:workplace?.name||''},metadata:{date:row.date,workplaceKey:row.workplaceKey,source:'online-booking'}});
+    await this.prisma.preliminaryBooking.updateMany({where:{id:row.id,ownerNotice:'PENDING'},data:{ownerNotice:result.blocked?'SKIPPED':'QUEUED'}});
   }
 
   async findResume(tenantId:string, token:unknown) {
@@ -129,11 +165,13 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     try {
       const minDate=new Date(now.getTime()-86400000).toISOString().slice(0,10);
       await this.prisma.preliminaryBooking.updateMany({where:{convertedAt:null,invitedNotice:'PENDING',periodTo:{lt:minDate}},data:{invitedNotice:'EXPIRED'}});
-      const rows=await this.prisma.preliminaryBooking.findMany({where:{convertedAt:null,OR:[{receivedNotice:'PENDING'},{invitedNotice:'PENDING'}]},orderBy:{createdAt:'asc'}});
+      await this.prisma.preliminaryBooking.updateMany({where:{convertedAt:null,ownerNotice:'PENDING',periodTo:{lt:minDate}},data:{ownerNotice:'EXPIRED'}});
+      const rows=await this.prisma.preliminaryBooking.findMany({where:{convertedAt:null,OR:[{receivedNotice:'PENDING'},{invitedNotice:'PENDING'},{ownerNotice:'PENDING'}]},orderBy:{createdAt:'asc'}});
       const context=new Map<string,any>();
       for(const row of rows) {
         try {
           await this.access.assertRealOperationsAllowed(row.tenantId);
+          if(row.ownerNotice==='PENDING'&&row.periodTo>=minDate){try{await this.deliverOwner(row);}catch{this.logger.warn('Preliminary booking owner notice pending');}}
           if(row.receivedNotice==='PENDING')await this.deliver(row,false);
           if(row.invitedNotice!=='PENDING')continue;
           if(row.invitedAt){await this.deliver(row,true);continue;}

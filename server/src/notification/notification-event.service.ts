@@ -18,7 +18,7 @@ export type DelayedEventJob = {
 };
 
 const DELIVERY_POLICY_TYPE = '__delivery__';
-const preliminaryDefaultEnabled=(type:string)=>['booking.preliminary-created','booking.preliminary-dates-opened'].includes(type);
+const preliminaryDefaultEnabled=(type:string)=>['booking.preliminary-created','booking.preliminary-dates-opened','booking.preliminary-received'].includes(type);
 
 function text(value: unknown) {
   return String(value ?? '').trim();
