@@ -1,6 +1,6 @@
 import { supportUnreadForAccount } from '../platform-support/support-scope';
 import {communicationCanRead} from '../communication/communication-account-owner';
-import { notificationAccountOwner } from '../notification/notification-account-owner';
+import { notificationAccountOwner, accountAppointmentNoticeScope } from '../notification/notification-account-owner';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
 
@@ -114,21 +114,20 @@ export class AccountUnreadService {
         n."entityType",
         n."entityId",
         n."createdAt",
-        NULLIF(r."data"->>'date', '') AS "date"
+        COALESCE(p."date", NULLIF(r."data"->>'date', '')) AS "date"
       FROM "Notification" n
       INNER JOIN "NotificationDelivery" d
         ON d."notificationId" = n."id"
        AND d."tenantId" = n."tenantId"
        AND d."channel" = 'IN_APP'
-      INNER JOIN "AccountTenantLink" l
-        ON l."accountId" = ${accountId}
-       AND l."tenantId" = n."tenantId"
       LEFT JOIN "BusinessRecord" r
         ON r."tenantId" = n."tenantId"
-       AND r."recordId" = n."entityId"
+       AND r."recordId" = n."entityId" AND n."entityType"='record'
+      LEFT JOIN "PreliminaryBooking" p
+        ON p."tenantId"=n."tenantId" AND p.id=n."entityId" AND n."entityType"='preliminary-booking'
       WHERE ${notificationAccountOwner('n')} = ${accountId}
         AND n."purpose" = 'SERVICE'
-        AND n."entityType" = 'record'
+        AND ${accountAppointmentNoticeScope(accountId)}
         AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
         AND d."readAt" IS NULL
       ORDER BY n."createdAt" DESC, n."id" DESC
@@ -139,7 +138,7 @@ export class AccountUnreadService {
       type: text(row.type),
       entityType: text(row.entityType),
       entityId: text(row.entityId),
-      recordIds: [text(row.entityId)].filter(Boolean),
+      recordIds: row.entityType==='record'?[text(row.entityId)].filter(Boolean):[],
       date: text(row.date),
       createdAt: row.createdAt,
     }));

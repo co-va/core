@@ -23,7 +23,7 @@ const db={
 };
 const events={createEventForTenantOwner:async(tenant,input)=>{assert.equal(tenant,tenantId);ownerNotices.push(input);return {notice:{id:input.factKey}};},getPolicy:async()=>({enabled:true,titleTemplate:'Уведомление',bodyTemplate:'{{link}}'}),createEventForPerson:async(tenant,person,input)=>{assert.equal(tenant,tenantId);notices.push(input);return {notification:{id:input.factKey}};}};
 const access={assertRealOperationsAllowed:async(id)=>{assert.equal(id,tenantId);}};
-const service=new PreliminaryBookingService(db,events,{resolveEventAccount:async()=> 'account-a',bookingAccountForPerson:async()=>({accountId:'account-a',email:''})}, {}, {},access);
+const service=new PreliminaryBookingService(db,events,{resolveEventAccount:async()=> 'account-a',bookingAccountForPerson:async()=>({accountId:'account-a',email:''})}, {}, {},access,{publicBookingCatalog:()=>[{id:'a',workplaces:[{bookingPrice:{minimum:4000,display:'от 4 000 ₽'}}]}]});
 const originalScan=service.scan.bind(service);service.scan=async()=>{}; // Explicitly drive the worker; no actual timer or mail.
 const date='2027-01-06', booker={name:'Клиент',phone:'+79990000001',email:'fixture@example.invalid'};
 const participant={id:'booker',...booker,procedureIds:['a']};
@@ -40,6 +40,9 @@ assert.equal(row.bookerAccountId,'account-a');
 const accountView=await service.listForAccount('account-a',new Date('2027-01-02T09:00Z'));
 assert.equal(accountView.items[0].id,created.id);
 assert.equal(accountView.items[0].participants[0].procedures[0].name,'Стрижка');
+assert.equal(accountView.items[0].participants[0].procedures[0].cost,4000);
+assert.equal(accountView.items[0].participants[0].procedures[0].priceText,'от 4 000 ₽');
+assert.equal(accountView.items[0].participants[0].finance.discountTotal,null);
 assert.ok(!JSON.stringify(accountView).includes(booker.phone));
 assert.ok(!JSON.stringify(accountView).includes(row.resumeToken));
 assert.deepEqual((await service.listForAccount('other-account')).items,[]);

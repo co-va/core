@@ -1,6 +1,6 @@
 import {supportUnreadForAccount} from '../platform-support/support-scope';
 import {communicationCanRead} from '../communication/communication-account-owner';
-import { notificationAccountOwner, notificationSourceGone } from './notification-account-owner';
+import { notificationAccountOwner, notificationSourceGone, accountAppointmentNoticeScope } from './notification-account-owner';
 import { claimExternalDelivery, expireExternalDeliveryClaims, markExternalDeliveryUnknown, settleExternalDelivery, skipExternalDelivery, releaseUnsentExternalClaim } from './notification-delivery-claim';
 import { BadRequestException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -173,12 +173,9 @@ export class WebPushService {
             ON d."notificationId" = n."id"
            AND d."tenantId" = n."tenantId"
            AND d."channel" = 'IN_APP'
-          INNER JOIN "AccountTenantLink" l
-            ON l."accountId" = ${accountId}
-           AND l."tenantId" = n."tenantId"
           WHERE ${notificationAccountOwner('n')} = ${accountId}
             AND n."purpose" = 'SERVICE'
-            AND n."entityType" = 'record'
+            AND ${accountAppointmentNoticeScope(accountId)}
             AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
             AND d."readAt" IS NULL
         )

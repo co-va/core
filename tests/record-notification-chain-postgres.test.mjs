@@ -272,6 +272,36 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   assert.equal((await mail.dispatchPendingNotifications()).sent,0);
   console.log('PASS actual deposit and PA funding → distinct paid/refund service events → fake Email and Professional audit, delayed PA payment skipped on exact permanent deletion with both balances restored and foreign User untouched');
 
+  // Both the User unread API and a Push delivered while the PWA is closed
+  // count the very same preliminary service notices. Use the existing exact
+  // notice read route, not a synthetic timed Record or a new table.
+  const unread=new (get('account-unread/account-unread.service','AccountUnreadService'))(db);
+  const push=new (get('notification/web-push.service','WebPushService'))(db);
+  const baseline=(await unread.serviceUnseen(client.account.id)).total;
+  const baselinePush=await push.globalUnreadCount(client.account.id);
+  const foreignBaseline=await push.globalUnreadCount(other.account.id);
+  const preId=randomUUID();
+  await db.preliminaryBooking.create({data:{id:preId,tenantId,workplaceKey:'studio',date:first,periodFrom:first,periodTo:second,personKey:client.person.key,requestKey:randomUUID(),resumeToken:randomUUID(),knownDates:[],snapshot:{participants:[]},bookerAccountId:client.account.id}});
+  for(const type of ['booking.preliminary-created','booking.preliminary-dates-opened']){
+    await events.savePolicy(tenantId,type,{enabled:true,delayMinutes:0});
+    await events.createEventForPerson(tenantId,client.person,{type,entityType:'preliminary-booking',entityId:preId,factKey:'fixture:'+type,context:{date:first,link:'https://example.invalid/fixture'}});
+  }
+  const unseen=await unread.serviceUnseen(client.account.id);
+  const preliminaryNotices=unseen.items.filter(item=>item.entityType==='preliminary-booking'&&item.entityId===preId);
+  assert.equal(preliminaryNotices.length,2);
+  assert.equal(unseen.total,baseline+2);
+  assert.equal(await push.globalUnreadCount(client.account.id),baselinePush+2);
+  assert.equal(await push.globalUnreadCount(other.account.id),foreignBaseline);
+  assert.ok(preliminaryNotices.every(item=>item.date===first&&item.recordIds.length===0));
+  const read=await request('POST','/online-booking/'+tenantId+'/account/notifications/'+preliminaryNotices[0].id+'/read',{},client.token);
+  assert.equal(read.read,true);
+  assert.equal((await unread.serviceUnseen(client.account.id)).total,baseline+1);
+  assert.equal(await push.globalUnreadCount(client.account.id),baselinePush+1);
+  await db.preliminaryBooking.update({where:{id:preId},data:{convertedAt:new Date()}});
+  assert.equal((await unread.serviceUnseen(client.account.id)).total,baseline);
+  assert.equal(await push.globalUnreadCount(client.account.id),baselinePush);
+  console.log('PASS preliminary service notice exact organizer unread API, background Push badge, exact read and conversion');
+
  }finally{
   for(const {key,prior} of readinessBefore){
     if(prior)await db.$executeRaw`UPDATE "AdminToolReadiness" SET "status"=${prior.status},"updatedAt"=${prior.updatedAt} WHERE "key"=${key}`;

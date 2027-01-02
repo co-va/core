@@ -33,3 +33,25 @@ export function notificationSourceGone(alias:'n') {
         AND m."direction"=\'outbound\' AND m."purpose"=\'DIRECT\' AND m."deletedAt" IS NULL))
   )`;
 }
+
+/** Existing record notices plus active preliminary requests. Both the
+ * Account feed and background Push badge use the identical scope. A direct
+ * preliminary organizer is supported without granting access to tenant data. */
+export function accountAppointmentNoticeScope(accountId:string) {
+  return Prisma.sql`(
+    (n."entityType"='record' AND EXISTS (
+      SELECT 1 FROM "AccountTenantLink" link
+      WHERE link."accountId"=${accountId} AND link."tenantId"=n."tenantId"
+    ))
+    OR (n."entityType"='preliminary-booking'
+      AND n."type" IN ('booking.preliminary-created','booking.preliminary-dates-opened')
+      AND EXISTS (
+        SELECT 1 FROM "PreliminaryBooking" p
+        WHERE p."tenantId"=n."tenantId" AND p.id=n."entityId" AND p."convertedAt" IS NULL
+          AND (p."bookerAccountId"=${accountId} OR (p."bookerAccountId" IS NULL AND EXISTS (
+            SELECT 1 FROM "AccountTenantLink" link
+            WHERE link."accountId"=${accountId} AND link."tenantId"=n."tenantId"
+          )))
+      ))
+  )`;
+}
