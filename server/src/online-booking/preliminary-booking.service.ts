@@ -91,7 +91,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
       if(!workplace||workplace.deletedAt)continue;
       const localDate=new Intl.DateTimeFormat('sv-SE',{timeZone:workplace.timeZone||'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
       if(row.periodTo<localDate)continue;
-      const participants=arr(obj(row.snapshot).participants);
+      const saved=obj(row.snapshot),participants=arr(saved.participants);
       // Old preliminary requests stored service identity/duration only. They
       // are still estimates; use the existing public catalog price for missing
       // fields, never manufacture a historical price or discount.
@@ -118,7 +118,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
         const total=known?services.reduce((sum,s)=>sum+(s.cost??0),0):null;
         const variable=services.some(s=>s.priceText.startsWith('от '));
         const totalText=total===null?'Цена уточняется':total===0?'Бесплатно':(variable?'от ':'')+new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(total)+' ₽';
-        return {id:text(p.id),name:text(p.name),procedures:services,finance:{serviceTotal:total,planTotal:total,discountTotal:null},totalText,discountText:'—'};
+        return {id:text(p.id),name:text(p.name),isBooker:saved.mode==='self'||(saved.mode==='joint'&&text(p.id)==='booker'),procedures:services,finance:{serviceTotal:total,planTotal:null,discountTotal:null},totalText,discountText:'—'};
       });
       items.push({id:row.id,tenantId:row.tenantId,workplaceKey:row.workplaceKey,date:row.date,periodFrom:row.periodFrom,periodTo:row.periodTo,
         professional:workplace.profile,workplace:{name:workplace.name,city:workplace.city,address:workplace.address},participants:projectedParticipants});

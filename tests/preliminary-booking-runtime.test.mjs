@@ -43,6 +43,7 @@ assert.equal(accountView.items[0].participants[0].procedures[0].name,'Стриж
 assert.equal(accountView.items[0].participants[0].procedures[0].cost,4000);
 assert.equal(accountView.items[0].participants[0].procedures[0].priceText,'от 4 000 ₽');
 assert.equal(accountView.items[0].participants[0].finance.discountTotal,null);
+assert.equal(accountView.items[0].participants[0].isBooker,true);
 assert.ok(!JSON.stringify(accountView).includes(booker.phone));
 assert.ok(!JSON.stringify(accountView).includes(row.resumeToken));
 assert.deepEqual((await service.listForAccount('other-account')).items,[]);
