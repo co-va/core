@@ -34,7 +34,7 @@ assert.match(bookingController, /@UseGuards\(AccountGuard, BookingPdnConsentGuar
 assert.match(bookingFlowController, /@Post\(':tenantId\/confirm'\)/);
 assert.doesNotMatch(bookingFlowController, /AccountGuard|BookingPdnConsentGuard/);
 assert.match(bookingFlowService, /ensureLegalState\(tenantId, bookerPerson, booker\.phone, source\.consents\)/);
-assert.match(bookingFlowService, /const state = currentConsentState\(person\)/);
+assert.match(bookingFlowService, /const state = await this\.consentPolicy\.publicBookingConsentState\(tenantId, phone, person, matches\.length <= 1\)/);
 assert.doesNotMatch(bookingFlowService, /contactPointConsentState\(/, 'Public Booking legal state must not be recomputed from consent history');
 assert.match(bookingFlowService, /acceptContactPointConsent\([\s\S]*'public-booking'/);
 
