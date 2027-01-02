@@ -1,4 +1,4 @@
-name: Verify deployed preliminary booking release
+name: Verify deployed booking consent and workplace settings
 on:
   push:
     branches: [verify/warehouse-catalog-production-20261228]
@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: co-va/professional
-          ref: 9964f295b39781801bba26d54d9455cec713816e
+          ref: 3dbe6e3fe20de3256c572f7a9ede8b8c260bf718
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -45,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           base=https://professional-volokovykh.msk1.amvera.tech
-          expected=9964f295b39781801bba26d54d9455cec713816e
+          expected=3dbe6e3fe20de3256c572f7a9ede8b8c260bf718
           for i in $(seq 1 32); do
             current="$(curl -fsS --connect-timeout 8 --max-time 12 "$base/__preview_revision" || true)"
             if [ "$current" = "$expected" ] && curl -fsS -D /tmp/headers --connect-timeout 8 --max-time 12 "$base/" -o /tmp/page && grep -qi '^x-co-va-preview: staging' /tmp/headers; then
@@ -59,16 +59,18 @@ jobs:
   core-health:
     runs-on: ubuntu-24.04
     steps:
-      - name: Confirm production database and new protected preliminary-list route
+      - name: Confirm live Core consent-policy change on a nonexistent tenant
         run: |
           set -euo pipefail
           base=https://api.va-tools.ru
+          # booking-state only reads. This tenant cannot resolve actual client data.
+          probe="release-probe-no-tenant-e72bd023cd95d2d58697e6062856a137637c28ae"
           for i in $(seq 1 36); do
-            if curl -fsS --connect-timeout 8 --max-time 12 "$base/health" -o /tmp/health.json && jq -e '.status == "ok" and .database == "ok" and .businessStorage == "ok"' /tmp/health.json >/dev/null; then
-              code="$(curl -sS --connect-timeout 8 --max-time 12 -o /tmp/route.json -w '%{http_code}' "$base/online-booking/owner/preliminary" || true)"
-              echo "New owner preliminary route: $code"
-              if [ "$code" = 401 ]; then
-                echo "PASS: production database healthy and preliminary list requires authentication"
+            if curl -fsS --connect-timeout 8 --max-time 12 "$base/health" -o /tmp/health.json && jq -e '.status == "ok" and .database == "ok" and .businessStorage == "ok" and .documentStorage == "ok"' /tmp/health.json >/dev/null; then
+              code="$(curl -sS --connect-timeout 8 --max-time 12 -o /tmp/route.json -w '%{http_code}' "$base/online-booking/$probe/booking-state" -H 'Content-Type: application/json' --data '{"name":"Release probe","phone":"+00000000000","email":"release-probe@example.invalid"}' || true)"
+              echo "Read-only state probe: $code"
+              if [ "$code" = 404 ] && jq -e '.message == "Архив документов не найден"' /tmp/route.json >/dev/null; then
+                echo "PASS: production database healthy and new consent policy reached for nonexistent tenant"
                 exit 0
               fi
             fi
