@@ -1602,6 +1602,7 @@ model PreliminaryBooking {
   snapshot     Json
   knownDates   Json
   recordIds    Json?
+  // Exact organizer identity and durable professional notice are independent of timed records.
   bookerAccountId String?
   ownerNotice String @default("PENDING")
   receivedNotice String @default("PENDING")
