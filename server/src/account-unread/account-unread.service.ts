@@ -322,6 +322,27 @@ export class AccountUnreadService {
     };
   }
 
+  async markPreliminaryNoticesSeen(accountId:string, notificationIdsValue:unknown, tenantIdValue:unknown) {
+    const tenantId=text(tenantIdValue);
+    if(!tenantId||tenantId.length>128)throw new BadRequestException('Не указано рабочее пространство');
+    const ids=[...new Set((Array.isArray(notificationIdsValue)?notificationIdsValue:[]).map(text).filter(id=>id&&id.length<=256))].slice(0,100);
+    if(!ids.length)return {tenantId,notificationIds:[],seen:0};
+    // Exact account, tenant and notice ID. This is the existing service-unseen
+    // acknowledgement, without overloading Record IDs with preliminary IDs.
+    const rows=await this.prisma.$queryRaw<Array<{notificationId:string}>>`
+      UPDATE "NotificationDelivery" d
+      SET "status"='read',"readAt"=COALESCE(d."readAt",CURRENT_TIMESTAMP)
+      FROM "Notification" n
+      WHERE d."notificationId"=n.id AND d."tenantId"=n."tenantId" AND d."channel"='IN_APP'
+        AND n."tenantId"=${tenantId} AND n.id=ANY(${ids}::text[])
+        AND n."purpose"='SERVICE' AND n."entityType"='preliminary-booking'
+        AND n."type" IN ('booking.preliminary-created','booking.preliminary-dates-opened')
+        AND ${notificationAccountOwner('n')}=${accountId}
+      RETURNING d."notificationId"
+    `;
+    return {tenantId,notificationIds:rows.map(row=>row.notificationId),seen:rows.length};
+  }
+
   async markServiceRecordsSeen(accountId: string, recordIdsValue: unknown, tenantIdValue: unknown = '') {
     const tenantId = text(tenantIdValue);
     if (tenantId.length > 128) throw new BadRequestException('Не указано рабочее пространство');

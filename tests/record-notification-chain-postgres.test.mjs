@@ -293,8 +293,10 @@ test('actual record, payment, delete and reminder routing reaches scoped User fe
   assert.equal(await push.globalUnreadCount(client.account.id),baselinePush+2);
   assert.equal(await push.globalUnreadCount(other.account.id),foreignBaseline);
   assert.ok(preliminaryNotices.every(item=>item.date===first&&item.recordIds.length===0));
-  const read=await request('POST','/online-booking/'+tenantId+'/account/notifications/'+preliminaryNotices[0].id+'/read',{},client.token);
-  assert.equal(read.read,true);
+  const foreignRead=await unread.markPreliminaryNoticesSeen(other.account.id,[preliminaryNotices[0].id],tenantId);
+  assert.deepEqual(foreignRead.notificationIds,[]);
+  const read=await unread.markPreliminaryNoticesSeen(client.account.id,[preliminaryNotices[0].id],tenantId);
+  assert.deepEqual(read.notificationIds,[preliminaryNotices[0].id]);
   assert.equal((await unread.serviceUnseen(client.account.id)).total,baseline+1);
   assert.equal(await push.globalUnreadCount(client.account.id),baselinePush+1);
   await db.preliminaryBooking.update({where:{id:preId},data:{convertedAt:new Date()}});
