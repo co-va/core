@@ -1,4 +1,4 @@
-name: Verify deployed unread counters and standard mini-cards
+name: Verify deployed preliminary booking deletion
 on:
   push:
     branches: [verify/warehouse-catalog-production-20261228]
@@ -12,13 +12,9 @@ jobs:
       matrix:
         include:
           - repository: co-va/professional
-            ref: db5d5e64054b65097adaad82f6e3f8a966551e91
+            ref: 258415c3d383143a2e98e70a4f5e7f15d8a52dc2
             domain: https://prof.va-tools.ru
             kind: professional
-          - repository: co-va/user
-            ref: 43f0fd4015c1512e1974c3da6bd8efb4a168889f
-            domain: https://user.va-tools.ru
-            kind: user
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -60,30 +56,17 @@ jobs:
           JS
   preview:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: co-va/user
-          ref: 43f0fd4015c1512e1974c3da6bd8efb4a168889f
-      - name: Verify the exact .tech staging revision for Professional and User source
+      - name: Verify the exact Professional staging revision
         run: |
           set -euo pipefail
           base=https://professional-volokovykh.msk1.amvera.tech
-          expected=db5d5e64054b65097adaad82f6e3f8a966551e91
+          expected=258415c3d383143a2e98e70a4f5e7f15d8a52dc2
           for i in $(seq 1 36); do
             current="$(curl -fsS --connect-timeout 8 --max-time 12 "$base/__preview_revision" || true)"
             if [ "$current" = "$expected" ] && curl -fsS -D /tmp/headers --connect-timeout 8 --max-time 12 "$base/" -o /tmp/page && grep -qi '^x-co-va-preview: staging' /tmp/headers; then
               echo "PASS: exact Professional staging $current"
-              break
-            fi
-            sleep 10
-          done
-          test "$current" = "$expected"
-          base=https://user-volokovykh.msk1.amvera.tech
-          for i in $(seq 1 36); do
-            if curl -fsS -D /tmp/user-preview-headers --connect-timeout 8 --max-time 12 "$base/user/journal.js" -o /tmp/journal.js && grep -qi '^x-co-va-preview: staging' /tmp/user-preview-headers && cmp user/journal.js /tmp/journal.js && curl -fsS --connect-timeout 8 --max-time 12 "$base/user/account-shell.js" -o /tmp/account-shell.js && cmp user/account-shell.js /tmp/account-shell.js; then
-              echo "PASS: exact User staging journal and overview source"
               exit 0
             fi
             sleep 10
@@ -91,28 +74,23 @@ jobs:
           exit 1
   core-health:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Observe live Core restart and recovery without client data
+      - name: Confirm healthy API and new authenticated data route without client data
         run: |
           set -euo pipefail
           base=https://api.va-tools.ru
-          saw_restart=0
-          healthy=0
-          for i in $(seq 1 36); do
+          for i in $(seq 1 48); do
             code="$(curl -sS --connect-timeout 8 --max-time 12 -o /tmp/health.json -w '%{http_code}' "$base/health" || true)"
             echo "Core health HTTP $code"
-            if [ "$code" = 503 ] || [ "$code" = 502 ]; then saw_restart=1; fi
             if [ "$code" = 200 ] && jq -e '.status == "ok" and .database == "ok" and .businessStorage == "ok" and .documentStorage == "ok"' /tmp/health.json >/dev/null; then
-              healthy=1
-              if [ "$saw_restart" = 1 ]; then
-                echo "PASS: observed Core deployment restart and healthy recovery"
-                break
+              route="$(curl -sS --connect-timeout 8 --max-time 12 -X DELETE -o /tmp/route.json -w '%{http_code}' "$base/online-booking/owner/preliminary/00000000-0000-4000-8000-000000000000/participants/release-probe-not-a-real-participant" || true)"
+              echo "Protected new route HTTP $route"
+              if [ "$route" = 401 ] || [ "$route" = 403 ]; then
+                echo "PASS: healthy Core and new protected route; no customer records accessed"
+                exit 0
               fi
-            else healthy=0; fi
+            fi
             sleep 10
           done
-          test "$healthy" = 1
-          code="$(curl -sS --connect-timeout 8 --max-time 12 -o /tmp/route.json -w '%{http_code}' "$base/account/service-unseen" || true)"
-          test "$code" = 401 -o "$code" = 403
-          if [ "$saw_restart" = 0 ]; then echo "Core health and existing authenticated API OK; no release transition observed"; fi
+          exit 1
