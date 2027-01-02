@@ -6,6 +6,7 @@ import { NotificationEventService } from '../notification/notification-event.ser
 import { NotificationService } from '../notification/notification.service';
 import { EmailChannelService } from '../communication/email-channel.service';
 import { ConsentPolicyService } from '../tenant-document-archive/consent-policy.service';
+import { ProcedureService } from '../procedure/procedure.service';
 import { SaasAccessService } from '../saas-access/saas-access.service';
 import { publishedDates } from './preliminary-rules';
 
@@ -25,7 +26,8 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
   private readonly logger = new Logger(PreliminaryBookingService.name);
   constructor(private readonly prisma: PrismaService, private readonly events: NotificationEventService,
     private readonly notifications: NotificationService, private readonly email: EmailChannelService,
-    private readonly consent: ConsentPolicyService, private readonly access: SaasAccessService) {}
+    private readonly consent: ConsentPolicyService, private readonly access: SaasAccessService,
+    private readonly procedures: ProcedureService) {}
   onModuleInit() {
     this.timer=setInterval(()=>void this.scan().catch(()=>this.logger.warn('Preliminary booking notification scan failed')), 15000);
     this.timer.unref?.();
@@ -77,6 +79,7 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
       orderBy:[{date:'asc'},{createdAt:'asc'}],
     });
     const items=[];
+    const catalogs=new Map<string,Map<string,{minimum:number;display:string}>>();
     for(const row of rows) {
       try {await this.access.assertRealOperationsAllowed(row.tenantId);}
       catch(error){if(error instanceof ForbiddenException||error instanceof NotFoundException)continue;throw error;}
@@ -88,9 +91,37 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
       if(!workplace||workplace.deletedAt)continue;
       const localDate=new Intl.DateTimeFormat('sv-SE',{timeZone:workplace.timeZone||'Europe/Moscow',year:'numeric',month:'2-digit',day:'2-digit'}).format(now);
       if(row.periodTo<localDate)continue;
+      const saved=obj(row.snapshot),participants=arr(saved.participants);
+      // Old preliminary requests stored service identity/duration only. They
+      // are still estimates; use the existing public catalog price for missing
+      // fields, never manufacture a historical price or discount.
+      const key=JSON.stringify([row.tenantId,row.workplaceKey]);
+      if(participants.some(p=>arr(p.procedures).some(s=>!text(s.priceText)))&&!catalogs.has(key)){
+        const state=await this.prisma.businessOperationalState.findUnique({where:{tenantId:row.tenantId}});
+        const catalog=this.procedures.publicBookingCatalog(obj(state?.data).procedures,[row.workplaceKey]);
+        const values=new Map<string,{minimum:number;display:string}>();
+        for(const service of catalog) {
+          const price=obj(arr(service.workplaces)[0]?.bookingPrice);
+          if(text(price.display))values.set(text(service.id),{minimum:Number(price.minimum),display:text(price.display)});
+        }
+        catalogs.set(key,values);
+      }
+      const projectedParticipants=participants.map(p=>{
+        const services=arr(p.procedures).map(s=>{
+          const fallback=catalogs.get(key)?.get(text(s.id));
+          const priceText=text(s.priceText)||fallback?.display||'Цена уточняется';
+          const value=text(s.priceText)?s.cost:fallback?.minimum;
+          const cost=priceText==='Бесплатно'?0:priceText==='Цена уточняется'||value==null||value===''||!Number.isFinite(Number(value))?null:Number(value);
+          return {id:text(s.id),name:text(s.name),duration:Number(s.duration)||0,cost,priceText};
+        });
+        const known=services.length>0&&services.every(s=>s.cost!==null);
+        const total=known?services.reduce((sum,s)=>sum+(s.cost??0),0):null;
+        const variable=services.some(s=>s.priceText.startsWith('от '));
+        const totalText=total===null?'Цена уточняется':total===0?'Бесплатно':(variable?'от ':'')+new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(total)+' ₽';
+        return {id:text(p.id),name:text(p.name),isBooker:saved.mode==='self'||(saved.mode==='joint'&&text(p.id)==='booker'),procedures:services,finance:{serviceTotal:total,planTotal:null,discountTotal:null},totalText,discountText:'—'};
+      });
       items.push({id:row.id,tenantId:row.tenantId,workplaceKey:row.workplaceKey,date:row.date,periodFrom:row.periodFrom,periodTo:row.periodTo,
-        professional:workplace.profile,workplace:{name:workplace.name,city:workplace.city,address:workplace.address},
-        participants:arr(obj(row.snapshot).participants).map(p=>({name:text(p.name),procedures:arr(p.procedures).map(s=>({id:text(s.id),name:text(s.name),duration:Number(s.duration)||0}))}))});
+        professional:workplace.profile,workplace:{name:workplace.name,city:workplace.city,address:workplace.address},participants:projectedParticipants});
     }
     return {items};
   }

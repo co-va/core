@@ -1,6 +1,6 @@
 import { supportUnreadForAccount } from '../platform-support/support-scope';
 import {communicationCanRead} from '../communication/communication-account-owner';
-import { notificationAccountOwner } from '../notification/notification-account-owner';
+import { notificationAccountOwner, accountAppointmentNoticeScope } from '../notification/notification-account-owner';
 import { BadRequestException, ForbiddenException, Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma.service';
 
@@ -114,21 +114,20 @@ export class AccountUnreadService {
         n."entityType",
         n."entityId",
         n."createdAt",
-        NULLIF(r."data"->>'date', '') AS "date"
+        COALESCE(p."date", NULLIF(r."data"->>'date', '')) AS "date"
       FROM "Notification" n
       INNER JOIN "NotificationDelivery" d
         ON d."notificationId" = n."id"
        AND d."tenantId" = n."tenantId"
        AND d."channel" = 'IN_APP'
-      INNER JOIN "AccountTenantLink" l
-        ON l."accountId" = ${accountId}
-       AND l."tenantId" = n."tenantId"
       LEFT JOIN "BusinessRecord" r
         ON r."tenantId" = n."tenantId"
-       AND r."recordId" = n."entityId"
+       AND r."recordId" = n."entityId" AND n."entityType"='record'
+      LEFT JOIN "PreliminaryBooking" p
+        ON p."tenantId"=n."tenantId" AND p.id=n."entityId" AND n."entityType"='preliminary-booking'
       WHERE ${notificationAccountOwner('n')} = ${accountId}
         AND n."purpose" = 'SERVICE'
-        AND n."entityType" = 'record'
+        AND ${accountAppointmentNoticeScope(accountId)}
         AND n."createdAt" >= ${SERVICE_UNSEEN_ROLLOUT_AT}
         AND d."readAt" IS NULL
       ORDER BY n."createdAt" DESC, n."id" DESC
@@ -139,7 +138,7 @@ export class AccountUnreadService {
       type: text(row.type),
       entityType: text(row.entityType),
       entityId: text(row.entityId),
-      recordIds: [text(row.entityId)].filter(Boolean),
+      recordIds: row.entityType==='record'?[text(row.entityId)].filter(Boolean):[],
       date: text(row.date),
       createdAt: row.createdAt,
     }));
@@ -321,6 +320,27 @@ export class AccountUnreadService {
         };
       }),
     };
+  }
+
+  async markPreliminaryNoticesSeen(accountId:string, notificationIdsValue:unknown, tenantIdValue:unknown) {
+    const tenantId=text(tenantIdValue);
+    if(!tenantId||tenantId.length>128)throw new BadRequestException('Не указано рабочее пространство');
+    const ids=[...new Set((Array.isArray(notificationIdsValue)?notificationIdsValue:[]).map(text).filter(id=>id&&id.length<=256))].slice(0,100);
+    if(!ids.length)return {tenantId,notificationIds:[],seen:0};
+    // Exact account, tenant and notice ID. This is the existing service-unseen
+    // acknowledgement, without overloading Record IDs with preliminary IDs.
+    const rows=await this.prisma.$queryRaw<Array<{notificationId:string}>>`
+      UPDATE "NotificationDelivery" d
+      SET "status"='read',"readAt"=COALESCE(d."readAt",CURRENT_TIMESTAMP)
+      FROM "Notification" n
+      WHERE d."notificationId"=n.id AND d."tenantId"=n."tenantId" AND d."channel"='IN_APP'
+        AND n."tenantId"=${tenantId} AND n.id=ANY(${ids}::text[])
+        AND n."purpose"='SERVICE' AND n."entityType"='preliminary-booking'
+        AND n."type" IN ('booking.preliminary-created','booking.preliminary-dates-opened')
+        AND ${notificationAccountOwner('n')}=${accountId}
+      RETURNING d."notificationId"
+    `;
+    return {tenantId,notificationIds:rows.map(row=>row.notificationId),seen:rows.length};
   }
 
   async markServiceRecordsSeen(accountId: string, recordIdsValue: unknown, tenantIdValue: unknown = '') {

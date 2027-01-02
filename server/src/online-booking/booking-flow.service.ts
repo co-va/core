@@ -339,7 +339,7 @@ export class BookingFlowService {
     for(const participant of participants) {
       const snapshots=await this.procedures.snapshots(tenantId,workplaceKey,participant.procedureIds,true);
       if(!snapshots.length||snapshots.reduce((sum,p)=>sum+Math.max(0,Number(p.duration)||0),0)<=0)throw new BadRequestException('Не удалось определить услуги');
-      prepared.push({...participant,procedures:snapshots.map(p=>({id:text(p.id),name:text(p.name),duration:Number(p.duration)||0}))});
+      prepared.push({...participant,procedures:snapshots.map(p=>({id:text(p.id),name:text(p.name),duration:Number(p.duration)||0,cost:p.cost??null,priceText:text(p.priceText)}))});
     }
     const identity=await this.resolvePerson(tenantId,{...booker,id:'booker-contact',procedureIds:[]});
     if(savedPerson&&text(savedPerson.key)!==text(identity.key))throw new BadRequestException('Укажите Email, чтобы получить приглашение после открытия дат');
