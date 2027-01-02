@@ -1,4 +1,4 @@
-name: Verify deployed preliminary booking deletion
+name: Verify deployed packing shortage calculation
 on:
   push:
     branches: [verify/warehouse-catalog-production-20261228]
@@ -12,7 +12,7 @@ jobs:
       matrix:
         include:
           - repository: co-va/professional
-            ref: 258415c3d383143a2e98e70a4f5e7f15d8a52dc2
+            ref: b26e301c1d010abe20aa4faaab44ec86b1fe9097
             domain: https://prof.va-tools.ru
             kind: professional
     runs-on: ubuntu-24.04
@@ -62,34 +62,12 @@ jobs:
         run: |
           set -euo pipefail
           base=https://professional-volokovykh.msk1.amvera.tech
-          expected=258415c3d383143a2e98e70a4f5e7f15d8a52dc2
+          expected=b26e301c1d010abe20aa4faaab44ec86b1fe9097
           for i in $(seq 1 36); do
             current="$(curl -fsS --connect-timeout 8 --max-time 12 "$base/__preview_revision" || true)"
             if [ "$current" = "$expected" ] && curl -fsS -D /tmp/headers --connect-timeout 8 --max-time 12 "$base/" -o /tmp/page && grep -qi '^x-co-va-preview: staging' /tmp/headers; then
               echo "PASS: exact Professional staging $current"
               exit 0
-            fi
-            sleep 10
-          done
-          exit 1
-  core-health:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Confirm healthy API and new authenticated data route without client data
-        run: |
-          set -euo pipefail
-          base=https://api.va-tools.ru
-          for i in $(seq 1 48); do
-            code="$(curl -sS --connect-timeout 8 --max-time 12 -o /tmp/health.json -w '%{http_code}' "$base/health" || true)"
-            echo "Core health HTTP $code"
-            if [ "$code" = 200 ] && jq -e '.status == "ok" and .database == "ok" and .businessStorage == "ok" and .documentStorage == "ok"' /tmp/health.json >/dev/null; then
-              route="$(curl -sS --connect-timeout 8 --max-time 12 -X DELETE -o /tmp/route.json -w '%{http_code}' "$base/online-booking/owner/preliminary/00000000-0000-4000-8000-000000000000/participants/release-probe-not-a-real-participant" || true)"
-              echo "Protected new route HTTP $route"
-              if [ "$route" = 401 ] || [ "$route" = 403 ]; then
-                echo "PASS: healthy Core and new protected route; no customer records accessed"
-                exit 0
-              fi
             fi
             sleep 10
           done
