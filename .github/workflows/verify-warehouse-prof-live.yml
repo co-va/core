@@ -1,4 +1,4 @@
-name: Verify deployed preliminary booking Core
+name: Verify deployed preliminary booking across all three applications
 on:
   push:
     branches: [verify/warehouse-catalog-production-20261228]
@@ -6,6 +6,89 @@ on:
 permissions:
   contents: read
 jobs:
+  production:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repository: co-va/professional
+            ref: 283fca7e8c7263f716deabb2ef30e8363352f1db
+            domain: https://prof.va-tools.ru
+            kind: professional
+          - repository: co-va/user
+            ref: 3322044f33e990390727b71916957a42ec4e01ac
+            domain: https://user.va-tools.ru
+            kind: user
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save --no-package-lock esbuild@0.25.12 && node scripts/build-web.mjs
+      - name: Confirm every exact deployed production bundle and stylesheet
+        env:
+          BASE: ${{ matrix.domain }}
+          KIND: ${{ matrix.kind }}
+        run: |
+          node --input-type=module <<'JS'
+          import {readFile,readdir,access} from 'node:fs/promises';
+          const base=process.env.BASE;
+          async function get(path){const r=await fetch(base+'/'+path,{headers:{'Cache-Control':'no-cache'},signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error(r.status+' '+path);if(r.headers.get('x-co-va-preview')==='staging')throw Error('Production served staging');return Buffer.from(await r.arrayBuffer());}
+          async function list(dir){const out=[];for(const e of await readdir('dist/'+dir,{withFileTypes:true})){const p=dir+'/'+e.name;if(e.isDirectory())out.push(...await list(p));else out.push(p);}return out;}
+          const entry=await readFile('dist/index.html');
+          let ready=false;
+          for(let i=0;i<84;i++){try{ready=entry.equals(await get(''));console.log('Exact index:',ready);if(ready)break;}catch(e){console.log(e.message,e.cause?.code);}await new Promise(r=>setTimeout(r,5000));}
+          if(!ready)throw Error('Production index not verified');
+          const html=['index.html'];
+          if(process.env.KIND==='professional'){
+            if(!(await readFile('dist/booking.html')).equals(await get('booking')))throw Error('Live booking entry mismatch');
+            html.push('booking.html');console.log('PASS: exact public online booking HTML');
+          }
+          try{await access('dist/service-worker.js');html.push('service-worker.js');}catch{}
+          const all=[...html,...await list('assets')];let cursor=0,bad=[];
+          await Promise.all(Array.from({length:8},async()=>{while(cursor<all.length){const p=all[cursor++];let ok=false,last='';for(let j=0;j<12;j++){try{ok=(await readFile('dist/'+p)).equals(await get(p));if(ok)break;last='content mismatch';}catch(e){last=e.message;}await new Promise(r=>setTimeout(r,1500));}if(!ok)bad.push(p+': '+last);}}));
+          console.log(process.env.KIND+': '+(all.length-bad.length)+'/'+all.length+' exact assets',bad);
+          if(bad.length)throw Error('Production mismatch');
+          if(process.env.KIND==='user'){
+            try{const alias=await fetch('https://client.va-tools.ru/',{signal:AbortSignal.timeout(12000)});const same=entry.equals(Buffer.from(await alias.arrayBuffer()));console.log('Client alias status',alias.status,'same entry',same,'final URL',alias.url);}catch(e){console.log('Client alias unavailable:',e.message);}
+          }
+          JS
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: co-va/user
+          ref: 3322044f33e990390727b71916957a42ec4e01ac
+      - name: Verify the exact .tech staging revision for Professional and User source
+        run: |
+          set -euo pipefail
+          base=https://professional-volokovykh.msk1.amvera.tech
+          expected=283fca7e8c7263f716deabb2ef30e8363352f1db
+          for i in $(seq 1 36); do
+            current="$(curl -fsS --connect-timeout 8 --max-time 12 "$base/__preview_revision" || true)"
+            if [ "$current" = "$expected" ] && curl -fsS -D /tmp/headers --connect-timeout 8 --max-time 12 "$base/" -o /tmp/page && grep -qi '^x-co-va-preview: staging' /tmp/headers; then
+              echo "PASS: exact Professional staging $current"
+              break
+            fi
+            sleep 10
+          done
+          test "$current" = "$expected"
+          base=https://user-volokovykh.msk1.amvera.tech
+          for i in $(seq 1 36); do
+            if curl -fsS -D /tmp/user-preview-headers --connect-timeout 8 --max-time 12 "$base/user/journal.js" -o /tmp/journal.js && grep -qi '^x-co-va-preview: staging' /tmp/user-preview-headers && cmp user/journal.js /tmp/journal.js && curl -fsS --connect-timeout 8 --max-time 12 "$base/user/account-shell.js" -o /tmp/account-shell.js && cmp user/account-shell.js /tmp/account-shell.js; then
+              echo "PASS: exact User staging journal and overview source"
+              exit 0
+            fi
+            sleep 10
+          done
+          exit 1
   core-health:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
