@@ -69,7 +69,7 @@ for (const primaryAddress of ['fixture@example.invalid','old@example.invalid']) 
  const business={get:async()=>({people}),upsertPerson:async (_tenant,key,{person:next})=>{assert.equal(key,person.key);Object.assign(person,next);}};
  const communication=new CommunicationService({},business,{});
  db.person.findFirst=async()=>({data:person});
- Object.assign(flow,{businessState:business,resolvePerson:BookingFlowService.prototype.resolvePerson,personByKey:BookingFlowService.prototype.personByKey,ensureLegalState:BookingFlowService.prototype.ensureLegalState,time:new TimeService()});
+ Object.assign(flow,{businessState:business,consentPolicy:{publicBookingConsentState:async()=>({pdnActive:true,marketingActive:false})},resolvePerson:BookingFlowService.prototype.resolvePerson,personByKey:BookingFlowService.prototype.personByKey,ensureLegalState:BookingFlowService.prototype.ensureLegalState,time:new TimeService()});
  flow.time.isPastZonedStart=()=>false;
  flow.procedures.snapshots=async (_tenant,_workplace,ids)=>ids.map(id=>({id,name:id==='a'?'Стрижка':'Окраска',duration:60}));
  flow.records=records;
@@ -108,3 +108,35 @@ for (const primaryAddress of ['fixture@example.invalid','old@example.invalid']) 
  assert.equal(inbox.length,2);assert.equal(attempts.length,2);
 }
 console.log('PASS: guest acknowledgement and invitation via actual email routing, primary and alternate submitted addresses, received URL and conversion, recipient safety');
+
+// The public link must recognize the account's existing consent across all
+// workplaces for the same professional, with no synthetic consent writes.
+const {ConsentPolicyService}=require('./dist/tenant-document-archive/consent-policy.service.js');
+{
+ const known={key:'person-a',name:booker.name,phones:[booker.phone],accounts:['account-a'],consentState:{pdnActive:false,marketingActive:false}};
+ const people=[known];let version=1,events=[],writes=[];
+ const now=new Date('2026-12-29T00:00:00Z');
+ const phoneKey='PHONE:79990000001';
+ const event=(tenant,subjectType,subjectKey,documentId,status,at,documentVersion=1)=>({id:subjectType+'-'+at,tenantId:tenant,subjectType,subjectKey,documentId,status,documentVersion,occurredAt:new Date(at),createdAt:new Date(at),acceptedAt:status==='accepted'?new Date(at):null,revokedAt:status==='revoked'?new Date(at):null,contactType:'',contactValue:'',source:'fixture'});
+ const fixtureDB={accountContact:{findUnique:async({where})=>where.type_value.value==='79990000001'?{accountId:'account-a'}:null},
+ $queryRaw:async (_strings,tenant,subjectType,subjectKey,documentId)=>events.filter(e=>e.tenantId===tenant&&e.subjectType===subjectType&&e.subjectKey===subjectKey&&e.documentId===documentId).sort((a,b)=>b.occurredAt-a.occurredAt).slice(0,1)};
+ const policy=new ConsentPolicyService({get:async()=>({data:{documents:[{id:'pdn-consent',personConsent:true,version},{id:'messages-consent',personConsent:true,version}]}})},fixtureDB,{});
+ policy.acceptContactPointConsent=async(...args)=>{writes.push(args);events.push(event(args[0],'CONTACT_POINT',phoneKey,args[3],'accepted','2026-12-31T12:00Z',version));};
+ const publicFlow=Object.create(BookingFlowService.prototype);Object.assign(publicFlow,{businessState:{get:async()=>({people})},consentPolicy:policy});
+ events.push(event(tenantId,'ACCOUNT','account-a','pdn-consent','accepted',now));
+ assert.deepEqual((await publicFlow.bookingState(tenantId,booker)).legalState,{pdnActive:true,marketingActive:false});
+ // The same server state is used by both preliminary and ordinary confirmation.
+ await publicFlow.ensureLegalState(tenantId,known,booker.phone,[]);assert.equal(writes.length,0);
+ assert.equal((await publicFlow.bookingState('another-professional',booker)).legalState.pdnActive,false);
+ events.push(event(tenantId,'CONTACT_POINT',phoneKey,'pdn-consent','accepted','2026-12-29T01:00Z'));
+ events.push(event(tenantId,'ACCOUNT','account-a','pdn-consent','revoked','2026-12-30T00:00Z'));
+ assert.equal((await publicFlow.bookingState(tenantId,booker)).legalState.pdnActive,false);
+ await assert.rejects(publicFlow.ensureLegalState(tenantId,known,booker.phone,[]),/согласие/);
+ await publicFlow.ensureLegalState(tenantId,known,booker.phone,[{documentId:'pdn-consent',accepted:true}]);assert.equal(writes.length,1);assert.equal(writes[0][6],true);
+ assert.equal((await publicFlow.bookingState(tenantId,booker)).legalState.pdnActive,true);
+ version=2;assert.equal((await publicFlow.bookingState(tenantId,booker)).legalState.pdnActive,false);
+ version=1;known.accounts=['other-account'];assert.equal((await publicFlow.bookingState(tenantId,booker)).legalState.pdnActive,false);
+ known.accounts=[];people.push({key:'other-person',name:'Other',phones:[booker.phone],accounts:['account-a']});
+ assert.equal((await publicFlow.bookingState(tenantId,booker)).legalState.pdnActive,false,'shared phone must not borrow a different card’s account consent');
+}
+console.log('PASS: professional-scoped account and public booking consent, other professional, revocation, current document version, conflicting identity and optional marketing');

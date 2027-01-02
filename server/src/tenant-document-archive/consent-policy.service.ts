@@ -260,6 +260,7 @@ export class ConsentPolicyService {
     documentId: string,
     source = 'manual',
     personKeyValue: unknown = '',
+    fresh = false,
   ) {
     const type = contactPointType(typeValue);
     const normalizedValue = contactPointValue(type, value);
@@ -272,7 +273,7 @@ export class ConsentPolicyService {
     if (!document || !canSignTenantDocument(document)) throw new BadRequestException('Документ недоступен для подписания');
     const documentVersion = Math.max(1, Number(document.version || 1));
     const latest = await this.latestEvent(tenantId, 'CONTACT_POINT', subjectKey, targetDocumentId);
-    if (latest?.status === 'accepted' && latest.documentVersion === documentVersion) {
+    if (!fresh && latest?.status === 'accepted' && latest.documentVersion === documentVersion) {
       await this.updateCurrentContactConsent(tenantId, type, normalizedValue, targetDocumentId, true, personKeyValue);
       return publicEvent(latest);
     }
@@ -435,6 +436,53 @@ export class ConsentPolicyService {
     }
 
     return { revoked: true };
+  }
+
+  // Public booking asks the ConsentPolicy owner for the current fact. The scope
+  // is the professional (tenant), not a workplace. Account consent may be
+  // reused only for the exact current phone and a non-conflicting Person.
+  async publicBookingConsentState(tenantId: string, phoneValue: unknown, personValue: unknown, unambiguous: boolean) {
+    const phone = canonicalPhone(phoneValue);
+    const person = objectValue(personValue);
+    const empty = { pdnActive: false, marketingActive: false };
+    if (!phone || (!unambiguous && !text(person.key))) return empty;
+    const accounts = [...new Set(arrayValue(person.accounts).map(text).filter(Boolean))];
+    const contact = await this.prisma.accountContact.findUnique({
+      where: { type_value: { type: AccountContactType.PHONE, value: phone } },
+      select: { accountId: true },
+    });
+    const exactAccount = contact && (
+      (accounts.length === 1 && accounts[0] === contact.accountId) ||
+      (!accounts.length && unambiguous)
+    ) ? contact.accountId : '';
+    // A named card sharing a phone with an unrelated identity cannot borrow
+    // consent from that phone/account. Do not repair or merge customer cards.
+    const legacy = objectValue(person.consentState);
+    // Keep an explicitly selected card's existing state in an ambiguous
+    // match, rather than inheriting another card's account/phone event.
+    if ((!unambiguous || (accounts.length && contact)) && !exactAccount) {
+      return { pdnActive: legacy.pdnActive === true, marketingActive: legacy.marketingActive === true };
+    }
+    const current = await this.state(tenantId);
+    const active = async (documentId: string) => {
+      const document = current.documents.find((item: any) => text(item?.id) === documentId);
+      if (!document || !canSignTenantDocument(document)) return false;
+      const [phoneEvent, accountEvent] = await Promise.all([
+        this.latestEvent(tenantId, 'CONTACT_POINT', contactSubjectKey('PHONE', phone), documentId),
+        exactAccount ? this.latestEvent(tenantId, 'ACCOUNT', exactAccount, documentId) : null,
+      ]);
+      // A newer explicit withdrawal or changed version wins over a stale
+      // acceptance in the other surface. Never create consent from a read.
+      const events = [phoneEvent, accountEvent].filter((event): event is TenantConsentEventRow => Boolean(event));
+      events.sort((a,b) => b.occurredAt.getTime()-a.occurredAt.getTime()
+        || Number(a.status === 'accepted')-Number(b.status === 'accepted')
+        || b.createdAt.getTime()-a.createdAt.getTime());
+      const latest = events[0];
+      if (!latest) return unambiguous && text(person.key) !== '' && legacy[currentConsentField(documentId)] === true;
+      return latest.status === 'accepted' && latest.documentVersion === Math.max(1, Number(document.version || 1));
+    };
+    const [pdnActive, marketingActive] = await Promise.all([active(PDN_CONSENT_DOCUMENT_ID), active(MARKETING_CONSENT_DOCUMENT_ID)]);
+    return { pdnActive, marketingActive };
   }
 
   async accountConsentProjection(tenantId: string, accountIdValue: unknown) {
