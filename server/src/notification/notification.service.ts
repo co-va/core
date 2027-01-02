@@ -626,6 +626,18 @@ export class NotificationService {
     return identity.personKeys.includes(text(person.key))?accounts[0]:'';
   }
 
+  // Server-only address lookup for service invitations. Do not expose this
+  // address via a public contact lookup. Keep account identity encapsulated.
+  async verifiedEmailForPerson(tenantId:string, personValue:unknown) {
+    const person=objectValue(personValue);
+    const key=text(person.key);
+    if(!key)return '';
+    const accountId=await this.resolveEventAccount(tenantId,person);
+    if(!accountId)return '';
+    const identity=await this.accountIdentity(tenantId,accountId);
+    return identity.personKeys.includes(key)?identity.email:'';
+  }
+
   async createEventForPerson(
     tenantId: string,
     personValue: unknown,

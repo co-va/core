@@ -53,10 +53,8 @@ export class PreliminaryBookingService implements OnModuleInit, OnModuleDestroy 
     if(saved)return saved;
     // A linked User may have a verified account Email not copied onto the card.
     try {
-      const accountId=await this.notifications.resolveEventAccount(tenantId,{...person,phone});
-      if(!accountId)return '';
-      const identity=await this.notifications.accountIdentity(tenantId,accountId);
-      return arr(identity.personKeys).includes(text(person.key))&&valid(identity.email)?text(identity.email).toLowerCase():'';
+      const address=await this.notifications.verifiedEmailForPerson(tenantId,{...person,phone});
+      return valid(address)?text(address).toLowerCase():'';
     } catch {return '';}
   }
 

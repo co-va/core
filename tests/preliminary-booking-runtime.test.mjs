@@ -156,7 +156,7 @@ for(const mode of ['self','joint']){
   const consent={contactPointConsentState:async()=>({allowed:true})};
   const notification={
    resolveEventAccount:async()=>scenario==='account'?'account-a':'',
-   accountIdentity:async()=>({personKeys:['person-a'],email:saved}),
+   verifiedEmailForPerson:async()=>scenario==='account'?saved:'',
    getRoutingPolicy:async()=>({channels:['EMAIL','PUSH']}),
   };
   const notices={getPolicy:async()=>({enabled:true,titleTemplate:'Уведомление',bodyTemplate:'{{link}}'}),createEventForPerson:async(_tenant,_person,input)=>{accountNotices.push(input);return {notification:{id:input.factKey}};}};
@@ -202,3 +202,15 @@ for(const mode of ['self','joint']){
  }
 }
 console.log('PASS: single and joint preliminary booking uses private saved Email, prompts only when unavailable, and preserves account Push/Email routing');
+
+// The resolver remains internal and accepts only the exact associated Person.
+const {NotificationService}=require('./dist/notification/notification.service.js');
+{
+ const service=Object.create(NotificationService.prototype);
+ service.resolveEventAccount=async()=> 'account-a';
+ service.accountIdentity=async()=>({personKeys:['person-a'],email:'stored@example.invalid'});
+ assert.equal(await service.verifiedEmailForPerson(tenantId,{key:'person-a'}),'stored@example.invalid');
+ assert.equal(await service.verifiedEmailForPerson(tenantId,{key:'different-person'}),'');
+ service.accountIdentity=async()=>({personKeys:['person-a'],email:''});
+ assert.equal(await service.verifiedEmailForPerson(tenantId,{key:'person-a'}),'');
+}
