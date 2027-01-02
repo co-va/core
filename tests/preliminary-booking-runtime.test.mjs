@@ -169,7 +169,7 @@ for(const mode of ['self','joint']){
    verifiedEmailForPerson:async()=>scenario==='account'?saved:'',
    getRoutingPolicy:async()=>({channels:['EMAIL','PUSH']}),
   };
-  const notices={createEventForTenantOwner:async()=>({notice:{id:'owner'}}),getPolicy:async()=>({enabled:true,titleTemplate:'Уведомление',bodyTemplate:'{{link}}'}),createEventForPerson:async(_tenant,_person,input)=>{accountNotices.push(input);return {notification:{id:input.factKey}};}};
+  const notices={createEventForTenantOwner:async()=>({notice:{id:'owner'}}),getPolicy:async()=>({enabled:true,titleTemplate:'Уведомление',bodyTemplate:'{{date}} {{link}}'}),createEventForPerson:async(_tenant,_person,input)=>{accountNotices.push(input);return {notification:{id:input.factKey}};}};
   const channel=new EmailChannelService({},communication,consent,notification,provider);
   const guest=new PreliminaryBookingService(db,notices,notification,channel,consent,access);
   const scan=guest.scan.bind(guest);guest.scan=async()=>{};
